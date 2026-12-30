@@ -495,7 +495,7 @@ impl Streams {
             .streams_rx
             .values()
             .filter(|s| Self::reportable_rx(s, medias))
-            .map(|s| s.receiver_report_at(i));
+            .filter_map(|s| s.receiver_report_at(i));
         let tx = self.sender_intervals.unwrap_or(i);
         let s = self.streams_tx.values()
             .filter(|s| s.reportable(self.require_primary_for_sr))
@@ -531,9 +531,11 @@ impl Streams {
         let StreamTimeoutConfig { codecs, intervals } = config;
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
-        for stream in self.streams_rx.values() {
-            if stream.need_rr(now, intervals) && Self::reportable_rx(stream, medias) {
-                self.mids_to_report.push(stream.mid());
+        if !self.publisher_nack {
+            for stream in self.streams_rx.values() {
+                if stream.need_rr(now, intervals) && Self::reportable_rx(stream, medias) {
+                    self.mids_to_report.push(stream.mid());
+                }
             }
         }
 
@@ -541,9 +543,14 @@ impl Streams {
             stream.maybe_create_keyframe_request(sender_ssrc, feedback);
             stream.maybe_create_remb_request(sender_ssrc, feedback);
 
-            // An active sibling can make this MID due while a retired SSRC
-            // is still retained for SRTP. Only report currently negotiated sources.
-            if self.mids_to_report.contains(&stream.mid()) && Self::reportable_rx(stream, medias) {
+            // Publisher buffers report independently, including simulcast
+            // siblings on the same MID. Ordinary peers retain grouped RRs.
+            let due = if self.publisher_nack {
+                stream.need_rr(now, intervals)
+            } else {
+                self.mids_to_report.contains(&stream.mid())
+            };
+            if due && Self::reportable_rx(stream, medias) {
                 stream.create_rr_and_update(now, sender_ssrc, feedback);
             }
 

@@ -5076,6 +5076,49 @@ mod tests {
     }
 
     #[test]
+    fn publisher_feedback_requires_fresh_rtp_per_source_after_one_second() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        session.streams.publisher_nack = true;
+        let mid = Mid::from("v");
+        for id in [101u32, 102] {
+            session.streams.expect_stream_rx(id.into(), None, MidRid(mid, None), false)
+                .ensure_media_register(false);
+        }
+        let receive = |session: &mut Session, id: u32, seq: u64, ms: u64| {
+            session.streams.stream_rx(&id.into()).unwrap().update_register(
+                now + Duration::from_millis(ms), &RtpHeader::default(),
+                crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+            );
+        };
+        let reports = |session: &mut Session, ms: u64| {
+            session.handle_timeout(now + Duration::from_millis(ms)).unwrap();
+            session.feedback_tx.drain(..).filter_map(|packet| match packet {
+                Rtcp::ReceiverReport(rr) => Some(*rr.sender_ssrc),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        receive(&mut session, 101, 1, 0);
+        receive(&mut session, 102, 1, 400);
+        receive(&mut session, 101, 2, 999);
+        assert!(reports(&mut session, 999).is_empty());
+        receive(&mut session, 101, 3, 1000);
+        assert_eq!(session.regular_feedback_at(), Some(now + Duration::from_secs(1)));
+        assert_eq!(reports(&mut session, 1000), [101]);
+        assert_eq!(session.regular_feedback_at(), None);
+        assert!(reports(&mut session, 5000).is_empty());
+        receive(&mut session, 102, 2, 5001);
+        assert_eq!(reports(&mut session, 5001), [102]);
+        receive(&mut session, 101, 4, 5100);
+        session.restart_receive_traffic(mid);
+        assert_eq!(session.regular_feedback_at(), None);
+        receive(&mut session, 101, 5, 5200);
+        assert!(reports(&mut session, 5200).is_empty());
+        receive(&mut session, 101, 6, 6200);
+        assert_eq!(reports(&mut session, 6200), [101]);
+    }
+
+    #[test]
     fn publisher_feedback_keeps_buffer_ssrc_on_mixed_srtcp_output() {
         let now = Instant::now();
         let crypto = crate::crypto::test_default_provider();
@@ -5099,12 +5142,13 @@ mod tests {
             stream.ensure_media_register(false);
             for seq in [100u64, 102] {
                 stream.update_register(
-                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                    now + Duration::from_millis((seq - 100) * 500),
+                    &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
                 );
             }
             stream.request_keyframe(KeyframeRequestKind::Pli);
         }
-        let at = now + Duration::from_millis(100);
+        let at = now + Duration::from_millis(1100);
         session.handle_timeout(at).unwrap();
         let wire = session.poll_feedback(at).unwrap();
         let plain = peer.unprotect_rtcp(&wire).unwrap();
@@ -5144,12 +5188,13 @@ mod tests {
             stream.ensure_media_register(false);
             for seq in [100u64, 102] {
                 stream.update_register(
-                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                    now + Duration::from_millis((seq - 100) * 500),
+                    &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
                 );
             }
             stream.request_keyframe(KeyframeRequestKind::Pli);
         }
-        session.handle_timeout(now + Duration::from_millis(100)).unwrap();
+        session.handle_timeout(now + Duration::from_millis(1100)).unwrap();
         let targets = |session: &Session| {
             let mut ids: Vec<_> = session.feedback_tx.iter().filter_map(|fb| match fb {
                 Rtcp::Pli(pli) => Some(*pli.ssrc),
