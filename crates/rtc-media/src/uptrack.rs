@@ -141,6 +141,7 @@ pub(crate) struct UpTrack {
     bitrate_intervals: Option<[Option<Duration>; 3]>,
     bitrate_started_at: [Option<Instant>; 3],
     dd_bitrate_aggregated: bool,
+    ordinary_av1_base: bool,
     dd_active_spatial: Option<usize>,
     bitrate_report_pending: bool,
     bitrate_price_pending: bool,
@@ -286,6 +287,7 @@ impl UpTrack {
             bitrate_intervals: None,
             bitrate_started_at: [None; 3],
             dd_bitrate_aggregated: false,
+            ordinary_av1_base: false,
             dd_active_spatial: None,
             bitrate_report_pending: false,
             bitrate_price_pending: false,
@@ -517,6 +519,7 @@ impl UpTrack {
 
     fn reset_cost_measurements(&mut self, now: Instant) {
         self.dd_bitrate_aggregated = false;
+        self.ordinary_av1_base = false;
         self.max_seen_temporal = None;
         self.svc_published = None;
         self.temporal_sample_at = now;
@@ -730,6 +733,21 @@ impl UpTrack {
         }
     }
 
+    // ReceiverBase caches the first tracker per spatial layer. A later AV1
+    // descriptor can create DD trackers for other layers, never replace S0.
+    pub(crate) fn observe_missing_av1_dd(&mut self) {
+        if !self.dd_bitrate_aggregated
+            && self.tracker_spec(0).is_some()
+            && self.bitrate_intervals.is_some_and(|intervals| intervals[0].is_some())
+        {
+            self.ordinary_av1_base = true;
+        }
+    }
+
+    fn dd_tracks_layer(&self, spatial: usize) -> bool {
+        self.dd_bitrate_aggregated && !(self.ordinary_av1_base && spatial == 0)
+    }
+
     pub(crate) fn record_bitrate_bytes(
         &mut self,
         spatial: i32,
@@ -741,7 +759,7 @@ impl UpTrack {
         let record = match self.configured_bitrate_intervals() {
             // Once an aggregate DD worker exists, descriptor-free frames may
             // still be forwarded but do not feed that worker's counters.
-            _ if self.dd_bitrate_aggregated => false,
+            _ if self.dd_tracks_layer(i) => false,
             Some(_) if self.muted => false,
             Some(intervals) => {
                 if let Some(interval) = intervals[i] {
@@ -954,20 +972,20 @@ impl UpTrack {
                         | rtc_core::model::VideoLayerMode::OneSpatialLayerPerStreamIncompleteRtcpSr
                 )
             });
-        let per_spatial_packet = self.unrecognized_vp9_layer_mode();
+        let per_spatial_packet = self.unrecognized_vp9_layer_mode()
+            || (self.ordinary_av1_base && packet.spatial() == 0);
         let start_dd_bitrate = !stream_spatial
             && !per_spatial_packet
             && self.bitrate_intervals.is_some()
             && !self.dd_bitrate_aggregated;
-        if self.svc == stream_spatial || start_dd_bitrate {
+        if !self.ordinary_av1_base && (self.svc == stream_spatial || start_dd_bitrate) {
             self.reset_cost_measurements(now);
         }
         self.svc = !stream_spatial;
         if stream_spatial {
             self.on_frame(0, None, packet.temporal() as usize, payload_bytes, now);
         } else if per_spatial_packet {
-            // Go only uses the aggregate DD tracker for declared MULTIPLE.
-            // Unknown VP9 observes the packet's own spatial layer.
+            // Ordinary trackers observe only the packet's own layer.
             self.on_frame(
                 i32::from(packet.spatial()),
                 None,
@@ -1000,8 +1018,10 @@ impl UpTrack {
                 }
                 // The source starts a paused worker to drain existing bytes.
                 // After resume, only a fresh target update starts reporting.
+                let dd_running = self.bitrate_started_at.iter().enumerate()
+                    .any(|(layer, start)| self.dd_tracks_layer(layer) && start.is_some());
                 if (start_dd_bitrate && self.muted)
-                    || (!self.muted && self.bitrate_started_at[0].is_none() && targets_updated)
+                    || (!self.muted && !dd_running && targets_updated)
                 {
                     self.start_dd_bitrate_epoch(now);
                 }
@@ -1014,6 +1034,9 @@ impl UpTrack {
             let mut legacy_counted = [false; 3];
             let mut resumed = false;
             for (spatial, temporal) in packet.cost_targets() {
+                if self.ordinary_av1_base && spatial == 0 {
+                    continue;
+                }
                 let Some(layer) = self.stats.get_mut(spatial) else {
                     continue;
                 };
@@ -1151,6 +1174,10 @@ impl UpTrack {
     }
 
     fn dd_layer_active(&self, spatial: usize) -> bool {
+        // A DD target mask cannot suppress an independent tracker in the allocator.
+        if self.ordinary_av1_base && spatial == 0 {
+            return true;
+        }
         self.dd_active_spatial
             .is_some_and(|ceiling| spatial <= ceiling)
             && self
@@ -1165,7 +1192,7 @@ impl UpTrack {
         if !self.layer_tracker_configured(spatial as usize) {
             return false;
         }
-        if self.tracks_dd_activity() {
+        if self.tracks_dd_activity() && self.dd_tracks_layer(spatial as usize) {
             return self.dd_layer_active(spatial as usize);
         }
         if self.frame_tracking_eligible() {
@@ -1512,7 +1539,11 @@ impl UpTrack {
 
     fn start_dd_bitrate_epoch(&mut self, now: Instant) {
         if let Some(intervals) = self.configured_bitrate_intervals() {
-            self.bitrate_started_at = intervals.map(|interval| interval.map(|_| now));
+            for (layer, interval) in intervals.into_iter().enumerate() {
+                if self.dd_tracks_layer(layer) {
+                    self.bitrate_started_at[layer] = interval.map(|_| now);
+                }
+            }
         }
     }
 
@@ -1525,6 +1556,9 @@ impl UpTrack {
         if !muted {
             self.reset_bitrate_epoch(now);
         } else if self.dd_bitrate_aggregated {
+            if self.ordinary_av1_base {
+                self.bitrate_started_at[0] = None;
+            }
             self.start_dd_bitrate_epoch(now);
         } else {
             self.bitrate_started_at = [None; 3];
@@ -1557,8 +1591,9 @@ impl UpTrack {
         let availability_changed = |before: [u64; 4], after: [u64; 4]| {
             before.map(|bps| bps != 0) != after.map(|bps| bps != 0)
         };
+        let dd = self.dd_tracks_layer(layer);
         let stat = &mut self.stats[layer];
-        if self.dd_bitrate_aggregated {
+        if dd {
             let rates = std::mem::take(&mut stat.dd_window_bytes)
                 .map(|bytes| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64);
             self.bitrate_price_pending |= stat.dd_bitrates != rates;
@@ -1751,12 +1786,12 @@ impl UpTrack {
             bitrates: std::array::from_fn(|spatial| {
                 // An inactive DD mask hides the layer's rate entirely, which is what
                 // makes a shrunk mask reallocate before the next report.
-                if self.dd_bitrate_aggregated
+                if self.dd_tracks_layer(spatial)
                     && dd_active_layers.is_some_and(|active| !active[spatial])
                 {
                     return [0; 4];
                 }
-                if self.dd_bitrate_aggregated {
+                if self.dd_tracks_layer(spatial) {
                     self.stats[spatial].dd_bitrates
                 } else {
                     temporal_cumulative(self.stats[spatial].bitrate_bps_t)

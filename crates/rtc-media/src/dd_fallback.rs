@@ -462,6 +462,8 @@ impl MediaEngine {
                 }
                 if codec == Codec::Vp9 {
                     up.svc = true;
+                } else {
+                    up.observe_missing_av1_dd();
                 }
                 // ReceiverBase charges the full logical RTP packet for either codec.
                 up.on_frame(

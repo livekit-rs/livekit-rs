@@ -22,6 +22,7 @@ enum ReportProfile {
     H26x { codec: Codec, complete: bool },
     MissingDd,
     MissingAv1Dd,
+    LateAv1Dd,
     IndependentFallback,
     PauseResume,
     MixedRepair,
@@ -38,7 +39,8 @@ fn report_after(
     let h26x = matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::UnassembledVp8);
     let assembled = h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
-    let missing_av1 = profile == ReportProfile::MissingAv1Dd;
+    let late_av1 = profile == ReportProfile::LateAv1Dd;
+    let missing_av1 = late_av1 || profile == ReportProfile::MissingAv1Dd;
     let missing_dd = missing_av1 || profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
     let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
@@ -277,6 +279,27 @@ fn report_after(
                         RtpWrite::new(pt, id.into(), id as u32 * 3000, now, payload).marker(true),
                     );
                 }
+            } else if late_av1 {
+                let mut api = peer.direct_api();
+                let writer = api.stream_tx_by_mid(mid, None).unwrap();
+                for id in 1..=3u64 {
+                    let mut values = str0m::rtp::ExtensionValues::default();
+                    if id >= 2 {
+                        let raw = if id == 2 {
+                            vec![0xc0, 0, 2, 0x80, 0x01, 0xba, 0x20]
+                        } else {
+                            vec![0xc1, 0, 3, 0x44]
+                        };
+                        values.user_values.set(crate::av1::RawDescriptor(raw.into()));
+                    }
+                    let mut payload = vec![0x28, 1, 8, 0x18, 0];
+                    payload.resize(90, 0);
+                    writer.write_rtp(
+                        RtpWrite::new(pt, id.into(), id as u32 * 3000, now, payload)
+                            .marker(true)
+                            .ext_vals(values),
+                    );
+                }
             } else if two_fragments {
                 let mut api = peer.direct_api();
                 let writer = api.stream_tx_by_mid(mid, None).unwrap();
@@ -480,15 +503,16 @@ fn report_after(
     );
     let up = engine.ups.get(ui).unwrap();
     if two_fragments {
-        assert_eq!(up.svc, missing_dd && !missing_av1);
+        assert_eq!(up.svc, late_av1 || (missing_dd && !missing_av1));
         assert_eq!(up.dd_source.engaged(), missing_dd);
-        assert!(!up.one_dd.engaged(0) && !up.av1_packets.is_active());
+        assert!(!up.one_dd.engaged(0));
+        assert_eq!(up.av1_packets.is_active(), late_av1);
         assert_eq!(
             wire_packets
                 .iter()
                 .map(|(_, seq, _)| *seq)
                 .collect::<Vec<_>>(),
-            [1, 2]
+            if late_av1 { vec![1, 2, 3] } else { vec![1, 2] }
         );
     } else if layered {
         assert!(up.svc && !up.dd_source.engaged());
@@ -554,6 +578,7 @@ fn report_after(
                     // Both present decode targets resolve to S0T0, which v1.14.1 charges once per packet.
                     Some(false) if seq == 1 => rtp_bytes[0] += packet_size,
                     Some(_) => {}
+                    None if late_av1 && seq == 3 => rtp_bytes[1] += packet_size,
                     None if one || two_fragments => rtp_bytes[0] += packet_size,
                     None => {
                         if !seq.is_multiple_of(2) {
@@ -786,6 +811,17 @@ fn independent_vp9_missing_dd_prices_the_payload_temporal_layers() {
     assert_eq!(
         report_after(engine, TrackSource::Camera, now, ReportProfile::IndependentFallback),
         [Some(Duration::from_millis(125)), None, None],
+    );
+}
+
+#[test]
+fn late_av1_descriptor_preserves_the_base_tracker_window() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), Some(Duration::from_millis(125)), None];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::LateAv1Dd),
+        [Some(Duration::from_millis(125)), Some(Duration::from_millis(125)), None],
     );
 }
 
