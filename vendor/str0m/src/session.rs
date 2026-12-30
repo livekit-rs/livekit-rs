@@ -1050,7 +1050,7 @@ impl Session {
         let wire = [&buf[..header.header_len], data].concat();
         update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
         if let Some(primary) = self.streams.stream_rx(&media_ssrc) {
-            primary.note_repair_arrival(now);
+            primary.note_report_arrival(now);
         }
         self.fec.push(crate::fec_repair::FecInput::Repair {
             ssrc: media_ssrc,
@@ -1497,7 +1497,7 @@ impl Session {
                 {
                     crate::receive_traffic::Admission::Rejected
                 } else {
-                    stream.receive_traffic.receive(
+                    let result = stream.receive_traffic.receive(
                         logical_rtp_bytes,
                         params.spec().codec,
                         params.pt(),
@@ -1514,14 +1514,15 @@ impl Session {
                         clock_rate.get(),
                         self.rtp_stream_restart_detection,
                         now,
-                    )
+                    );
+                    // Accepted packets advance the report clock in record_arrival.
+                    // An authenticated duplicate or timestamp rejection still
+                    // reaches Buffer.getRTCPPackets, unlike a retired source.
+                    if result.rejected() || result.duplicated() {
+                        stream.note_report_arrival(now);
+                    }
+                    result
                 };
-        }
-        if is_repair && rtx_payload && data.len() >= 2
-            && stream.receive_traffic.accepts_rtx_for(pt)
-            && !stream.retired_repair(header.ssrc)
-        {
-            stream.note_repair_arrival(now);
         }
         let source_restarted = media_admission.restarted();
         let admitted_flow = media_admission.flow();
@@ -4632,6 +4633,7 @@ mod tests {
             let key = KeyingMaterial::new(&material);
             let mut tx = SrtpContext::new(crypto, profile, &key, true);
             let mut session = Session::new(&RtcConfig::default().set_rtp_mode(true));
+            session.streams.publisher_nack = true;
             session.rtp_stream_restart_detection = enabled;
             session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
             let params = session
@@ -4704,6 +4706,18 @@ mod tests {
                     enabled && i == 5,
                     "fifth rejected packet must replay only when enabled"
                 );
+                if i == 4 {
+                    // Buffer.Write checks RTCP after ingestion even if the
+                    // timestamp was rejected. Only SN 1000 entered the report.
+                    let at = now + Duration::from_millis(1040);
+                    assert_eq!(session.regular_feedback_at(), Some(at), "rtx={rtx}");
+                    session.handle_timeout(at).unwrap();
+                    assert!(session.feedback_tx.iter().any(|packet| matches!(packet,
+                        Rtcp::ReceiverReport(rr) if rr.reports[0].max_seq == 1001
+                            && rr.reports[0].packets_lost == 0
+                    )));
+                    assert_eq!(session.regular_feedback_at(), None);
+                }
             }
             let resets: Vec<_> = session
                 .fec

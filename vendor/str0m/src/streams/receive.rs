@@ -773,9 +773,9 @@ impl StreamRx {
         self.rtx.is_none() // this is maybe not correct, but it's all we got.
     }
 
-    // Buffer.writeFEC and writeRTX check RTCP after ingestion even when
-    // nothing was recovered. Do not start the primary clock or resume media.
-    pub(crate) fn note_repair_arrival(&mut self, now: Instant) {
+    // Buffer.Write, writeFEC and writeRTX check RTCP even if ingestion
+    // rejected a timestamp or duplicate. Never start a source here.
+    pub(crate) fn note_report_arrival(&mut self, now: Instant) {
         if let Some(last) = &mut self.last_report_arrival {
             *last = (*last).max(now);
         }
@@ -1156,8 +1156,10 @@ impl StreamRx {
             // checks elapsed time on ingestion, never on a silent timer tick.
             if self.last_report_arrival.is_none() {
                 self.last_receiver_report = now;
+                self.last_report_arrival = Some(now);
+            } else {
+                self.note_report_arrival(now);
             }
-            self.last_report_arrival = Some(now);
         }
 
         let was_paused = self.paused;
