@@ -1942,6 +1942,17 @@ impl Session {
                 if let Rtcp::ExtendedReport(xr) = packet
                     && let Some(stream) = self.streams.stream_rx(&xr.ssrc)
                 {
+                    // A retained SSRC can still authenticate after renegotiation.
+                    // Its DLRR must not disable participant RTT for the live MID.
+                    // Direct RTP sessions may have no SDP media at all.
+                    if !self.medias.is_empty()
+                        && !self.medias.iter().any(|m| {
+                            m.mid() == stream.mid()
+                                && m.accepts_receive_source(*stream.ssrc(), stream.rid())
+                        })
+                    {
+                        continue;
+                    }
                     stream.publisher_xr(now, &xr.blocks);
                     if stream.has_publisher_xr() {
                         let mid = stream.mid();
@@ -5137,6 +5148,54 @@ mod tests {
         let started = session.streams.take_receive_traffic().pop().unwrap();
         assert!(started.first_at.is_some());
         assert_eq!(started.packets, 1);
+    }
+
+    #[test]
+    fn actual_srtcp_retired_xr_cannot_override_replacement_nack_rtt() {
+        use crate::util::InstantExt;
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.streams.publisher_nack = true;
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_depayload_sources(&[101]);
+        session.add_media(media);
+        session.streams.expect_stream_rx(102.into(), None, MidRid(mid, None), false);
+        let stream = session.streams.expect_stream_rx(
+            101.into(), None, MidRid("v".into(), None), false,
+        );
+        stream.ensure_media_register(false);
+        for seq in [100u64, 102] {
+            stream.update_register(
+                now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+            );
+        }
+        let first = now + Duration::from_millis(20);
+        stream.maybe_create_nack(first, 999.into(), &mut session.feedback_tx);
+        assert_eq!(session.nack_at(), Some(first + Duration::from_millis(70)));
+        let mut bytes = vec![0x80, 207, 0, 5, 0, 0, 0, 102, 5, 0, 0, 3, 0, 0, 3, 231];
+        let ntp = (first.to_system_time().as_ntp_64() >> 16) as u32;
+        let stamp = ntp.wrapping_sub(8192).clamp(1, u32::MAX - 1);
+        bytes.extend_from_slice(&stamp.to_be_bytes());
+        bytes.extend_from_slice(&ntp.wrapping_sub(stamp).wrapping_sub(8192).to_be_bytes());
+        session.handle_rtcp_receive(first, &peer.protect_rtcp(&bytes));
+        assert!(!session.streams.has_publisher_xr(mid));
+        session.streams.set_publisher_rtt(mid, 350);
+        assert_eq!(session.nack_at(), Some(first + Duration::from_millis(280)));
+
+        // The same DLRR from the negotiated source must still take precedence.
+        bytes[7] = 101;
+        session.handle_rtcp_receive(first, &peer.protect_rtcp(&bytes));
+        assert!(session.streams.has_publisher_xr(mid));
+        assert_eq!(session.nack_at(), Some(first + Duration::from_millis(163)));
     }
 
     #[test]
