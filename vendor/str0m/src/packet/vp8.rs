@@ -895,12 +895,16 @@ impl Depacketizer for Vp8Depacketizer {
         }
         // The buffer initializes extra once per picture. Continuations can
         // omit the IDs used for loss recovery and temporal layer selection.
+        // LiveKit's VP8 temporal selector uses S && Y at any partition
+        // start. PID zero is required for parsing the frame header, not Y.
+        let sync = self.s == 1 && self.y == 1;
         if let CodecExtra::Vp8(head) = extra {
             head.is_keyframe |= self.p == 0;
+            head.sync |= sync && head.layer_index == self.tid;
         } else {
             *extra = CodecExtra::Vp8(Vp8CodecExtra {
                 discardable: self.n == 1,
-                sync: self.s == 1 && self.pid == 0 && self.y == 1,
+                sync,
                 layer_index: self.tid,
                 picture_id: if self.i == 1 { self.extended_pid } else { None },
                 tl0_picture_id: if self.l == 1 {
@@ -981,6 +985,32 @@ mod test {
             };
             assert_eq!(frame.picture_id, Some(expected), "id={id}, wide={wide}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vp8_partition_sync_does_not_require_a_frame_header() -> Result<(), PacketError> {
+        for (first, tk, sync) in [(0x91, 0x60, true), (0x81, 0x60, false), (0x91, 0x40, false)] {
+            let mut dep = Vp8Depacketizer::default();
+            let mut out = Vec::new();
+            let mut extra = CodecExtra::None;
+            dep.depacketize(&[first, 0x20, tk, 0], &mut out, &mut extra)?;
+            let CodecExtra::Vp8(frame) = extra else {
+                panic!("missing VP8 frame metadata");
+            };
+            assert_eq!(
+                (frame.layer_index, frame.sync, frame.is_keyframe),
+                (1, sync, false)
+            );
+        }
+        let mut dep = Vp8Depacketizer::default();
+        let mut out = Vec::new();
+        let mut extra = CodecExtra::None;
+        dep.depacketize(&[0x90, 0x20, 0x40, 1], &mut out, &mut extra)?;
+        dep.depacketize(&[0x91, 0x20, 0xa0, 1], &mut out, &mut extra)?;
+        assert!(matches!(&extra, CodecExtra::Vp8(frame) if !frame.sync));
+        dep.depacketize(&[0x92, 0x20, 0x60, 1], &mut out, &mut extra)?;
+        assert!(matches!(&extra, CodecExtra::Vp8(frame) if frame.sync));
         Ok(())
     }
 
