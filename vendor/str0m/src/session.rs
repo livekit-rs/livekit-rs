@@ -967,13 +967,21 @@ impl Session {
 
     // Feedback may already have left StreamRx but still await SRTCP output.
     // A compound FIR can contain requests for several different publications.
-    fn discard_receiver_requests(&mut self, mid: Mid) {
+    fn discard_receiver_feedback(&mut self, mid: Mid) {
         if self.feedback_tx.is_empty() {
             return;
         }
         for stream in self.streams.streams_rx_by_mid(mid) {
             let old = stream.ssrc();
             self.feedback_tx.retain_mut(|packet| match packet {
+                Rtcp::ReceiverReport(rr) if rr.reports.iter().any(|r| r.ssrc == old) => {
+                    for report in std::mem::take(&mut rr.reports) {
+                        if report.ssrc != old {
+                            rr.reports.push(report);
+                        }
+                    }
+                    !rr.reports.is_empty()
+                }
                 Rtcp::Pli(pli) => pli.ssrc != old,
                 Rtcp::Nack(nack) => nack.ssrc != old,
                 Rtcp::Fir(fir) => {
@@ -997,7 +1005,7 @@ impl Session {
     }
 
     pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
-        self.discard_receiver_requests(mid);
+        self.discard_receiver_feedback(mid);
         self.pending_media_packets.retain(|packet| packet.mid != mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
             stream.restart_receive_traffic();
@@ -2326,7 +2334,9 @@ impl Session {
             }
         };
 
-        let len = Rtcp::write_packet(&mut self.feedback_tx, &mut data, output);
+        let len = Rtcp::write_packet(
+            &mut self.feedback_tx, &mut data, self.streams.publisher_nack, output,
+        );
 
         if len == 0 {
             return None;
@@ -3040,7 +3050,7 @@ impl Session {
     }
 
     pub fn remove_media(&mut self, mid: Mid) {
-        self.discard_receiver_requests(mid);
+        self.discard_receiver_feedback(mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
             self.fec.retire_receiver(stream.ssrc());
         }
@@ -3164,7 +3174,7 @@ impl Session {
         }
 
         if old_dir.is_receiving() && !direction.is_receiving() {
-            self.discard_receiver_requests(mid);
+            self.discard_receiver_feedback(mid);
             let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
             self.streams.reset_buffers_rx(mid, max_seq_lookup);
         }
@@ -3463,7 +3473,7 @@ mod tests {
                 while let Some(packet) = self.feedback.pop_front() {
                     let mut encoded = [0u8; 1100];
                     let size =
-                        Rtcp::write_packet(&mut VecDeque::from([packet]), &mut encoded, |packet| {
+                        Rtcp::write_packet(&mut VecDeque::from([packet]), &mut encoded, false, |packet| {
                             assert!(matches!(packet, Rtcp::Twcc(_)))
                         });
                     assert!((24..=1100).contains(&size));
@@ -5066,6 +5076,63 @@ mod tests {
     }
 
     #[test]
+    fn publisher_feedback_keeps_buffer_ssrc_on_mixed_srtcp_output() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.streams.publisher_nack = true;
+        for (index, mid) in ["sub", "v", "other"].into_iter().enumerate() {
+            session.add_media(Media::from_direct_api(
+                mid.into(), index, crate::media::MediaKind::Video, ExtensionMap::empty(),
+            ));
+        }
+        session.streams.declare_stream_tx(999.into(), None, MidRid("sub".into(), None));
+        for (mid, ssrc) in [("v", 101u32), ("other", 202)] {
+            let stream = session.streams.expect_stream_rx(
+                ssrc.into(), None, MidRid(mid.into(), None), false,
+            );
+            stream.ensure_media_register(false);
+            for seq in [100u64, 102] {
+                stream.update_register(
+                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                );
+            }
+            stream.request_keyframe(KeyframeRequestKind::Pli);
+        }
+        let at = now + Duration::from_millis(100);
+        session.handle_timeout(at).unwrap();
+        let wire = session.poll_feedback(at).unwrap();
+        let plain = peer.unprotect_rtcp(&wire).unwrap();
+        let mut packets = VecDeque::new();
+        Rtcp::read_packet(&plain, &mut packets);
+        let mut seen = Vec::new();
+        for packet in packets {
+            match packet {
+                Rtcp::ReceiverReport(rr) => {
+                    for block in &rr.reports {
+                        seen.push(("rr", *rr.sender_ssrc, *block.ssrc));
+                    }
+                }
+                Rtcp::Pli(p) => seen.push(("pli", *p.sender_ssrc, *p.ssrc)),
+                Rtcp::Nack(n) => seen.push(("nack", *n.sender_ssrc, *n.ssrc)),
+                Rtcp::SenderReport(sr) => assert!(sr.reports.is_empty()),
+                _ => {}
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [
+            ("nack", 101, 101), ("nack", 202, 202),
+            ("pli", 101, 101), ("pli", 202, 202),
+            ("rr", 101, 101), ("rr", 202, 202),
+        ]);
+    }
+
+    #[test]
     fn keyframe_and_nack_queue_retire_only_the_replaced_publication() {
         let now = Instant::now();
         let mut session = Session::new(&RtcConfig::default());
@@ -5106,6 +5173,11 @@ mod tests {
         }));
         session.restart_receive_traffic("v".into());
         assert_eq!(targets(&session), [202, 202]);
+        let remaining: Vec<_> = session.feedback_tx.iter().filter_map(|packet| match packet {
+            Rtcp::ReceiverReport(rr) => Some(*rr.reports[0].ssrc),
+            _ => None,
+        }).collect();
+        assert_eq!(remaining, [202]);
         assert!(session.feedback_tx.iter().any(|fb| matches!(fb, Rtcp::Fir(fir)
             if *fir.media_ssrc == 0 && fir.reports.len() == 1 && *fir.reports[0].ssrc == 202)));
         assert!(session.feedback_tx.iter().any(|fb| matches!(fb, Rtcp::Remb(r) if r.ssrcs == [202])));
@@ -5235,7 +5307,7 @@ mod tests {
         // Exact Pion rtcp.ExtendedReport encoding: sender 102, one DLRR
         // for 102, first compact NTP unchanged, zero processing delay.
         let mut wire = [0u8; 128];
-        let n = Rtcp::write_packet(&mut session.feedback_tx, &mut wire, |_| {});
+        let n = Rtcp::write_packet(&mut session.feedback_tx, &mut wire, false, |_| {});
         assert_eq!(
             &wire[..n],
             &[0x80, 207, 0, 5, 0, 0, 0, 102, 5, 0, 0, 3,

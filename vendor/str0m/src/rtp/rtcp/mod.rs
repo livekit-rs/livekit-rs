@@ -190,6 +190,7 @@ impl Rtcp {
     pub(crate) fn write_packet(
         feedback: &mut VecDeque<Rtcp>,
         buf: &mut [u8],
+        preserve_rr_sender: bool,
         mut output: impl FnMut(Rtcp),
     ) -> usize {
         if feedback.is_empty() {
@@ -203,7 +204,7 @@ impl Rtcp {
         let word_capacity = total_len / 4;
 
         // Pack RTCP feedback packets. Merge together ones of the same type.
-        Rtcp::pack(feedback, word_capacity);
+        Rtcp::pack(feedback, word_capacity, preserve_rr_sender);
 
         let mut offset = 0;
         while let Some(fb) = feedback.front() {
@@ -323,7 +324,7 @@ impl Rtcp {
         }
     }
 
-    fn pack(feedback: &mut VecDeque<Self>, mut word_capacity: usize) {
+    fn pack(feedback: &mut VecDeque<Self>, mut word_capacity: usize, preserve_rr_sender: bool) {
         // Index into feedback of item we are to pack into.
         let mut i = 0;
         let len = feedback.len();
@@ -355,6 +356,11 @@ impl Rtcp {
 
             // fb_b goes from the item _after_ i
             for fb_b in pack_from {
+                // Merging a publisher RR into an SR or another RR would
+                // replace the buffer SSRC with the first packet's sender.
+                if preserve_rr_sender && matches!(fb_b, Self::ReceiverReport(_)) {
+                    continue;
+                }
                 // if fb_a is full (or empty), we don't want to move any more elements into fb_a.
                 if fb_a.is_full() || fb_a.is_empty() {
                     break;
@@ -625,7 +631,7 @@ mod test {
         twcc.delta.push_back(Delta::Small(0x84));
         queue.push_back(Rtcp::Twcc(twcc));
         let mut buf = vec![0; 1500];
-        let n = Rtcp::write_packet(&mut queue, &mut buf, |_| {});
+        let n = Rtcp::write_packet(&mut queue, &mut buf, false, |_| {});
         buf.truncate(n);
         println!("{buf:02x?}");
         assert_eq!(
@@ -655,7 +661,7 @@ mod test {
         queue.push_back(rr(5));
         queue.push_back(sr(1, now)); // should be sorted to front
 
-        Rtcp::pack(&mut queue, 350);
+        Rtcp::pack(&mut queue, 350, false);
 
         assert_eq!(queue.len(), 1);
 
@@ -680,7 +686,7 @@ mod test {
         queue.push_back(rr(3));
         queue.push_back(rr(4));
 
-        Rtcp::pack(&mut queue, 350);
+        Rtcp::pack(&mut queue, 350, false);
 
         assert_eq!(queue.len(), 1);
 
@@ -707,7 +713,7 @@ mod test {
         feedback.push_back(rr(5));
 
         let mut buf = vec![0_u8; 1360];
-        let n = Rtcp::write_packet(&mut feedback, &mut buf, |_| {});
+        let n = Rtcp::write_packet(&mut feedback, &mut buf, false, |_| {});
         buf.truncate(n);
 
         let mut parsed = VecDeque::new();
@@ -723,7 +729,7 @@ mod test {
         compare.push_back(rr(3));
         compare.push_back(rr(4));
         compare.push_back(rr(5));
-        Rtcp::pack(&mut compare, 1400);
+        Rtcp::pack(&mut compare, 1400, false);
 
         assert_eq!(parsed, compare);
 

@@ -1238,6 +1238,12 @@ impl StreamRx {
         &data[n..]
     }
 
+    // LiveKit Buffer.sendPLI, getNACKPacket and getRTCPReceiverReport use
+    // the publisher buffer SSRC even on a bidirectional PeerConnection.
+    fn feedback_sender(&self, local: Ssrc) -> Ssrc {
+        if self.publisher_nack.is_some() { self.ssrc } else { local }
+    }
+
     pub(crate) fn maybe_create_keyframe_request(
         &mut self,
         sender_ssrc: Ssrc,
@@ -1252,7 +1258,10 @@ impl StreamRx {
         match kind {
             KeyframeRequestKind::Pli => {
                 self.stats.plis += 1;
-                feedback.push_back(Rtcp::Pli(Pli { sender_ssrc, ssrc }))
+                feedback.push_back(Rtcp::Pli(Pli {
+                    sender_ssrc: self.feedback_sender(sender_ssrc),
+                    ssrc,
+                }))
             }
             KeyframeRequestKind::Fir => {
                 self.stats.firs += 1;
@@ -1307,7 +1316,7 @@ impl StreamRx {
         feedback: &mut VecDeque<Rtcp>,
     ) {
         let (mut rr, telemetry_fraction_lost) = self.create_receiver_report(now);
-        rr.sender_ssrc = sender_ssrc;
+        rr.sender_ssrc = self.feedback_sender(sender_ssrc);
 
         if !rr.reports.is_empty() {
             let report = &rr.reports[rr.reports.len() - 1];
@@ -1447,6 +1456,7 @@ impl StreamRx {
             return None;
         }
 
+        let sender_ssrc = self.feedback_sender(sender_ssrc);
         let mut emit = |mut nack: crate::rtp_::Nack| {
             nack.sender_ssrc = sender_ssrc;
             nack.ssrc = self.ssrc;
