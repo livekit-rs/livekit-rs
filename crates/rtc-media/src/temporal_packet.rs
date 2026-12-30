@@ -167,7 +167,10 @@ impl Receivers {
         // received while muted are still needed by later frames.
         let sample = !paused && !encoding.calculated;
         if codec == Codec::H265 {
-            if sample && let Some(temporal) = hevc_temporal(payload) {
+            // Go's H26x calculator clamps a negative temporal ID to layer zero.
+            // The bitrate tracker separately skips packets with no valid layer.
+            if sample && let Some(&header) = payload.get(1) {
+                let temporal = (header & 7).saturating_sub(1);
                 encoding.using_dd = false;
                 encoding.calculated = encoding.hevc.get_or_insert_with(Default::default)
                     .observe(sequence as u16, timestamp, usize::from(temporal));
@@ -396,6 +399,21 @@ mod receiver_domain_tests {
             }
         }
         assert!(receivers.rates(0)[0] > 0.0);
+    }
+
+    #[test]
+    fn h265_missing_temporal_id_keeps_fps_contiguous_without_bitrate_credit() {
+        let mut receivers = Receivers::default();
+        let values = Default::default();
+        for frame in 0..=60u32 {
+            let payload = [0x02, u8::from(frame != 23), 0x80];
+            if frame == 23 {
+                assert_eq!(hevc_temporal(&payload), None);
+            }
+            let packet = obs(u64::from(frame), frame * 3000, &payload, &values);
+            receivers.observe(7, 0, false, Codec::H265, packet);
+        }
+        assert_eq!(receivers.rates(0), [30.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
