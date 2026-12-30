@@ -114,6 +114,7 @@ pub(crate) struct Scorer {
     score: f64,
     // current window
     packets: u64,
+    padding: u64,
     lost: f64,
     // a stats event landed in the current window: without one there is no window to score
     sampled: bool,
@@ -147,6 +148,7 @@ impl Scorer {
             last_update_at: None,
             score: MAX_SCORE,
             packets: 0,
+            padding: 0,
             lost: 0.0,
             sampled: false,
             layer_distance_sum: 0.0,
@@ -177,6 +179,12 @@ impl Scorer {
             // Local reception loss can persist across polls without a new sender report.
             self.lost += l.clamp(0.0, 1.0) as f64 * packets as f64;
         }
+    }
+
+    pub(crate) fn add_ingress(&mut self, span: u64, padding: u64, lost: u64, now: Instant) {
+        self.add_sample(span, None, now);
+        self.lost += lost as f64;
+        self.padding += padding.min(span);
     }
 
     pub(crate) fn mark_rtcp(&mut self, now: Instant) {
@@ -279,6 +287,8 @@ impl Scorer {
         }
         let packets = std::mem::take(&mut self.packets);
         let lost = std::mem::take(&mut self.lost);
+        // Padding belongs in the loss denominator but not the active media rate.
+        let media = packets.saturating_sub(std::mem::take(&mut self.padding));
         // Carry the current grant across windows, even without a new allocation.
         if let Some((_, distance)) = self.last_layer {
             self.add_layer_distance(distance, now);
@@ -301,7 +311,7 @@ impl Scorer {
         {
             return self.score;
         }
-        let weight = self.adjusted_weight(packets, duration, now);
+        let weight = self.adjusted_weight(media, duration, now);
         if packets == 0 {
             // scorer.go:417-424: LOST needs a report that went stale, so the absence of any RTCP
             // sighting is the dry case.

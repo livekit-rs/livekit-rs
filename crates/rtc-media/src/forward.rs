@@ -3765,7 +3765,7 @@ impl MediaEngine {
         let Some(u) = self.ups.get_mut(ui) else {
             return;
         };
-        u.observe_ingress(s.rid, s.primary_expected, s.primary_received);
+        u.observe_ingress(s.rid, s.primary_expected, s.primary_received, s.primary_padding);
     }
 
     pub(crate) fn on_egress_stats(&mut self, tid: TransportId, s: MediaEgressStats, _now: Instant) {

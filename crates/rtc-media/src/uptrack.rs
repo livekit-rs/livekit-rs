@@ -100,23 +100,26 @@ impl LayerStat {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IngressWindow {
     rid: Option<Rid>,
-    baseline: (u64, u64),
-    latest: Option<(u64, u64)>,
+    baseline: (u64, u64, u64),
+    latest: Option<(u64, u64, u64)>,
 }
 
 impl IngressWindow {
     fn sample(&mut self, scorer: &mut Scorer, now: Instant) {
-        let Some((expected, received)) = self.latest.take() else {
+        let Some((expected, received, padding)) = self.latest.take() else {
             return;
         };
-        let (prev_expected, prev_received) = self.baseline;
-        self.baseline = (expected, received);
+        let (prev_expected, prev_received, prev_padding) = self.baseline;
+        self.baseline = (expected, received, padding);
         let span = expected.saturating_sub(prev_expected);
         // Clamp once per RID per scoring window. Repairs in one layer cannot
         // offset losses on another (Go RTPStatsBase deltaInfo).
         let lost = span.saturating_sub(received.saturating_sub(prev_received));
-        let loss = (span > 0).then(|| lost as f32 / span as f32);
-        scorer.add_sample(span, loss, now);
+        // Go rejects deltas larger than one full RTP sequence space,
+        // but still advances the snapshot for the next window.
+        if span <= 65536 {
+            scorer.add_ingress(span, padding.saturating_sub(prev_padding), lost, now);
+        }
     }
 }
 
@@ -1972,8 +1975,14 @@ impl UpTrack {
         !self.svc && self.layers.len() > 1
     }
 
-    pub(crate) fn observe_ingress(&mut self, rid: Option<Rid>, expected: u64, received: u64) {
-        let latest = Some((expected, received));
+    pub(crate) fn observe_ingress(
+        &mut self,
+        rid: Option<Rid>,
+        expected: u64,
+        received: u64,
+        padding: u64,
+    ) {
+        let latest = Some((expected, received, padding));
         if let Some(window) = self.ingress_packets.iter_mut().find(|w| w.rid == rid) {
             window.latest = latest;
         } else {
@@ -2007,18 +2016,36 @@ mod svc_tests {
         for (received, expected_score) in [(955, 64.0), (1000, 100.0)] {
             let mut up = track(start);
             up.scorer = Scorer::started("video/VP8", start);
-            up.observe_ingress(None, 900, 850);
-            up.observe_ingress(None, 1000, received);
+            up.observe_ingress(None, 900, 850, 0);
+            up.observe_ingress(None, 1000, received, 0);
             // A repair from a prior window on another layer must not
             // erase this layer's remaining gaps.
             up.ingress_packets.push(IngressWindow {
                 rid: Some(Rid::from("h")),
-                baseline: (100, 50),
-                latest: Some((100, 100)),
+                baseline: (100, 50, 0),
+                latest: Some((100, 100, 0)),
             });
             let score = up.update_ingress_quality(start + Duration::from_secs(5));
             assert!((score - expected_score).abs() < 0.001, "{score}");
         }
+    }
+
+    #[test]
+    fn ingress_quality_excludes_padding_from_active_rate_only() {
+        let start = Instant::now();
+        let mut up = track(start);
+        up.scorer = Scorer::started("video/VP8", start);
+        for i in 1..=11 {
+            up.observe_ingress(None, i * 500, i * 500, 0);
+            up.update_ingress_quality(start + Duration::from_secs(i * 5));
+        }
+        up.observe_ingress(None, 6000, 5990, 480);
+        let score = up.update_ingress_quality(start + Duration::from_secs(60));
+        assert!((score - 96.8).abs() < 0.001, "{score}");
+        up.observe_ingress(None, 71537, 5991, 480);
+        assert_eq!(up.update_ingress_quality(start + Duration::from_secs(65)), score);
+        up.observe_ingress(None, 72037, 6491, 480);
+        assert!(up.update_ingress_quality(start + Duration::from_secs(70)) > score);
     }
 
     pub(super) fn track(now: Instant) -> UpTrack {
@@ -2987,7 +3014,7 @@ mod svc_tests {
         );
         assert_eq!(up.sid, sid);
         let before_transport = up.bitrate_observation().generation;
-        up.observe_ingress(None, 900, 880);
+        up.observe_ingress(None, 900, 880, 0);
         up.update_ingress_quality(now);
         up.svc = true;
         up.rebind_source(

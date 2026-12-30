@@ -152,6 +152,7 @@ pub(crate) struct StreamRxStats {
     packets: u64,
     primary_expected: u64,
     primary_received: u64,
+    primary_padding: u64,
     /// count of received packets that carry media payload (not padding-only),
     /// including repaired packets: fixed LiveKit stream trackers observe these
     media_packets: u64,
@@ -858,6 +859,10 @@ impl StreamRx {
 
         self.paused = true;
         self.need_paused_event = true;
+    }
+
+    pub(crate) fn record_primary_padding(&mut self) {
+        self.stats.primary_padding += 1;
     }
 
     pub(crate) fn extend_crypto_seq(
@@ -1671,6 +1676,7 @@ impl StreamRxStats {
             packets: self.packets,
             primary_expected: self.primary_expected,
             primary_received: self.primary_received,
+            primary_padding: self.primary_padding,
             firs: self.firs,
             plis: self.plis,
             nacks: self.nacks,

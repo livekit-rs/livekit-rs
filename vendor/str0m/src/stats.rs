@@ -205,6 +205,8 @@ pub struct MediaIngressStats {
     pub primary_expected: u64,
     /// Unique primary packets received, including late arrivals and RTX repairs.
     pub primary_received: u64,
+    /// Unique primary sequence numbers carrying only padding.
+    pub primary_padding: u64,
     /// Number of firs sent.
     pub firs: u64,
     /// Number of plis sent.
@@ -249,6 +251,7 @@ impl MediaIngressStats {
             bytes: self.bytes + other.bytes,
             primary_expected: self.primary_expected + other.primary_expected,
             primary_received: self.primary_received + other.primary_received,
+            primary_padding: self.primary_padding + other.primary_padding,
             packets: self.packets + other.packets,
             firs: self.firs + other.firs,
             plis: self.plis + other.plis,
