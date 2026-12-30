@@ -1011,6 +1011,7 @@ impl MediaEngine {
             let mut used_ssrcs: std::collections::HashSet<u32> =
                 sdp_munge::sdp_ssrcs(&text).into_iter().collect();
             let mut fec_declared: Vec<(Mid, sdp_munge::FecSendDecl)> = Vec::new();
+            let previous_idle = std::mem::take(&mut t.idle_directions);
             text = sdp_munge::map_sections(&text, |mid_str, sec| {
                 let mid = Mid::from(mid_str?);
                 let mut out: Option<String> = None;
@@ -1076,7 +1077,7 @@ impl MediaEngine {
                         }
                     }
                 }
-                if role == PcRole::Single {
+                if matches!(sdp_munge::section_kind(sec), Some("audio" | "video")) {
                     let cur = out.as_deref().unwrap_or(sec);
                     let assigned = t
                         .assigned
@@ -1130,18 +1131,26 @@ impl MediaEngine {
                         } else {
                             rewritten
                         });
-                    } else if t.retired.contains(&mid)
-                        && sdp_munge::section_direction(cur) == Some("sendrecv")
-                    {
-                        out = Some(
-                            sdp_munge::unassigned_send_section(cur)
-                                .replace("a=sendrecv", "a=recvonly"),
-                        );
-                    } else if sdp_munge::section_direction(cur) == Some("sendonly") {
-                        out = Some(if t.retired.contains(&mid) {
+                    } else if let Some(raw) = sdp_munge::section_direction(cur) {
+                        use Direction::*;
+                        // str0m inverts the offer. Pion SetRemoteDescription
+                        // instead updates the previous local transceiver direction.
+                        let previous = previous_idle.get(&mid).copied();
+                        let direction = match (Direction::from(raw), previous) {
+                            (Inactive, _) => Inactive,
+                            (SendOnly, _) if t.retired.contains(&mid) => Inactive,
+                            (SendOnly, Some(RecvOnly | Inactive)) => Inactive,
+                            (SendOnly, _) => SendOnly,
+                            (SendRecv, Some(SendOnly | SendRecv)) => SendRecv,
+                            (SendRecv, _) => RecvOnly,
+                            (RecvOnly, Some(old)) if old.is_sending() => old,
+                            (RecvOnly, _) => RecvOnly,
+                        };
+                        t.idle_directions.insert(mid, direction);
+                        out = Some(if direction == Inactive && raw == "sendonly" {
                             sdp_munge::make_inactive(cur)
                         } else {
-                            sdp_munge::unassigned_send_section(cur)
+                            sdp_munge::unassigned_send_section(cur, direction)
                         });
                     }
                 }

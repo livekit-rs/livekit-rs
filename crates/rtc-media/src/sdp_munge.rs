@@ -639,10 +639,13 @@ pub(crate) fn rewrite_msid(section: &str, stream_id: &str, track_id: &str) -> St
     res
 }
 
-/// Preserve an unassigned single-PC section's negotiated send direction, as the
-/// official server does, while withholding a track identity until one is bound.
-pub(crate) fn unassigned_send_section(section: &str) -> String {
+/// An unbound Pion transceiver has no sender identity, even when it
+/// reserves a sending slot for a future subscription.
+pub(crate) fn unassigned_send_section(section: &str, direction: str0m::media::Direction) -> String {
     map_lines(section, |line| {
+        if matches!(line, "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive") {
+            return Some(format!("a={direction}"));
+        }
         if line.starts_with("a=msid:")
             || line.starts_with("a=ssrc:")
             || line.starts_with("a=ssrc-group:")
@@ -796,7 +799,7 @@ a=ssrc-group:FID 1234 5678\r\n";
     #[test]
     fn unassigned_send_sections_keep_direction_without_phantom_track_identity() {
         let input = "m=video 9 X 96\r\na=mid:3\r\na=sendonly\r\na=msid:random random\r\na=ssrc:1 cname:random\r\na=ssrc-group:FID 1 2\r\na=rtpmap:96 VP8/90000\r\n";
-        let result = unassigned_send_section(input);
+        let result = unassigned_send_section(input, str0m::media::Direction::SendOnly);
         assert!(result.contains("a=sendonly\r\n"));
         assert!(!result.contains("a=msid:"));
         assert!(!result.contains("a=ssrc"));

@@ -328,6 +328,9 @@ pub(crate) struct Transport {
     pub expected: Vec<PublishedTrackSpec>,
     pub released_track_cids: HashSet<String>,
 
+    /// Pion transceiver directions for offered RTP MIDs without a bound sender.
+    pub idle_directions: HashMap<Mid, str0m::media::Direction>,
+
     // ---- single PC ----
     /// Client-offered sections we may send on (offer order).
     pub send_sections: Vec<(Mid, MediaKind)>,
@@ -603,6 +606,7 @@ impl Transport {
             publication_rtp: HashMap::new(),
             expected: Vec::new(),
             released_track_cids: HashSet::new(),
+            idle_directions: HashMap::new(),
             send_sections: Vec::new(),
             assigned: Vec::new(),
             used_mids: HashSet::new(),

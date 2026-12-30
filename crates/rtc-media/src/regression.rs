@@ -2098,6 +2098,45 @@ fn dual_pc_publisher_and_subscriber_exchange_opus_and_reliable_data() {
 }
 
 #[test]
+fn unassigned_rtp_answer_matches_pion_without_phantom_senders() {
+    use crate::sdp_munge::{section_direction, split_sections};
+    let now = Instant::now();
+    for role in [PcRole::Publisher, PcRole::Single] {
+        let mut engine = engine(now);
+        let tid = transport(&mut engine, role, now);
+        let mut client = client(now);
+        let mut change = client.sdp_api();
+        for dir in [Direction::SendRecv, Direction::RecvOnly, Direction::SendOnly] {
+            change.add_media(MediaKind::Audio, dir, None, None, None);
+        }
+        let offer = change.apply().unwrap().0.to_sdp_string();
+        for (id, first, second, expected) in [
+            (1, "sendrecv", "recvonly", ["recvonly", "sendonly", "recvonly"]),
+            (2, "sendrecv", "recvonly", ["recvonly", "sendonly", "recvonly"]),
+            (3, "recvonly", "sendrecv", ["inactive", "sendrecv", "recvonly"]),
+            (4, "sendrecv", "inactive", ["recvonly", "inactive", "recvonly"]),
+        ] {
+            let sdp = offer
+                .replacen("a=recvonly", &format!("a={second}"), 1)
+                .replacen("a=sendrecv", &format!("a={first}"), 1);
+            engine.on_remote_description(tid, SdpType::Offer, sdp, id, now);
+            let mut events = vec![];
+            engine.drain_events(&mut events);
+            let answer = events.iter().find_map(|event| match event {
+                MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => Some(sdp),
+                _ => None,
+            }).expect("local answer");
+            let sections = split_sections(answer).1;
+            assert_eq!(sections.len(), 3);
+            for (sec, expected) in sections.iter().zip(expected) {
+                assert_eq!(section_direction(sec), Some(expected), "{role:?} {sec}");
+                assert!(!sec.contains("a=msid:") && !sec.contains("a=ssrc"), "{role:?} {sec}");
+            }
+        }
+    }
+}
+
+#[test]
 fn single_pc_video_answer_preserves_publish_bitrate_hint_and_idle_send_sections() {
     let now = Instant::now();
     let mut engine = engine(now);
