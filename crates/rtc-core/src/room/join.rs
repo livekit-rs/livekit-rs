@@ -66,7 +66,14 @@ impl Room {
 
         if let Some(existing) = self.sid_by_identity(&params.identity) {
             if params.reconnect {
-                return self.resume(&existing, params, now);
+                let joined = self.resume(&existing, params, now)?;
+                // RoomManager counts every successful ResumeParticipant return,
+                // including simulated signal closure before the first response.
+                // Reuse the session's warp label without counting a new connection.
+                let warp = self.participants[&existing].rtc_warp;
+                self.lifecycle.participant_rtc_active += 1;
+                *self.lifecycle.rtc_labels.active.entry(warp).or_default() += 1;
+                return Ok(joined);
             }
             self.remove_participant(&existing, DisconnectReason::DuplicateIdentity, true, now);
         } else if params.reconnect {
@@ -533,20 +540,6 @@ impl Room {
             }
         }
 
-        // Fixed RoomManager.StartSession resume explicitly increments active,
-        // without re-counting a new RTC-connected participant.
-        self.lifecycle.participant_rtc_active += 1;
-        // `roommanager.go:412` labels that resume activation with the resumed
-        // participant's own `IsWarpEnabled()`, i.e. the same warp bit as the first
-        // activation, and `sdk=""`.
-        if let Some(p) = self.participants.get(sid) {
-            *self
-                .lifecycle
-                .rtc_labels
-                .active
-                .entry(p.rtc_warp)
-                .or_default() += 1;
-        }
         // GetOtherParticipantInfo(nil, ...) includes self only when visible.
         let all = self
             .participants

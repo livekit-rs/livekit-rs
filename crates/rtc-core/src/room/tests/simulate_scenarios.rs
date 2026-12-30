@@ -26,6 +26,10 @@ fn resume_disconnects_have_independent_windows_and_response_order() {
                 .join(resume, now + Duration::from_millis(delay))
                 .unwrap();
             assert!(joined.resumed);
+            let counters = room.lifecycle_counters();
+            assert_eq!(counters.participant_rtc_active, attempt + 1);
+            assert_eq!(counters.rtc_labels.active.get(&false), Some(&(attempt + 1)));
+            assert!(counters.rtc_labels.success.is_empty());
             let effects = room.take_effects();
             let close = effects
                 .iter()
