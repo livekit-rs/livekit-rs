@@ -312,6 +312,7 @@ impl Room {
                 if let Some(p) = self.participants.get_mut(&participant)
                     && !p.is_disconnected()
                     && p.publish_transport() == transport
+                    && !sdp_cid.is_empty()
                     && !p.is_released_cid(&sdp_cid)
                     && let Some(track) = p.info.tracks.iter_mut()
                         .chain(p.pending.iter_mut().map(|pending| &mut pending.info))
@@ -322,7 +323,18 @@ impl Room {
                     && let Some(codec) = track.codecs.iter_mut().find(|c| c.cid == cid)
                     && codec.sdp_cid.is_empty()
                 {
+                    let kind = track.kind;
                     codec.sdp_cid = sdp_cid;
+                    // A later offer may resolve an already announced MID.
+                    // Retry only this alias, leaving unrelated receivers parked.
+                    let ready: Vec<_> = p.parked_media.extract_if(.., |media| {
+                        media.transport == transport
+                            && media.kind == kind
+                            && media.msid_track_id == codec.sdp_cid
+                    }).collect();
+                    for media in ready {
+                        self.remote_media_added(media, now);
+                    }
                 }
             }
             MediaEvent::PublisherRidsChanged { participant, transport, track_sid, mid, rids } => {

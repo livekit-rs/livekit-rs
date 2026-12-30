@@ -8674,6 +8674,11 @@ fn browser_assigned_backup_id_before_primary_uses_declared_codec_priority() {
     check_codec_binding("video/VP8", Some(true), true, "browser-backup");
 }
 
+#[test]
+fn late_backup_alias_binds_parked_receiver_without_another_add_track() {
+    check_codec_binding("video/VP8", Some(false), false, "browser-backup");
+}
+
 fn check_codec_binding(
     announced_mime: &str,
     backup_first: Option<bool>,
@@ -8768,6 +8773,19 @@ fn check_codec_binding(
             media.registration = crate::media_api::PublicationRegistration::Pending;
             media.receiver_ssrc = None;
             room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        }
+        if !reverse && backup_id != "backup-cid" {
+            assert_eq!(room.participants[&owner.sid].parked_media.len(), 1);
+            room.handle_media_event(
+                MediaEvent::PublisherCodecAlias {
+                    participant: owner.sid.clone(),
+                    transport,
+                    track_sid: track_sid.clone(),
+                    cid: "backup-cid".into(),
+                    sdp_cid: backup_id.into(),
+                },
+                now,
+            );
         }
         let p = &room.participants[&owner.sid];
         assert!(p.info.tracks.is_empty());
