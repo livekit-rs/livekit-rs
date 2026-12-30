@@ -223,11 +223,18 @@ impl SourceHistory {
         self.slots = self.slots.max(requested.div_ceil(step).saturating_mul(step));
     }
 
-    fn ordinal(&self, sn: u64) -> u64 {
-        let skipped = self.padding.iter().rev()
-            .find(|(_, end, _)| *end < sn)
-            .map_or(self.prior_padding, |&(_, _, count)| count);
-        sn.saturating_sub(skipped)
+    fn ordinal(&self, sn: u64) -> Option<u64> {
+        if self.retired_through.is_some_and(|end| sn <= end) {
+            return None;
+        }
+        // Like RangeMap.GetValue, exclude the whole padding run. Its
+        // sequence numbers must never resolve to adjacent media slots.
+        let skipped = match self.padding.iter().rev().find(|&&(start, _, _)| start <= sn) {
+            Some(&(_, end, _)) if sn <= end => return None,
+            Some(&(_, _, count)) => count,
+            None => self.prior_padding,
+        };
+        Some(sn.saturating_sub(skipped))
     }
 
     fn observe(&mut self, now: Instant, sn: u64, blank: bool) {
@@ -256,13 +263,12 @@ impl SourceHistory {
             }
             return;
         }
-        if self.retired_through.is_some_and(|end| sn <= end) {
-            return;
-        }
         // BufferBase inserts late packets (including late padding) into
         // the bucket. They may advance its head past the last media packet
         // even though an excluded padding packet is newer on the wire.
-        let ordinal = self.ordinal(sn);
+        let Some(ordinal) = self.ordinal(sn) else {
+            return;
+        };
         if ordinal > self.bucket_head {
             self.bucket_head = ordinal;
             if self.slots > 0 {
@@ -299,13 +305,15 @@ impl SourceHistory {
             let floor = self.bucket_head.saturating_sub(self.slots - 1);
             self.floor.fetch_max(floor, Ordering::Relaxed);
         }
-        SourceWindow {
-            floor: if self.retired_through.is_some_and(|end| sn <= end) {
-                std::sync::Weak::new()
-            } else {
-                Arc::downgrade(&self.floor)
+        match self.ordinal(sn) {
+            Some(ordinal) => SourceWindow {
+                floor: Arc::downgrade(&self.floor),
+                ordinal,
             },
-            ordinal: self.ordinal(sn),
+            None => SourceWindow {
+                floor: std::sync::Weak::new(),
+                ordinal: 0,
+            },
         }
     }
 }
@@ -340,7 +348,7 @@ mod source_history_tests {
             stream.history.observe(now, 10, false);
             let fresh = stream.history.window(500, 0, 10);
             assert!(fresh.readable());
-            assert_eq!(stream.history.ordinal(10), 10);
+            assert_eq!(stream.history.ordinal(10), Some(10));
             stream.history.observe(now, 310, false);
             assert!(!fresh.readable());
         }
@@ -415,6 +423,26 @@ mod source_history_tests {
     }
 
     #[test]
+    fn excluded_padding_cannot_alias_media_or_advance_the_ring_on_replay() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        history.observe(now, 100, false);
+        let first = history.window(500, 0, 100);
+        history.observe(now, 399, false);
+        for sn in 400..=402 {
+            history.observe(now, sn, true);
+        }
+        for sn in 400..=402 {
+            history.observe(now, sn, false);
+            assert!(!history.window(500, 0, sn).readable());
+            assert!(first.readable());
+        }
+        history.observe(now, 403, false);
+        assert!(!first.readable());
+        assert!(history.window(500, 0, 403).readable());
+    }
+
+    #[test]
     fn bounded_padding_keeps_the_offset_before_the_first_remaining_run() {
         let mut history = SourceHistory::default();
         let now = Instant::now();
@@ -423,9 +451,9 @@ mod source_history_tests {
         }
         assert_eq!(history.padding.len(), 100);
         assert!(!history.window(500, 0, 0).readable());
-        assert_eq!(history.ordinal(2), 1);
+        assert_eq!(history.ordinal(2), Some(1));
         assert!(history.window(500, 0, 2).readable());
-        assert_eq!(history.ordinal(202), 101);
+        assert_eq!(history.ordinal(202), Some(101));
     }
 
     #[test]
