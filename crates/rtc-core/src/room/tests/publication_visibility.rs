@@ -1598,3 +1598,51 @@ fn publisher_rid_reoffer_updates_bound_video_without_republishing() {
     assert_eq!(track.codecs[0].layers[0].rid, "f");
     assert!(room.take_effects().is_empty());
 }
+
+#[test]
+fn resume_during_deferred_publication_preserves_the_track_until_first_rtp() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, Pending, vec![])),
+        now,
+    );
+    let track = room.participants[&alice.sid].deferred_publications[0]
+        .info
+        .sid
+        .clone();
+    let mut reconnect = params("alice", 16, true);
+    reconnect.reconnect = true;
+    reconnect.participant_sid = Some(alice.sid.clone());
+    let now = now + Duration::from_secs(1);
+    let resumed = room.join(reconnect, now).unwrap();
+    let sync = |sid| {
+        SessionRequest::SyncState(SyncState {
+            publish_tracks: vec![sid],
+            publish_data_tracks: vec![],
+            track_sids_disabled: vec![],
+            subscribe: true,
+            subscription_track_sids: vec![],
+        })
+    };
+    room.handle_request(&alice.sid, resumed.generation, sync(track.clone()), now);
+    assert!(room.participants.contains_key(&alice.sid));
+    assert_eq!(room.published_track_count(), 0);
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            track_sid: track.clone(),
+            mime_type: "audio/opus".into(),
+            layers: vec![],
+        },
+        now,
+    );
+    assert!(room.participants[&alice.sid].published(&track).is_some());
+    room.handle_request(
+        &alice.sid,
+        resumed.generation,
+        sync(TrackSid::from("unknown")),
+        now,
+    );
+    assert!(!room.participants.contains_key(&alice.sid));
+}

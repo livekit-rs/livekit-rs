@@ -450,19 +450,25 @@ impl Room {
 
     /// SyncState after resume (signaling.md §11.1 step 8).
     fn sync_state(&mut self, sid: &ParticipantSid, state: SyncState, now: Instant) {
-        let missing = match self.participants.get(sid) {
-            Some(p) => state
-                .publish_tracks
-                .iter()
-                .any(|t| p.published(t).is_none() && !p.pending.iter().any(|pt| &pt.info.sid == t)),
-            None => return,
+        let Some(p) = self.participants.get(sid) else {
+            return;
         };
-        let data_missing = self.participants.get(sid).is_none_or(|p| {
-            state
-                .publish_data_tracks
-                .iter()
-                .any(|track| !p.info.data_tracks.iter().any(|t| &t.sid == track))
+        // Go GetPendingTrack checks the first declaration for each CID.
+        // SDP binding moves a declaration out of pending here, before the
+        // receiver actually fires. A queued replacement can also be the head.
+        let missing = state.publish_tracks.iter().any(|t| {
+            p.published(t).is_none()
+                && !p.pending.iter().any(|pt| &pt.info.sid == t)
+                && !p.deferred_publications.iter().any(|d| &d.info.sid == t)
+                && !p
+                    .queued
+                    .values()
+                    .any(|q| q.front().is_some_and(|pt| &pt.info.sid == t))
         });
+        let data_missing = state
+            .publish_data_tracks
+            .iter()
+            .any(|track| !p.info.data_tracks.iter().any(|t| &t.sid == track));
         if missing || data_missing {
             return self.full_reconnect(sid, now);
         }
