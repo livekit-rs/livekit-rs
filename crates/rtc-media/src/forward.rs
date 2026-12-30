@@ -3334,37 +3334,32 @@ impl MediaEngine {
             && let Some(budget) = t.recovery_capacity()
         {
             for (index, di) in video.iter().enumerate() {
-                if let Some(&LayerChange::Upgrade(target)) = changes.get(di) {
-                    allocator::cooperative_upgrade(
+                let donors = match changes.get(di) {
+                    Some(&LayerChange::Upgrade(target)) => allocator::cooperative_upgrade(
                         &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause, target,
-                    );
-                } else if matches!(changes.get(di), Some(LayerChange::Resume)) && !fixed_grants[index].valid() {
-                    allocator::cooperative_resume(
-                        &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause,
-                    );
-                }
-            }
-        }
-        // Go ProvisionalAllocateGetBestWeightedTransition releases the old
-        // reservation when all subscribed layers are dry. It explicitly
-        // selects the locked layer, even during a pending downgrade. Commit
-        // that layer at its live price, without carrying the old fallback.
-        if let AllocationPass::Cooperative(changes) = pass {
-            for (index, (&di, grant)) in video.iter().zip(&mut fixed_grants).enumerate() {
-                // An unaffordable upgrade is a bandwidth pause, not a dry donor.
-                if grant.valid() || matches!(changes.get(&di), Some(LayerChange::Upgrade(_))) {
-                    continue;
-                }
-                let Some(d) = downs.get(di) else { continue };
-                if !d.last_grant.valid() || tracks[index].exempt {
-                    continue;
-                }
-                tracks[index].bitrates = tracks[index].recovery_rates();
-                released.push(index);
-                if let Some(up) = ups.get(d.up) {
-                    let current = d.current_layer(up);
-                    if current.valid() && tracks[index].cap().valid() {
-                        *grant = current;
+                    ),
+                    Some(LayerChange::Resume) if !fixed_grants[index].valid() => {
+                        allocator::cooperative_resume(
+                            &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause,
+                        )
+                    }
+                    _ => continue,
+                };
+                // Go commits contributing tracks before handling the next
+                // allocateTrack event. A dry donor can still be sending a
+                // locked RID above its new cap. Replace its stale reservation
+                // with that live cost before computing the next headroom.
+                for peer in donors {
+                    let track = &mut tracks[peer];
+                    track.bitrates = track.recovery_rates();
+                    if !released.contains(&peer) {
+                        released.push(peer);
+                    }
+                    if track.cap().valid()
+                        && let Some(d) = downs.get(video[peer])
+                        && let Some(up) = ups.get(d.up)
+                    {
+                        fixed_grants[peer] = d.current_layer(up);
                     }
                 }
             }

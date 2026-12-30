@@ -715,13 +715,13 @@ pub(crate) fn cooperative_resume(
     index: usize,
     capacity: u64,
     allow_pause: bool,
-) {
+) -> Vec<usize> {
     let track = tracks[index].for_recovery();
     let cap = track.cap();
     let Some(base) = next_boost_layer(&track.bitrates, LayerGrant::PAUSED, cap) else {
-        return;
+        return Vec::new();
     };
-    cooperative_upgrade(tracks, grants, index, capacity, allow_pause, base);
+    cooperative_upgrade(tracks, grants, index, capacity, allow_pause, base)
 }
 
 /// A pending downgrade can lose its target sample while the higher
@@ -734,7 +734,7 @@ pub(crate) fn cooperative_upgrade(
     capacity: u64,
     allow_pause: bool,
     target: LayerGrant,
-) {
+) -> Vec<usize> {
     let from = grants[index];
     let previous = tracks[index].cost(from);
     let track = tracks[index].for_recovery();
@@ -766,7 +766,7 @@ pub(crate) fn cooperative_upgrade(
             if best.above(from) {
                 grants[index] = best;
             }
-            return;
+            return Vec::new();
         }
     }
 
@@ -791,8 +791,14 @@ pub(crate) fn cooperative_upgrade(
             }
         }
     }
+    // Only committed dry offers release a reservation. A paused
+    // requester must never be mistaken for a contributing track.
+    let mut released = Vec::new();
     if acquired >= required {
         for (peer, grant) in offers {
+            if !grant.valid() {
+                released.push(peer);
+            }
             grants[peer] = grant;
         }
     }
@@ -801,6 +807,7 @@ pub(crate) fn cooperative_upgrade(
     } else {
         LayerGrant::PAUSED
     };
+    released
 }
 
 #[cfg(test)]

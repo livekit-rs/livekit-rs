@@ -5240,11 +5240,24 @@ fn flush_after_unpublish_does_not_block_a_surviving_video_grant() {
 
 #[test]
 fn cooperative_donor_keeps_locked_rid_while_subscribed_layers_are_dry() {
+    check_dry_donor(false, false);
+}
+
+#[test]
+fn cooperative_batch_prices_released_donor_before_second_resume() {
+    check_dry_donor(true, false);
+    check_dry_donor(true, true);
+}
+
+fn check_dry_donor(second: bool, batch: bool) {
     let now = Instant::now();
     let (mut e, tid, waiting, mut peer, _) = peer_stats_connected_fixture(now);
     let donor = add_managed_track(&mut e, &mut peer, tid, now, "TR_switching".into(), 600_000);
+    let other = second.then(|| {
+        add_managed_track(&mut e, &mut peer, tid, now, "TR_second".into(), 500_000)
+    });
     let at = now + Duration::from_secs(1);
-    for di in [waiting, donor] {
+    for di in [waiting, donor].into_iter().chain(other) {
         let d = e.downs.get_mut(di).unwrap();
         let up = e.ups.get_mut(d.up).unwrap();
         up.configure_bitrate_reports(Default::default());
@@ -5267,7 +5280,8 @@ fn cooperative_donor_keeps_locked_rid_while_subscribed_layers_are_dry() {
             d.last_grant = crate::allocator::LayerGrant::PAUSED;
             d.last_requested_bps = 0;
             d.allocation_deficient = true;
-            up.record_bitrate_bytes(0, 0, 37_500, now);
+            let bytes = if Some(di) == other { 62_500 } else if second { 12_500 } else { 37_500 };
+            up.record_bitrate_bytes(0, 0, bytes, now);
         }
         up.advance_bitrate_reports(at);
     }
@@ -5275,8 +5289,19 @@ fn cooperative_donor_keeps_locked_rid_while_subscribed_layers_are_dry() {
     t.spec.allow_pause = true;
     t.allocator_deficient = true;
     t.committed_channel_capacity_bps = 600_000;
-    e.allocate_changed_tracks(tid, &[waiting], at, false);
-    assert_eq!(e.downs.get(waiting).unwrap().last_requested_bps, 300_000);
+    let changes: Vec<_> = std::iter::once(waiting).chain(other).collect();
+    if batch {
+        e.allocate_changed_tracks(tid, &changes, at, false);
+    } else {
+        for di in changes {
+            e.allocate_changed_tracks(tid, &[di], at, false);
+        }
+    }
+    assert_eq!(e.downs.get(waiting).unwrap().last_requested_bps, if second { 100_000 } else { 300_000 });
+    if let Some(di) = other {
+        // The 400 kbps locked stream cannot fund a 500 kbps second resume.
+        assert!(!e.downs.get(di).unwrap().last_grant.valid(), "batch={batch}");
+    }
     let d = e.downs.get(donor).unwrap();
     assert_eq!(d.last_grant.spatial, 1);
     assert_eq!(d.target, 1);
