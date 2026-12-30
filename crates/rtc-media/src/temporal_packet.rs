@@ -167,10 +167,7 @@ impl Receivers {
         // received while muted are still needed by later frames.
         let sample = !paused && !encoding.calculated;
         if codec == Codec::H265 {
-            // Go's H26x calculator clamps a negative temporal ID to layer zero.
-            // The bitrate tracker separately skips packets with no valid layer.
-            if sample && let Some(&header) = payload.get(1) {
-                let temporal = (header & 7).saturating_sub(1);
+            if sample && let Some(temporal) = hevc_temporal(payload) {
                 encoding.using_dd = false;
                 encoding.calculated = encoding.hevc.get_or_insert_with(Default::default)
                     .observe(sequence as u16, timestamp, usize::from(temporal));
@@ -185,9 +182,19 @@ impl Receivers {
                 };
                 encoding.dd.max_layer(packet.maximum.0, packet.maximum.1);
                 if sample {
+                    // BufferBase parses DD first, then validates VP8 even with DD.
+                    // VP8 has one spatial layer per encoding and uses the DD TID.
+                    let spatial = if codec == Codec::Vp8 {
+                        if str0m::rtp::Vp8Descriptor::parse(payload).is_err() {
+                            return;
+                        }
+                        0
+                    } else {
+                        packet.spatial
+                    };
                     encoding.dd.observe(
                         packet.frame,
-                        packet.spatial,
+                        spatial,
                         packet.temporal,
                         timestamp,
                         &packet.diffs,
@@ -382,6 +389,26 @@ mod receiver_domain_tests {
         }
     }
     #[test]
+    fn vp8_dd_rejects_truncated_media_but_retains_the_template() {
+        let mut receivers = Receivers::default();
+        for frame in 0..24u16 {
+            let values = dd(100 + frame, frame == 0);
+            let payload: &[u8] = if frame < 12 { &[0x10] } else { &[0x10, 1] };
+            let packet = obs(
+                1000 + u64::from(frame),
+                3000 + u32::from(frame) * 6000,
+                payload,
+                &values,
+            );
+            receivers.observe(7, 0, true, Codec::Vp8, packet);
+            if frame == 11 {
+                assert_eq!(receivers.rates(0), [0.0; 4]);
+            }
+        }
+        assert_eq!(receivers.rates(0), [17.142857, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn mute_pauses_sampling_but_keeps_the_descriptor_template() {
         let mut receivers = Receivers::default();
         for frame in 0..24u16 {
@@ -402,7 +429,7 @@ mod receiver_domain_tests {
     }
 
     #[test]
-    fn h265_missing_temporal_id_keeps_fps_contiguous_without_bitrate_credit() {
+    fn h265_zero_temporal_id_plus_one_breaks_the_frame_run() {
         let mut receivers = Receivers::default();
         let values = Default::default();
         for frame in 0..=60u32 {
@@ -411,6 +438,11 @@ mod receiver_domain_tests {
                 assert_eq!(hevc_temporal(&payload), None);
             }
             let packet = obs(u64::from(frame), frame * 3000, &payload, &values);
+            receivers.observe(7, 0, false, Codec::H265, packet);
+        }
+        assert_eq!(receivers.rates(0), [0.0; 4]);
+        for frame in 61..=84u32 {
+            let packet = obs(u64::from(frame), frame * 3000, &[0x02, 1, 0x80], &values);
             receivers.observe(7, 0, false, Codec::H265, packet);
         }
         assert_eq!(receivers.rates(0), [30.0, 0.0, 0.0, 0.0]);

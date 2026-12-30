@@ -1569,9 +1569,9 @@ impl MediaEngine {
                             data.logical_rtp_bytes,
                             data.packet.timestamp,
                         );
-                    }
-                    if codec == str0m::format::Codec::H265 {
-                        self.observe_temporal_packet(tid, &data);
+                        if codec == str0m::format::Codec::H265 {
+                            self.observe_temporal_packet(tid, &data);
+                        }
                     }
                 }
                 // Count fragments even when no frame is emitted before the
