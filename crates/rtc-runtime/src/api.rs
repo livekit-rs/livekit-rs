@@ -33,13 +33,15 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// Captured owner-side termination target. The actor wakes cleanup on actual
-/// signal closure, participant leave, or replacement of the captured generation.
+/// Captured owner-side termination target. A signal generation can retire
+/// while its participant remains in the room with active media.
 pub struct AgentParticipantScope {
     pub participant_sid: ParticipantSid,
     pub signal_generation: SessionGeneration,
     pub signal_retired: bool,
     pub session_retirement: Option<watch::Receiver<()>>,
+    /// Closed on participant departure. Only a tracked job gets a grace period.
+    pub job_departure: Option<watch::Receiver<()>>,
 }
 
 pub(crate) enum AgentParticipantLookup {

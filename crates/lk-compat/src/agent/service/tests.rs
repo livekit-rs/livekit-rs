@@ -534,7 +534,7 @@ async fn dispatch_deleted_while_assignment_write_is_pending_removes_actual_agent
     use rtc_core::ids::Identity;
     let (manager, net, service, mut outgoing) = fixture().await;
     let key = RoomKey::new(ProjectId::local(), "late-agent-unit");
-    manager
+    let room = manager
         .create_room(key.clone(), Default::default())
         .await
         .unwrap();
@@ -569,7 +569,7 @@ async fn dispatch_deleted_while_assignment_write_is_pending_removes_actual_agent
         )
         .unwrap();
     let assignment = receive(&mut outgoing).await; // deliberately hold writer receipt
-    let _session = join_agent(&manager, &key, "late-agent").await;
+    let session = join_agent(&manager, &key, "late-agent").await;
     manager
         .delete_agent_dispatch(&key, "AD_late")
         .await
@@ -579,6 +579,20 @@ async fn dispatch_deleted_while_assignment_write_is_pending_removes_actual_agent
     assert!(
         matches!(termination.message.message,Some(pb::server_message::Message::Termination(t)) if t.job_id==job.id)
     );
+    let mut scope = manager
+        .agent_participant_scope(&key, room.sid, &Identity("late-agent".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut departure = scope.job_departure.take().expect("committed agent job");
+    let mut resume = agent_join_params(&key, "late-agent");
+    resume.reconnect = true;
+    resume.participant_sid = Some(session.participant_sid.clone());
+    let _resumed = manager.join(resume).await.unwrap();
+    drop(session);
+    assert!(scope.session_retirement.unwrap().changed().await.is_err());
+    assert_eq!(departure.has_changed().ok(), Some(false));
+    let started = tokio::time::Instant::now();
     termination.written.send(Ok(())).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -594,6 +608,8 @@ async fn dispatch_deleted_while_assignment_write_is_pending_removes_actual_agent
     })
     .await
     .expect("a genuine late assignment must use the same guarded removal lifecycle");
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(departure.changed().await.is_err());
     assert!(
         manager
             .list_agent_dispatches(&key, Some("AD_late"))

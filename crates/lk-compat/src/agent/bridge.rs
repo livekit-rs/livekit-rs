@@ -402,7 +402,6 @@ impl Bridge {
     }
     fn begin_commit(&mut self, assigned: Assigned) {
         let manager = self.manager.clone();
-        let cancelled = self.cancelled(&assigned.context);
         let id = assigned.job.id.clone();
         self.committing.insert(id.clone(), assigned.clone());
         let job_store = self.job_store.clone();
@@ -420,17 +419,20 @@ impl Bridge {
             {
                 tracing::warn!(job_id=%assigned.job.id,%error,"agent job store failed");
             }
-            let stored = if cancelled { false } else {
-                match manager.commit_agent_job(
+            // Accepted launches still belong to a draining dispatch. The room
+            // rejects stale generations and keeps draining jobs out of listings.
+            let stored = match manager
+                .commit_agent_job(
                     &assigned.context.key,
                     assigned.context.room_sid.clone(),
                     to_record(&assigned.job),
-                ).await {
-                    Ok(()) => true,
-                    Err(error) => {
-                        tracing::warn!(job_id=%assigned.job.id,%error,"agent job running state commit failed");
-                        false
-                    }
+                )
+                .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(job_id=%assigned.job.id,%error,"agent job running state commit failed");
+                    false
                 }
             };
             (assigned.job.id.clone(), assigned, stored)
@@ -574,34 +576,17 @@ async fn cleanup_job(
         .agent_participant_scope(&owned.key, owned.room_sid.clone(), &identity)
         .await
     {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        let retired = participant.signal_retired
-            || if let Some(signal) = participant.session_retirement.as_mut() {
-                // The room actor completes this receipt after observing actual
-                // signal closure, participant leave, or session replacement.
-                // The removal check still requires the original generation.
-                tokio::time::timeout_at(deadline, signal.changed())
-                    .await
-                    .is_ok()
-            } else {
-                false
-            };
-        if retired {
-            match manager
-                .remove_agent_participant(
-                    &owned.key,
-                    owned.room_sid.clone(),
-                    identity.clone(),
-                    participant.participant_sid.clone(),
-                    Some(participant.signal_generation),
-                )
+        // Go DeleteAgentDispatch waits for agentJob.participantLeft, not
+        // signal EOF. An ICE-connected agent can still be draining media.
+        if let Some(departure) = participant.job_departure.as_mut()
+            && tokio::time::timeout(std::time::Duration::from_secs(3), departure.changed())
                 .await
-            {
-                Ok(false) => {} // The captured participant resumed signaling.
-                _ => return,    // Removed, already left, or original room retired.
-            }
+                .is_ok()
+        {
+            return;
         }
-        tokio::time::sleep_until(deadline).await;
+        // No tracked job, or the grace period expired. The owner checks both
+        // SIDs before removal so a replacement participant cannot be evicted.
         let _ = manager
             .remove_agent_participant(
                 &owned.key,

@@ -322,6 +322,8 @@ pub(crate) struct RoomTask {
     // Agent cleanup observes actual room signal state, even after the output
     // slot closes but before the matching transport handle reports EOF.
     agent_signal_retirements: HashMap<ParticipantSid, (SessionGeneration, watch::Sender<()>)>,
+    // A resumed signal keeps the same participant and departure notification.
+    agent_departures: HashMap<ParticipantSid, watch::Sender<()>>,
     agent_admissions: watch::Sender<()>,
     // The task is the sole owner; disposal never survives into a same-name room.
     agent_dispatches: BTreeMap<String, AgentDispatchRecord>,
@@ -405,6 +407,7 @@ impl RoomTask {
             idle_hold: Arc::new(crate::idle_hold::IdleHoldState::default()),
             sessions: HashMap::new(),
             agent_signal_retirements: HashMap::new(),
+            agent_departures: HashMap::new(),
             agent_admissions: watch::channel(()).0,
             agent_dispatches: BTreeMap::new(),
             max_agent_dispatches_per_room: cfg.limits.max_agent_dispatches_per_room,
@@ -1095,7 +1098,15 @@ impl RoomTask {
                             .get(&p.sid)
                             .filter(|(current, _)| *current == generation)
                             .map(|(_, tx)| tx.subscribe());
+                        let job_departure = self.agent_jobs_by_identity.contains_key(&identity.0)
+                            .then(|| {
+                                self.agent_departures
+                                    .entry(p.sid.clone())
+                                    .or_insert_with(|| watch::channel(()).0)
+                                    .subscribe()
+                            });
                         Some(crate::api::AgentParticipantScope {
+                            job_departure,
                             participant_sid: p.sid,
                             signal_generation: generation,
                             signal_retired: session_retirement.is_none(),
@@ -1544,6 +1555,7 @@ impl RoomTask {
                             );
                         }
                         self.agent_signal_retirements.remove(&participant.sid);
+                        self.agent_departures.remove(&participant.sid);
                         self.agent_publishers.remove(&participant.sid);
                         if let Some(job_id) =
                             self.agent_jobs_by_identity.remove(&participant.identity.0)
