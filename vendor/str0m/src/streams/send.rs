@@ -194,6 +194,7 @@ pub struct StreamTx {
     publisher_sample: Option<(std::time::SystemTime, u64, Frequency)>,
     publisher_slow: bool,
     last_forwarded_sr_rtp: Option<u64>,
+    sr_first_seq: Option<u64>,
     sr_packets: u32,
     sr_octets: u32,
 
@@ -511,6 +512,7 @@ impl StreamTx {
             publisher_sample: None,
             publisher_slow: false,
             last_forwarded_sr_rtp: None,
+            sr_first_seq: None,
             sr_packets: 0,
             sr_octets: 0,
             last_emitted: None,
@@ -684,6 +686,7 @@ impl StreamTx {
         self.publisher_slow = false;
         self.publisher_report = None;
         self.last_forwarded_sr_rtp = None;
+        self.sr_first_seq = None;
         self.sr_packets = 0;
         self.sr_octets = 0;
         self.remote_feedback_rtt = Duration::from_millis(70);
@@ -1483,6 +1486,9 @@ impl StreamTx {
             } else if !retired {
                 self.stats.media_packets += 1;
                 self.rr_rtt.primary(*seq_no);
+                // Only media can extend the sender report range backwards.
+                let first = self.sr_first_seq.get_or_insert(*seq_no);
+                *first = (*first).min(*seq_no);
                 self.debug_primary
                     .observe(*seq_no, header.timestamp, header.marker);
             }
@@ -1503,7 +1509,10 @@ impl StreamTx {
         };
         // Count complete RTP packets, including same-SSRC retransmissions and
         // padding after startup, but not separate RTX or retired subscriptions.
-        if !retired && header.ssrc == self.ssrc && self.rr_rtt.has_primary() {
+        if !retired
+            && header.ssrc == self.ssrc
+            && self.sr_first_seq.is_some_and(|first| *seq_no >= first)
+        {
             self.sr_packets = self.sr_packets.wrapping_add(1);
             self.sr_octets = self.sr_octets.wrapping_add((charged + body_len) as u32);
         }
@@ -2528,6 +2537,7 @@ impl StreamTx {
         self.publisher_slow = false;
         self.publisher_report = None;
         self.last_forwarded_sr_rtp = None;
+        self.sr_first_seq = None;
         self.sr_packets = 0;
         self.sr_octets = 0;
         if let Some(p) = &mut self.playout {
@@ -4383,6 +4393,40 @@ mod test {
         assert_ne!(stream.debug_primary_packets(), (None, None));
         assert!(stream.rtx_cache.get_cached_packet_by_seq_no(11.into()).is_none());
         assert!(!stream.rtx_budget.as_mut().unwrap().allow());
+    }
+
+    #[test]
+    fn sender_report_excludes_padding_before_first_primary_across_wrap() {
+        let now = Instant::now();
+        let mut codecs = CodecConfig::empty();
+        codecs.enable_opus(true, false);
+        let mut stream = StreamTx::new(42.into(), None, MidRid("aud".into(), None), false, 1200);
+        stream.kind = Some(MediaKind::Audio);
+        let mut buf = Vec::new();
+        for (seq, padding, packets, octets) in [
+            (65534u64, true, 0, 0),
+            (65536, false, 1, 15),
+            (65535, true, 1, 15),
+            (65538, false, 2, 30),
+            (65537, true, 3, 43),
+        ] {
+            let write = if padding {
+                RtpWrite::padding_only(111.into(), seq.into(), 1000, now)
+            } else {
+                RtpWrite::new(111.into(), seq.into(), 1000, now, vec![0xf8, 0xff, 0xfe])
+            };
+            stream.write_rtp(write);
+            stream.send_queue.handle_timeout(now);
+            let receipt = stream
+                .poll_packet(now, &ExtensionMap::empty(), None, codecs.params(), &mut buf)
+                .unwrap();
+            assert_eq!(*receipt.seq_no, seq);
+            assert_eq!(
+                (stream.sr_packets, stream.sr_octets),
+                (packets, octets),
+                "seq={seq}"
+            );
+        }
     }
 
     #[test]
