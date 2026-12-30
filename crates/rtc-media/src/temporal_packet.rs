@@ -103,6 +103,7 @@ pub(crate) struct Receivers {
 /// needs sequence plus header extensions, the VP9 calculator needs the picture
 /// identifier in the payload, and both need the RTP timestamp.
 pub(crate) struct PacketObs<'a> {
+    paused: bool,
     pub(crate) sequence: u64,
     pub(crate) timestamp: u32,
     pub(crate) payload: &'a [u8],
@@ -139,6 +140,7 @@ impl Receivers {
         packet: PacketObs<'_>,
     ) {
         let PacketObs {
+            paused,
             sequence,
             timestamp,
             payload,
@@ -161,8 +163,11 @@ impl Receivers {
                 ..Default::default()
             };
         }
+        // Like BufferBase.doFpsCalc, pause only sampling. Descriptor templates
+        // received while muted are still needed by later frames.
+        let sample = !paused && !encoding.calculated;
         if codec == Codec::H265 {
-            if !encoding.calculated && let Some(temporal) = hevc_temporal(payload) {
+            if sample && let Some(temporal) = hevc_temporal(payload) {
                 encoding.using_dd = false;
                 encoding.calculated = encoding.hevc.get_or_insert_with(Default::default)
                     .observe(sequence as u16, timestamp, usize::from(temporal));
@@ -176,7 +181,7 @@ impl Receivers {
                     return;
                 };
                 encoding.dd.max_layer(packet.maximum.0, packet.maximum.1);
-                if !encoding.calculated {
+                if sample {
                     encoding.dd.observe(
                         packet.frame,
                         packet.spatial,
@@ -201,13 +206,13 @@ impl Receivers {
                 return;
             }
         }
-        if codec == Codec::Vp8 && !encoding.calculated {
+        if codec == Codec::Vp8 && sample {
             if let Some((picture, temporal)) = vp8_header(payload) {
                 encoding.vpx[0].observe(picture, temporal, timestamp, 90000);
                 encoding.calculated = encoding.vpx[0].completed();
             }
         } else if codec == Codec::Vp9
-            && !encoding.calculated
+            && sample
             && let Some((picture, spatial, temporal)) = vp9_header(payload)
         {
             if let Some(rate) = encoding.vpx.get_mut(spatial) {
@@ -271,6 +276,7 @@ impl MediaEngine {
             per_encoding,
             data.params.spec().codec,
             PacketObs {
+                paused: up.muted,
                 sequence: *data.packet.seq_no,
                 timestamp: data.packet.time.numer() as u32,
                 payload: &data.packet.payload,
@@ -365,12 +371,33 @@ mod receiver_domain_tests {
         values: &'a str0m::rtp::ExtensionValues,
     ) -> PacketObs<'a> {
         PacketObs {
+            paused: false,
             sequence,
             timestamp,
             payload,
             values,
         }
     }
+    #[test]
+    fn mute_pauses_sampling_but_keeps_the_descriptor_template() {
+        let mut receivers = Receivers::default();
+        for frame in 0..24u16 {
+            let values = dd(100 + frame, frame == 0);
+            let mut packet = obs(
+                1000 + u64::from(frame),
+                3000 + u32::from(frame) * 6000,
+                &[0x40],
+                &values,
+            );
+            packet.paused = frame < 12;
+            receivers.observe(10, 0, false, Codec::Vp9, packet);
+            if frame == 11 {
+                assert_eq!(receivers.rates(0), [0.0; 4]);
+            }
+        }
+        assert!(receivers.rates(0)[0] > 0.0);
+    }
+
     #[test]
     fn h265_rate_waits_for_contiguous_frames_and_resets_per_source() {
         let mut receivers = Receivers::default();
