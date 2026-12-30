@@ -21,6 +21,7 @@ enum ReportProfile {
     AssembledVp8,
     H26x { codec: Codec, complete: bool },
     MissingDd,
+    MissingAv1Dd,
     IndependentFallback,
     PauseResume,
     MixedRepair,
@@ -37,12 +38,14 @@ fn report_after(
     let h26x = matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::UnassembledVp8);
     let assembled = h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
-    let missing_dd = profile == ReportProfile::MissingDd;
+    let missing_av1 = profile == ReportProfile::MissingAv1Dd;
+    let missing_dd = missing_av1 || profile == ReportProfile::MissingDd;
     let two_fragments = assembled || missing_dd;
     let vp8 = matches!(profile, ReportProfile::Vp8Dd | ReportProfile::Vp8PictureDd
         | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
     let selected = match profile {
         ReportProfile::H26x { codec, .. } => codec,
+        _ if missing_av1 => Codec::Av1,
         _ if vp8 => Codec::Vp8,
         _ => Codec::Vp9,
     };
@@ -124,6 +127,7 @@ fn report_after(
         .clear_codecs()
         .set_rtp_mode(true)
         .enable_vp8(vp8)
+        .enable_av1(missing_av1)
         .enable_vp9(selected == Codec::Vp9);
     let builder = if h26x {
         crate::codecs::configure_codecs(
@@ -276,7 +280,9 @@ fn report_after(
             } else if two_fragments {
                 let mut api = peer.direct_api();
                 let writer = api.stream_tx_by_mid(mid, None).unwrap();
-                let mut start_payload = if selected == Codec::H264 {
+                let mut start_payload = if missing_av1 {
+                    vec![0x58, 0x08]
+                } else if selected == Codec::H264 {
                     vec![0x7c, if unassembled { 0x87 } else { 0x85 }]
                 } else if selected == Codec::H265 {
                     if unassembled { vec![0x44, 1, 0x80] } else { vec![0x62, 1, 0x93] }
@@ -287,6 +293,7 @@ fn report_after(
                 };
                 start_payload.resize(90, 0);
                 let mut end_payload = match selected {
+                    Codec::Av1 => vec![0x90, 0],
                     Codec::H264 => vec![0x7c, 0x45],
                     Codec::H265 => vec![0x62, 1, 0x53],
                     Codec::Vp8 => vec![0],
@@ -473,7 +480,7 @@ fn report_after(
     );
     let up = engine.ups.get(ui).unwrap();
     if two_fragments {
-        assert_eq!(up.svc, missing_dd);
+        assert_eq!(up.svc, missing_dd && !missing_av1);
         assert_eq!(up.dd_source.engaged(), missing_dd);
         assert!(!up.one_dd.engaged(0) && !up.av1_packets.is_active());
         assert_eq!(
@@ -778,6 +785,17 @@ fn independent_vp9_missing_dd_prices_the_payload_temporal_layers() {
     engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
     assert_eq!(
         report_after(engine, TrackSource::Camera, now, ReportProfile::IndependentFallback),
+        [Some(Duration::from_millis(125)), None, None],
+    );
+}
+
+#[test]
+fn missing_dd_av1_charges_logical_rtp_at_the_configured_interval() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::MissingAv1Dd),
         [Some(Duration::from_millis(125)), None, None],
     );
 }

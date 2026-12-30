@@ -937,7 +937,10 @@ impl MediaEngine {
             up.mime
                 .eq_ignore_ascii_case(codecs::mime_of(data.params.spec().codec))
                 && ((up.uses_av1_original_packets(data.rid)
-                    && (up.av1_packets.is_active() || up.dd_source.uses_vp9_payload()))
+                    && (up.av1_packets.is_active()
+                        || up.dd_source.uses_vp9_payload()
+                        || (data.params.spec().codec == str0m::format::Codec::Av1
+                            && up.dd_source.engaged())))
                     || up
                         .one_dd_layer(&up.mime, data.rid)
                         .is_some_and(|layer| up.one_dd.engaged(layer)))

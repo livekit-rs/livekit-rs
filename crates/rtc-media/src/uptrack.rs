@@ -1494,6 +1494,11 @@ impl UpTrack {
             // worker, then AddTracker still requires an entry for each layer.
             return Some(intervals.map(|layer| layer.and(intervals[0])));
         }
+        // Before the first descriptor, AV1 uses the ordinary layer tracker.
+        // Missing DD does not disable its parser as it does for VP9.
+        if self.mime.eq_ignore_ascii_case("video/av1") && self.dd_source.engaged() {
+            return self.bitrate_intervals;
+        }
         // VP9 payload fallback uses the ordinary per-layer tracker. A legacy
         // frame-assembled SVC source keeps its existing shared cost window.
         if (self.svc && !self.dd_source.uses_vp9_payload() && !self.vp9_spatial_packets())

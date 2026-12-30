@@ -462,22 +462,15 @@ impl MediaEngine {
                 }
                 if codec == Codec::Vp9 {
                     up.svc = true;
-                    up.on_frame(
-                        info.spatial,
-                        None,
-                        usize::from(info.temporal),
-                        data.logical_rtp_bytes,
-                        now,
-                    );
-                } else {
-                    up.on_frame(
-                        info.spatial,
-                        None,
-                        usize::from(info.temporal),
-                        packet.payload.len(),
-                        now,
-                    );
                 }
+                // ReceiverBase charges the full logical RTP packet for either codec.
+                up.on_frame(
+                    info.spatial,
+                    None,
+                    usize::from(info.temporal),
+                    data.logical_rtp_bytes,
+                    now,
+                );
             }
             if up.muted {
                 return;
