@@ -7,9 +7,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::redis_endpoint::{ManagedLease, SharedConnection};
 
@@ -22,10 +21,6 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(11 * 60 + 10);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// `participantRevocationPrefix` (`utils.go:547`).
 const REVOCATION_PREFIX: &str = "token_revocation";
-/// Go's `time.Time.Add` saturates at year 9999 rather than wrapping, which is what a TTL that
-/// overflows the clock means for the local store's expiry stamp.
-const GO_MAX_TIME_SECS: u64 = 253_402_300_799;
-
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// `GenRoomParticipantRevocationIdentifier` (`utils.go:549-551`). Both names are query-escaped,
@@ -89,84 +84,115 @@ pub trait TokenRevocationStore: Send + Sync + 'static {
 
 struct LocalRevocation {
     not_before: i64,
-    expires_at: SystemTime,
+    expires_at: Duration,
     /// Expiry-queue tie-break: two revocations expiring together keep insertion order, like
     /// `queueTokenRevocationLocked` inserting after the first element that is not later.
     seq: u64,
 }
 
-/// `LocalStore`'s revocation half (`localstore.go:324-405`): a map plus an expiry-ordered queue,
-/// swept at most once per `tokenRevocationCleanupInterval`.
-#[derive(Default)]
+/// Keep the wall-clock JWT cutoff separate from elapsed TTL and cleanup
+/// time, as Go's time.Now().Add(ttl) does with its monotonic reading.
 pub struct LocalRevocationStore {
-    revocations: Mutex<HashMap<String, LocalRevocation>>,
-    /// `(expires_at, seq) => key`, ascending — the head is always the next to expire.
-    queue: Mutex<BTreeMap<(SystemTime, u64), String>>,
-    next_seq: AtomicU64,
-    /// `lastRevocationCleanup`; `None` is Go's zero `time.Time`, which makes the first sweep due.
-    last_cleanup: Mutex<Option<SystemTime>>,
+    epoch: Instant,
+    state: RwLock<LocalRevocations>,
 }
 
-impl LocalRevocationStore {
-    /// `isRevokedTokensCleanupDueLocked` (`localstore.go:386-388`).
-    fn cleanup_due(&self, now: SystemTime) -> bool {
-        if self.queue.lock().unwrap().is_empty() {
-            return false;
+impl Default for LocalRevocationStore {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            state: RwLock::default(),
         }
-        self.last_cleanup
-            .lock()
-            .unwrap()
-            .is_none_or(|last| now.duration_since(last).unwrap_or_default() >= CLEANUP_INTERVAL)
+    }
+}
+
+#[derive(Default)]
+struct LocalRevocations {
+    revocations: HashMap<String, LocalRevocation>,
+    queue: BTreeMap<(Duration, u64), String>,
+    next_seq: u64,
+    last_cleanup: Option<Duration>,
+}
+
+impl LocalRevocations {
+    fn cleanup_due(&self, now: Duration) -> bool {
+        !self.queue.is_empty()
+            && self
+                .last_cleanup
+                .is_none_or(|last| now.saturating_sub(last) >= CLEANUP_INTERVAL)
     }
 
-    /// `cleanupRevokedTokensLocked` (`localstore.go:390-404`): stamp the cadence, then pop the
-    /// head while it has expired. Lock order matches the write path (map before queue).
-    fn cleanup(&self, now: SystemTime) {
-        let mut revocations = self.revocations.lock().unwrap();
-        let mut queue = self.queue.lock().unwrap();
-        while queue
+    fn cleanup(&mut self, now: Duration) {
+        // Another reader may have completed the sweep before we got the write lock.
+        if !self.cleanup_due(now) {
+            return;
+        }
+        self.last_cleanup = Some(now);
+        while self
+            .queue
             .first_key_value()
-            .is_some_and(|((expires_at, _), _)| *expires_at <= now)
+            .is_some_and(|((at, _), _)| *at <= now)
         {
-            let Some((_, key)) = queue.pop_first() else {
-                break;
-            };
-            revocations.remove(&key);
+            if let Some((_, key)) = self.queue.pop_first() {
+                self.revocations.remove(&key);
+            }
         }
-        drop(queue);
-        drop(revocations);
-        *self.last_cleanup.lock().unwrap() = Some(now);
     }
 
-    #[cfg(test)]
+    fn revoke(&mut self, key: String, mut cutoff: i64, now: Duration, ttl: Duration) {
+        self.cleanup(now);
+        let expires_at = now.saturating_add(ttl);
+        if let Some(existing) = self.revocations.get_mut(&key) {
+            // An expired, unswept record must not extend an old cutoff.
+            if now < existing.expires_at {
+                cutoff = cutoff.max(existing.not_before);
+            }
+            if expires_at <= existing.expires_at {
+                existing.not_before = cutoff;
+                return;
+            }
+            self.queue.remove(&(existing.expires_at, existing.seq));
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        self.queue.insert((expires_at, seq), key.clone());
+        self.revocations.insert(
+            key,
+            LocalRevocation {
+                not_before: cutoff,
+                expires_at,
+                seq,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+impl LocalRevocationStore {
     pub(crate) fn contains(&self, identity: &str, room: &str) -> bool {
-        self.revocations
-            .lock()
+        self.state
+            .read()
             .unwrap()
+            .revocations
             .contains_key(&revocation_key(identity, room))
     }
 
-    /// Identities in expiry order, oldest first.
-    #[cfg(test)]
     pub(crate) fn queued_identities(&self) -> Vec<String> {
-        self.queue
-            .lock()
+        self.state
+            .read()
             .unwrap()
+            .queue
             .values()
             .map(|key| key.rsplit(':').next().unwrap_or_default().to_owned())
             .collect()
     }
 
-    /// `makeRevocationCleanupDue` / `makeRevocationCleanupNotDue`: the cadence is wall-clock, so
-    /// a test moves the stamp instead of waiting a minute.
-    #[cfg(test)]
     pub(crate) fn make_cleanup_due(&self) {
-        *self.last_cleanup.lock().unwrap() = Some(SystemTime::now() - CLEANUP_INTERVAL);
+        self.state.write().unwrap().last_cleanup = None;
     }
 
-    #[cfg(test)]
     pub(crate) fn make_cleanup_not_due(&self) {
-        *self.last_cleanup.lock().unwrap() = Some(SystemTime::now() + CLEANUP_INTERVAL);
+        self.state.write().unwrap().last_cleanup = Some(self.epoch.elapsed());
     }
 }
 
@@ -179,45 +205,10 @@ impl TokenRevocationStore for LocalRevocationStore {
         ttl: Duration,
     ) -> BoxFuture<'_, Result<(), RevocationError>> {
         Box::pin(async move {
-            let now = SystemTime::now();
-            let not_before = unix_seconds(not_before);
-            // Go's `now.Add(ttl)` saturates at the max representable time rather than wrapping.
-            let expires_at = now
-                .checked_add(ttl)
-                .unwrap_or(UNIX_EPOCH + Duration::from_secs(GO_MAX_TIME_SECS));
             let key = revocation_key(&identity, &room);
-            if self.cleanup_due(now) {
-                self.cleanup(now);
-            }
-            let mut revocations = self.revocations.lock().unwrap();
-            let Some(existing) = revocations.get_mut(&key) else {
-                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-                revocations.insert(
-                    key.clone(),
-                    LocalRevocation {
-                        not_before,
-                        expires_at,
-                        seq,
-                    },
-                );
-                self.queue.lock().unwrap().insert((expires_at, seq), key);
-                return Ok(());
-            };
-            // An expired record that has not been swept yet is replaced rather than merged, so a
-            // stale future cutoff cannot outlive its own TTL (`localstore.go:343-346`).
-            if now >= existing.expires_at || not_before > existing.not_before {
-                existing.not_before = not_before;
-            }
-            if expires_at > existing.expires_at {
-                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-                self.queue
-                    .lock()
-                    .unwrap()
-                    .remove(&(existing.expires_at, existing.seq));
-                existing.expires_at = expires_at;
-                existing.seq = seq;
-                self.queue.lock().unwrap().insert((expires_at, seq), key);
-            }
+            let cutoff = unix_seconds(not_before);
+            let mut state = self.state.write().unwrap();
+            state.revoke(key, cutoff, self.epoch.elapsed(), ttl);
             Ok(())
         })
     }
@@ -228,17 +219,17 @@ impl TokenRevocationStore for LocalRevocationStore {
         room: String,
     ) -> BoxFuture<'_, Result<Option<i64>, RevocationError>> {
         Box::pin(async move {
-            let now = SystemTime::now();
-            let cutoff = {
-                let revocations = self.revocations.lock().unwrap();
-                revocations
-                    .get(&revocation_key(&identity, &room))
-                    .filter(|r| now < r.expires_at)
-                    .map(|r| r.not_before)
-            };
-            // Go reads under the read lock, then upgrades to sweep when due (`localstore.go:358-371`).
-            if self.cleanup_due(now) {
-                self.cleanup(now);
+            let key = revocation_key(&identity, &room);
+            let state = self.state.read().unwrap();
+            let now = self.epoch.elapsed();
+            let cutoff = state
+                .revocations
+                .get(&key)
+                .filter(|r| now < r.expires_at)
+                .map(|r| r.not_before);
+            if state.cleanup_due(now) {
+                drop(state);
+                self.state.write().unwrap().cleanup(now);
             }
             Ok(cutoff)
         })
@@ -608,6 +599,21 @@ mod tests {
         // A shorter one does not cut the existing expiry short.
         ready(store.revoke_room_participant("room".into(), "b".into(), now, hours(1))).unwrap();
         assert_eq!(store.queued_identities(), vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn delayed_sweep_cannot_rewind_the_cleanup_clock() {
+        let mut state = LocalRevocations::default();
+        state.revoke("a".into(), i64::MAX, secs(0), secs(120));
+        // Both readers see the first sweep as due. The later reader wins
+        // the write lock and the earlier one must recheck its stale decision.
+        assert!(state.cleanup_due(secs(1)));
+        state.cleanup(secs(60));
+        state.cleanup(secs(1));
+        assert!(!state.cleanup_due(secs(61)));
+        state.cleanup(secs(120));
+        assert!(state.revocations.is_empty());
+        assert!(state.queue.is_empty());
     }
 
     #[test]
