@@ -4500,6 +4500,43 @@ fn data_track_count_limit_enforces_go_priority_order_and_per_participant_budget(
 }
 
 #[test]
+fn subscription_expiry_wakes_on_the_subscriber_clock() {
+    for (media, subscribe, seconds) in [(true, false, 60), (false, false, 60), (false, true, 63)] {
+        let (mut room, now) = room();
+        let sid = room.join(params("viewer", 17, true), now).unwrap().sid;
+        activate_data_participant(&mut room, &sid, now);
+        let track = TrackSid::from("missing");
+        if media {
+            room.update_track_settings(&sid, vec![track], TrackSettings::default(), now);
+        } else {
+            room.update_data_subscriptions(
+                &sid,
+                vec![DataTrackSubscriptionUpdate {
+                    track_sid: track,
+                    subscribe,
+                    target_fps: None,
+                }],
+                now,
+            );
+        }
+        let due = now + Duration::from_secs(seconds);
+        // Missing sources survive the check at exactly one minute.
+        if subscribe {
+            room.tick(now + Duration::from_secs(59));
+            room.tick(now + Duration::from_secs(60));
+        }
+        let next = room.tick(due - Duration::from_millis(100));
+        let p = &room.participants[&sid];
+        assert_eq!(p.subscriptions.len() + p.data_subscriptions.len(), 1);
+        assert_eq!(next, due);
+        room.tick(next);
+        let p = &room.participants[&sid];
+        assert!(p.track_settings.is_empty());
+        assert!(p.subscriptions.is_empty() && p.data_subscriptions.is_empty());
+    }
+}
+
+#[test]
 fn data_track_and_media_share_subscription_budget_and_release_missing_entries() {
     let (mut room, now) = room();
     let sid = room.join(params("subscriber", 17, true), now).unwrap().sid;

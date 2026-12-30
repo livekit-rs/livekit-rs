@@ -655,10 +655,13 @@ impl Room {
                     next = next.min(due);
                 }
             }
-            if p.subscriptions
-                .values()
-                .any(|s| !s.requested && s.desired_since.is_some())
-            {
+            // Settings and unresolved data tracks share the subscriber's
+            // reconciliation clock and entry budget with pending media.
+            if p.subscriptions.values().any(|s| {
+                !s.requested && (s.desired_since.is_some() || s.keep_until.is_some())
+            }) || p.data_subscriptions.values().any(|s| {
+                s.keep_until.is_some() || (p.info.permission.can_subscribe && !s.observing_source)
+            }) {
                 next = next.min(p.next_subscription_reconcile);
             }
             if !p.ever_active {
