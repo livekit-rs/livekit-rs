@@ -94,8 +94,8 @@ impl PacketTracker {
         self.active != was_active
     }
 
-    // Packet observations and status projections can span a real outage
-    // without a timer callback. Account for intervening silence in O(1).
+    // An observation without a scheduled check can span a real outage.
+    // Account for intervening silence in O(1).
     fn advance(&mut self, now: Instant) {
         let due = self.take_due_cycles(now);
         if due != 0 {
@@ -158,10 +158,11 @@ impl PacketTracker {
         self.active != was_active
     }
 
-    /// Status at `now` without mutating: pending checks are applied to a copy.
+    /// Allocation can read availability before the room services a delayed
+    /// timer. Preview the same worker tick without consuming its notification.
     pub(crate) fn is_active(&self, now: Instant) -> bool {
         let mut copy = *self;
-        copy.advance(now);
+        copy.check_activity(now);
         copy.active
     }
 }
@@ -187,6 +188,7 @@ mod tests {
         assert!(t.is_active(t0));
         // The activating packet counts for the first cycle (count 1 >= 1); the next,
         // empty cycle clears the count and stops the layer.
+        assert!(!t.check_activity(t0 + Duration::from_millis(500)));
         assert!(t.is_active(t0 + Duration::from_millis(999)));
         assert!(!t.is_active(t0 + Duration::from_millis(1000)));
     }
@@ -202,6 +204,7 @@ mod tests {
             Duration::from_millis(33),
         );
         assert!(t.is_active(t0 + Duration::from_secs(2)));
+        assert!(!t.check_activity(t0 + Duration::from_secs(2)));
         // 3 s outage.
         let back = t0 + Duration::from_secs(5);
         assert!(!t.is_active(back));
@@ -276,6 +279,10 @@ mod tests {
         let mut tracker = PacketTracker::new(VIDEO[2]);
         tracker.observe(start, 5);
         let late = start + Duration::from_millis(1100);
+        let deadline = tracker.deadline();
+        assert!(tracker.is_active(late));
+        assert_eq!(tracker.deadline(), deadline);
+        assert_eq!(tracker.cycle_count, 0);
         assert!(!tracker.check_activity(late));
         assert!(tracker.is_active(late));
         assert_eq!(tracker.cycle_count, 1);
@@ -294,6 +301,7 @@ mod tests {
             cycle: Duration::from_nanos(2),
         });
         tracker.observe(t0, 10);
+        assert!(!tracker.check_activity(t0 + Duration::from_nanos(2)));
         let after_gap = t0 + Duration::from_secs(10) + Duration::from_nanos(1);
         assert!(!tracker.is_active(after_gap));
         tracker.observe(after_gap, 5);
@@ -359,7 +367,7 @@ impl FrameTracker {
 
     pub(crate) fn is_active(&self, now: Instant) -> bool {
         let mut copy = *self;
-        copy.advance(now);
+        copy.check_activity(now);
         copy.active
     }
 
@@ -457,6 +465,7 @@ mod frame_tests {
         tracker.observe(t0 + Duration::from_millis(600), true, 93_000);
         assert!(!tracker.is_active(t0 + Duration::from_millis(999)));
         assert!(tracker.is_active(t0 + Duration::from_millis(1000)));
+        assert!(tracker.check_activity(t0 + Duration::from_millis(1000)));
         assert!(!tracker.is_active(t0 + Duration::from_millis(1500)));
 
         tracker.reset();
@@ -481,6 +490,9 @@ mod frame_tests {
             tracker.observe(start, true, 0);
             tracker.observe(start + Duration::from_millis(100), true, 9_000);
             let wake = start + Duration::from_millis(4000 + late_ms);
+            let deadline = tracker.deadline();
+            assert!(tracker.is_active(wake));
+            assert_eq!(tracker.deadline(), deadline);
             assert!(!tracker.check_activity(wake));
             assert!(tracker.is_active(wake));
             let next = start + Duration::from_millis(stop_ms);
@@ -499,6 +511,7 @@ mod frame_tests {
         tracker.observe(t0 + Duration::from_millis(100), true, 3_000);
         tracker.observe(t0 + Duration::from_millis(200), true, u32::MAX - 6_000);
         assert!(tracker.is_active(t0 + Duration::from_secs(2)));
+        assert!(!tracker.check_activity(t0 + Duration::from_secs(2)));
         assert!(!tracker.is_active(t0 + Duration::from_secs(4)));
         assert!(!tracker.is_active(t0 + Duration::from_secs(86400)));
     }
