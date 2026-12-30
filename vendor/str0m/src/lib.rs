@@ -1576,6 +1576,13 @@ impl Rtc {
         self.session.video_admission = admit;
     }
 
+    /// Replace the receiving video MIDs that negotiated upstream FlexFEC.
+    /// A codec alone enables pre-repair RTX loss reporting. Decoding still
+    /// requires a declared repair pair. Direct users may rely on pairs alone.
+    pub fn set_fec_receive_mids(&mut self, mids: impl IntoIterator<Item = Mid>) {
+        self.session.fec.negotiated_mids = Some(mids.into_iter().collect());
+    }
+
     /// Declare a LiveKit upstream FlexFEC-03 repair flow: the repair SSRC, the media SSRC it
     /// protects and the payload type the publisher sends repairs with. Go records the same pair
     /// on the buffer factory from the offer's `a=ssrc-group:FEC-FR` lines

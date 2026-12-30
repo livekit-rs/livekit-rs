@@ -1185,6 +1185,17 @@ impl MediaEngine {
                 }
                 out
             });
+            // BufferBase.Bind resolves the repair codec without requiring
+            // FEC-FR. A send-side offer can negotiate it for downlink only.
+            if flexfec_negotiate && role != PcRole::Subscriber {
+                let upstream = self.cfg.rtc.flexfec.upstream_enabled;
+                t.rtc.set_fec_receive_mids(
+                    sdp_munge::video_flexfec_pts(&text)
+                        .into_iter()
+                        .filter(|(_, pt)| upstream && *pt != 0)
+                        .map(|(mid, _)| Mid::from(mid.as_str())),
+                );
+            }
             if role == PcRole::Single {
                 // A new answer supersedes the previous negotiated pairs, including
                 // sections where the peer has stopped offering repair packets.
@@ -1767,6 +1778,12 @@ impl MediaEngine {
                 };
                 t.rtc
                     .set_fec_pair(cfg.repair.into(), cfg.media.into(), cfg.payload_type.into());
+                // Keep the repair SSRC for authenticated TWCC on send-side
+                // sessions, but the buffer factory gates decoding on upstream.
+                if !self.cfg.rtc.flexfec.upstream_enabled {
+                    t.fec_flows.remove(&cfg.media);
+                    continue;
+                }
                 // Like maybeCreateFECDecoderLocked, keep the current recovery window
                 // across offers that repeat the same negotiated repair parameters.
                 if t.fec_flows.get(&cfg.media).is_none_or(|flow| flow.cfg() != &cfg) {

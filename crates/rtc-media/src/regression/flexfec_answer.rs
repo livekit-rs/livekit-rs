@@ -271,7 +271,9 @@ fn fec_fr_pairs_are_recorded_only_behind_the_same_gate_go_binds_them() {
         engine.on_remote_description(tid, SdpType::Offer, offer.text.clone(), 1, now);
         let mut events = vec![];
         engine.drain_events(&mut events);
-        engine.transports[&tid].fec_pairs.clone()
+        let transport = &engine.transports[&tid];
+        assert_eq!(transport.fec_flows.contains_key(&3056252050), gate.upstream_enabled);
+        transport.fec_pairs.clone()
     };
     // Go's `fecPairsFromSDP` output, handed to `BufferFactory.SetFECPair` inside the
     // negotiation gate (`pkg/rtc/transport.go:3142-3149`): repair ssrc -> media ssrc.
@@ -282,5 +284,12 @@ fn fec_fr_pairs_are_recorded_only_behind_the_same_gate_go_binds_them() {
         }),
         [(1229968511u32, 3056252050u32)].into_iter().collect::<std::collections::HashMap<_, _>>()
     );
+    // A send-side PC can negotiate the pair for downlink alone. The
+    // upstream buffer must not recover packets in that configuration.
+    let down_only = pairs(FlexFec {
+        upstream_enabled: false,
+        downstream_enabled: true,
+    });
+    assert_eq!(down_only.get(&1229968511), Some(&3056252050));
     assert!(pairs(FlexFec::default()).is_empty());
 }

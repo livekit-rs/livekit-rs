@@ -1716,7 +1716,12 @@ impl Session {
             // report (`buffer_base.go:919-925`). Publishers without FlexFEC keep the
             // loss-after-repair caliber. The charge happens before the empty payload is dropped,
             // as it does in the reference.
-            if receipt.hole_fill && self.fec.protects(header.ssrc) {
+            if receipt.hole_fill
+                && self.fec.negotiated_mids.as_ref().map_or_else(
+                    || self.fec.protects(header.ssrc),
+                    |mids| mids.contains(&stream.mid()),
+                )
+            {
                 stream.charge_repair_as_loss();
             }
             // Original Buffer counts an initialized OSN-only repair but drops

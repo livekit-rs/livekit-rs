@@ -733,6 +733,23 @@ fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
 }
 
 #[test]
+fn rtx_loss_follows_the_negotiated_video_codec_even_without_a_repair_ssrc() {
+    for (paired, mid, expected) in [(false, "v", 1), (false, "other", 0), (true, "other", 0)] {
+        let mut leg = RepairLeg::with_publisher(paired, true);
+        leg.session.fec.negotiated_mids = Some([Mid::from(mid)].into_iter().collect());
+        for seq in 100..110 {
+            if seq != 103 {
+                leg.media(seq);
+            }
+        }
+        leg.repair(103);
+        let rr = leg.reception_report();
+        assert_eq!(rr.packets_lost, expected, "paired={paired} mid={mid}");
+        assert_eq!(rr.fraction_lost, if expected == 1 { 25 } else { 0 });
+    }
+}
+
+#[test]
 fn a_flexfec_protected_publisher_is_reported_an_rtx_filled_hole_as_still_lost() {
     // The reference routes an RTX fill of a reported loss into `UpdateRepaired` exclusively when
     // the buffer resolved a flexfec-03 payload type (`pkg/sfu/buffer/buffer_base.go:919-925`), so

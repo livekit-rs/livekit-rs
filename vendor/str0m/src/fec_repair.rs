@@ -97,6 +97,7 @@ impl FecInput {
 pub struct FecIngress {
     pairs: HashMap<Ssrc, FecPair>,
     protected: HashSet<Ssrc>,
+    pub(crate) negotiated_mids: Option<HashSet<crate::media::Mid>>,
     inputs: VecDeque<FecInput>,
 }
 
@@ -137,12 +138,13 @@ impl FecIngress {
     pub fn repair_pair(&self, ssrc: Ssrc, payload_type: Pt) -> Option<&FecPair> {
         self.pairs
             .get(&ssrc)
-            .filter(|p| p.payload_type == payload_type)
+            .filter(|p| p.payload_type == payload_type && self.protects(p.media))
     }
 
     /// Whether `ssrc` is a media stream protected by a declared repair stream.
     pub fn protects(&self, ssrc: Ssrc) -> bool {
         self.protected.contains(&ssrc)
+            && self.negotiated_mids.as_ref().is_none_or(|mids| !mids.is_empty())
     }
 
     /// The media stream a repair stream protects.
