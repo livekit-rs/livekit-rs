@@ -4037,10 +4037,17 @@ mod tests {
                 (1001, true, true),
                 (1003, false, false),
                 (1004, true, false),
+                (1005, false, false),
             ]
             .into_iter()
             .enumerate()
             {
+                if sequence == 1005 {
+                    session.restart_receive_traffic("other".into());
+                    let stream = session.streams.stream_rx(&101.into()).unwrap();
+                    assert_eq!(stream.media_packets_received(), 3);
+                    session.restart_receive_traffic(mid);
+                }
                 let mut bytes = vec![
                     if padding { 0xa0 } else { 0x80 },
                     *params.pt() | 0x80,
@@ -4093,6 +4100,10 @@ mod tests {
                     "authenticated replay cannot produce a second padding/control transition"
                 );
             }
+            // A new packet tracker starts with no previous count. Its first
+            // sample must exclude all packets from the retired publication.
+            let stream = session.streams.stream_rx(&101.into()).unwrap();
+            assert_eq!(stream.media_packets_received(), 1);
             session.remove_media(mid);
             assert!(session.pending_media_packets.is_empty());
         }

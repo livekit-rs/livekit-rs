@@ -577,6 +577,9 @@ impl StreamRx {
 
     pub(crate) fn rebind_publication(&mut self, previous: Option<SeqNo>) {
         self.restart_receive_traffic();
+        // The new layer tracker has no previous sample and consumes the
+        // entire first count. Keep transport byte and packet totals intact.
+        self.stats.media_packets = 0;
         if self.publisher_nack.is_some() {
             self.retired_primary_through = previous;
             self.retired_repair = self.previous_rtx();
@@ -729,7 +732,7 @@ impl StreamRx {
         self.pending_request_remb = Some(bitrate);
     }
 
-    /// Received packets with media payload (excluding padding and rejected SFU layers),
+    /// Media packets in this publication (excluding padding and rejected SFU layers),
     /// counted on arrival whether or not the frame they belong to is complete.
     pub fn media_packets_received(&self) -> u64 {
         self.stats.media_packets
