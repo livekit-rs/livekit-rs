@@ -40,6 +40,16 @@ pub struct ReceiverReportLoss {
     /// Actual eight-bit fraction loss from this report.
     pub fraction_lost: u8,
 }
+// Both missing and late media are discounted from downstream loss. A
+// padding packet filling a gap replaces that discount with padding instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    Missing,
+    Late,
+    Media,
+    Padding,
+}
+
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) struct Tracker {
@@ -47,9 +57,10 @@ pub(crate) struct Tracker {
     first: Option<u64>,
     highest: u64,
     last_reported: Option<u64>,
-    padding_pending: std::collections::BTreeSet<u64>,
+    history: std::collections::VecDeque<Slot>,
+    feed_reported: u64,
     padding_reported: u64,
-    pub quality_report: Option<(Instant, u32, u32, u64)>,
+    pub quality_report: Option<(Instant, u32, u32, u64, u64)>,
     marker: Option<(u64, Instant)>,
     pub(crate) last_rtt_ms: u32,
     sequence: u64,
@@ -62,7 +73,8 @@ impl Default for Tracker {
             first: None,
             highest: 0,
             last_reported: None,
-            padding_pending: Default::default(),
+            history: Default::default(),
+            feed_reported: 0,
             padding_reported: 0,
             quality_report: None,
             marker: None,
@@ -83,20 +95,36 @@ impl Tracker {
     }
 
     pub fn primary(&mut self, seq: u64) {
-        self.first.get_or_insert(seq);
-        self.highest = self.highest.max(seq);
+        if self.first.is_none() {
+            self.first = Some(seq);
+            self.highest = seq;
+            self.history.push_back(Slot::Media);
+        } else {
+            self.record(seq, Slot::Media);
+        }
     }
-    // RTPStatsSender ignores leading padding, but a dropped slot after
-    // media starts can advance the receiver's highest acknowledged sequence.
+
     pub fn padding(&mut self, seq: u64) {
         if self.first.is_some() {
-            self.highest = self.highest.max(seq);
-            if self.last_reported.is_none_or(|last| seq > last) {
-                self.padding_pending.insert(seq);
-                // Bound history even when the subscriber stops sending reports.
-                if self.padding_pending.len() > 65536 {
-                    self.padding_pending.pop_first();
-                }
+            self.record(seq, Slot::Padding);
+        }
+    }
+
+    fn record(&mut self, seq: u64, kind: Slot) {
+        // Go DownTrack keeps 8192 primary sequence metadata slots. Older
+        // unreported slots have unknown metadata and cannot imply loss.
+        const LIMIT: usize = 8192;
+        if seq > self.highest {
+            let advance = (seq - self.highest).min(LIMIT as u64) as usize;
+            let discard = (self.history.len() + advance).saturating_sub(LIMIT);
+            self.history.drain(..discard);
+            self.history.resize(self.history.len() + advance - 1, Slot::Missing);
+            self.history.push_back(kind);
+            self.highest = seq;
+        } else if self.highest - seq < self.history.len() as u64 {
+            let index = self.history.len() - 1 - (self.highest - seq) as usize;
+            if self.history[index] == Slot::Missing {
+                self.history[index] = if kind == Slot::Padding { kind } else { Slot::Late };
             }
         }
     }
@@ -136,15 +164,19 @@ impl Tracker {
         // Even a block without a usable sender-report timestamp establishes
         // the sequence floor for subsequent out-of-order reports.
         self.last_reported = Some(reported);
-        while self.padding_pending.first().is_some_and(|&seq| seq <= reported) {
-            self.padding_pending.pop_first();
-            self.padding_reported += 1;
+        let count = self.history.len().saturating_sub((self.highest - reported) as usize);
+        for slot in self.history.drain(..count) {
+            match slot {
+                Slot::Missing | Slot::Late => self.feed_reported += 1,
+                Slot::Padding => self.padding_reported += 1,
+                Slot::Media => {}
+            }
         }
         // Go seeds the receiver snapshot at the first media sequence minus
         // one. Export the inclusive span so the first RR can report loss even
         // when the sender started near a sequence rollover.
         let covered = (reported - first).wrapping_add(1) as u32;
-        self.quality_report = Some((now, covered, rr.packets_lost, self.padding_reported));
+        self.quality_report = Some((now, covered, rr.packets_lost, self.padding_reported, self.feed_reported));
         let Some((ntp, sent_at)) = self.marker else {
             return;
         };
@@ -191,6 +223,26 @@ fn matched_rtt_ms(ntp: u64, sent_at: Instant, lsr: u32, dlsr: u32, now: Instant)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receiver_report_counts_missing_and_late_media_once_across_wrap() {
+        let now = Instant::now();
+        let mut tracker = Tracker::default();
+        tracker.primary(65534);
+        tracker.primary(65538);
+        tracker.primary(65536);
+        tracker.primary(65536);
+        tracker.padding(65537);
+        let rr = ReceptionReport {
+            ssrc: 42.into(), fraction_lost: 0, packets_lost: 3, max_seq: 0,
+            jitter: 0, last_sr_time: 0, last_sr_delay: 0,
+        };
+        tracker.report(Mid::from("v"), rr.ssrc, rr, now);
+        assert_eq!(tracker.quality_report, Some((now, 3, 3, 0, 2)));
+        tracker.primary(65535);
+        tracker.report(Mid::from("v"), rr.ssrc, ReceptionReport { max_seq: 2, ..rr }, now);
+        assert_eq!(tracker.quality_report, Some((now, 5, 3, 1, 2)));
+    }
+
     #[test]
     fn padding_only_advances_an_established_sender() {
         let mut tracker = Tracker::default();

@@ -20,7 +20,7 @@ pub(crate) struct StreamTxStats {
     /// <https://www.w3.org/TR/webrtc-stats/#summary>
     pub packets: u64,
     pub media_packets: u64,
-    pub quality_report: Option<(Instant, u32, u32, u64)>,
+    pub quality_report: Option<(Instant, u32, u32, u64, u64)>,
     /// count of retransmitted packets alone
     packets_resent: u64,
     /// count of FIR requests received
