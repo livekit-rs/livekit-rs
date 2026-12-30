@@ -2461,12 +2461,15 @@ impl MediaEngine {
         }
         // Go commits each downgrade and runs maybeBoostDeficientTracks
         // at that point in the event queue. A preceding resume can already
-        // have taken a donor offer, making the downgrade a no-op. Recompute
-        // mixed transitions in order instead of releasing all capacity first.
+        // have taken a donor offer, making the downgrade a no-op. Likewise
+        // an unmanaged share consumes headroom only after AllocateOptimal
+        // commits it. Do not precharge it against earlier camera requests.
         // Single-track calls cannot enter this branch.
         if !requests.is_empty() && t.needs_cooperative_allocation()
             && let Some(list) = &mut changes
-            && list.values().any(|change| matches!(change, LayerChange::Lower(_)))
+            && list.values().any(|change| {
+                matches!(change, LayerChange::Lower(_) | LayerChange::Optimal)
+            })
         {
             for &di in tracks {
                 if list.remove(&di).is_some() {

@@ -4851,6 +4851,49 @@ fn check_optimal_temporal_target(source: rtc_core::model::TrackSource) {
 }
 
 #[test]
+fn unmanaged_share_only_consumes_headroom_after_its_notification() {
+    for share_first in [false, true] {
+        for batch in [false, true] {
+            let now = Instant::now();
+            let (mut e, tid, camera, mut peer, _) = peer_stats_connected_fixture(now);
+            let share = add_managed_track_with_source(
+                &mut e, &mut peer, tid, now, "TR_share".into(), 300_000,
+                |up| up.spec.source = rtc_core::model::TrackSource::ScreenShare,
+            );
+            let at = now + Duration::from_secs(1);
+            for (di, bytes) in [(camera, 50_000), (share, 37_500)] {
+                let d = e.downs.get_mut(di).unwrap();
+                d.last_grant = crate::allocator::LayerGrant::PAUSED;
+                d.last_requested_bps = 0;
+                d.allocation_deficient = di == camera;
+                let up = e.ups.get_mut(d.up).unwrap();
+                let mut config = rtc_core::config::VideoBitrateReport::default();
+                config.screenshare = config.video;
+                up.configure_bitrate_reports(config);
+                up.record_bitrate_bytes(0, 0, bytes, now);
+                up.advance_bitrate_reports(at);
+            }
+            let t = e.transports.get_mut(&tid).unwrap();
+            t.spec.allow_pause = true;
+            t.allocator_deficient = true;
+            t.committed_channel_capacity_bps = 600_000;
+            let order = if share_first { [share, camera] } else { [camera, share] };
+            for group in order.chunks(if batch { 2 } else { 1 }) {
+                e.allocate_changed_tracks(tid, group, at, false);
+            }
+            // An exempt share always starts. Its own allocation does not
+            // displace a camera that already resumed on the same connection.
+            assert_eq!(e.downs.get(share).unwrap().last_requested_bps, 300_000);
+            assert_eq!(
+                e.downs.get(camera).unwrap().last_requested_bps,
+                if share_first { 0 } else { 400_000 },
+                "share_first={share_first}, batch={batch}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocation() {
     let now = Instant::now();
     let (mut e, tid, camera, mut peer, _) = peer_stats_connected_fixture(now);
