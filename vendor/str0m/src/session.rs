@@ -2655,22 +2655,9 @@ impl Session {
         };
         if independent_padding {
             self.remote_padding.sent(now, protected.len());
-        } else if cluster_id.is_none() && !is_padding && !header.ssrc.is_probe() {
-            // Plain media and RTX consume budget only when the writer accepts
-            // them. Probe timing and TWCC still observe generated packets.
-            self.pending_media_write = Some((now, paced_bytes, midrid));
         } else {
-            self.pacer.register_send(now, paced_bytes.into(), midrid);
-        }
-        if let Some(event) = self.pacer.take_validation_credit_discard()
-            && let Some(bwe) = self.bwe.as_mut()
-        {
-            bwe.on_validation_credit_discard(
-                event.cluster_id,
-                twcc_seq,
-                event.sent_at,
-                event.discarded,
-            );
+            self.observe_paced_packet(now, paced_bytes, twcc_seq);
+            self.pending_media_write = Some((now, paced_bytes, midrid));
         }
 
         if twcc_enabled {
@@ -2702,6 +2689,31 @@ impl Session {
         Some(protected.into())
     }
 
+    // Go records probe progress before WriteRTP, even on failure. Only the
+    // returned byte count contributes to the leaky bucket's scheduling debt.
+    fn observe_paced_packet(&mut self, now: Instant, bytes: usize, twcc_seq: u64) {
+        if let PacerImpl::LeakyBucket(pacer) = &mut self.pacer {
+            pacer.observe_probe(now, bytes.into());
+        }
+        if let Some(event) = self.pacer.take_validation_credit_discard()
+            && let Some(bwe) = self.bwe.as_mut()
+        {
+            bwe.on_validation_credit_discard(
+                event.cluster_id,
+                twcc_seq,
+                event.sent_at,
+                event.discarded,
+            );
+        }
+    }
+
+    fn charge_paced_write(&mut self, at: Instant, bytes: usize, route: MidRid) {
+        match &mut self.pacer {
+            PacerImpl::LeakyBucket(pacer) => pacer.charge_write(at, bytes.into()),
+            PacerImpl::Null(pacer) => pacer.register_send(at, bytes.into(), route),
+        }
+    }
+
     pub(crate) fn finish_media_write(&mut self, accepted: bool, wire_bytes: Option<usize>) {
         if let Some((at, bytes, route)) = self.pending_media_write.take()
             && accepted
@@ -2709,7 +2721,7 @@ impl Session {
             // Pion returns the SRTP write length to the Go leaky bucket.
             // Keep payload pacing for standalone poll_output callers.
             let charged = wire_bytes.unwrap_or(bytes);
-            self.pacer.register_send(at, charged.into(), route);
+            self.charge_paced_write(at, charged, route);
         }
     }
 
@@ -2720,7 +2732,7 @@ impl Session {
         if !accepted {
             return None;
         }
-        self.pacer.register_send(at, wire_bytes.into(), route);
+        self.charge_paced_write(at, wire_bytes, route);
         Some(receipt)
     }
 
@@ -2858,6 +2870,7 @@ impl Session {
                 payload_bytes: payload_size,
                 rtp_bytes: wire.len(),
             };
+            self.observe_paced_packet(now, protected.len(), transport_seq.unwrap_or(self.twcc));
             self.fec_egress.pending_write = Some((now, route, protected.len(), receipt));
 
             return Some(protected.into());

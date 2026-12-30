@@ -147,6 +147,13 @@ impl Pacer for LeakyBucketPacer {
     }
 
     fn register_send(&mut self, now: Instant, packet_size: DataSize, _from: MidRid) {
+        self.charge_write(now, packet_size);
+        self.observe_probe(now, packet_size);
+    }
+}
+
+impl LeakyBucketPacer {
+    pub(crate) fn charge_write(&mut self, now: Instant, packet_size: DataSize) {
         self.last_emitted = Some(now);
 
         self.media_debt += packet_size;
@@ -155,7 +162,9 @@ impl Pacer for LeakyBucketPacer {
             .min(self.adjusted_bitrate * MAX_DEBT_IN_TIME);
         log_pacer_media_debt!(self.media_debt.as_bytes_usize());
         self.add_padding_debt(packet_size);
+    }
 
+    pub(crate) fn observe_probe(&mut self, now: Instant, packet_size: DataSize) {
         // Update active probe state to track this packet
         // This ensures probe timing advances correctly even when sending media packets
         if let Some(probe) = self.probe_queue.front_mut() {
@@ -184,9 +193,7 @@ impl Pacer for LeakyBucketPacer {
             self.completed_probes.push_back(cluster_id);
         }
     }
-}
 
-impl LeakyBucketPacer {
     pub fn new(initial_pacing_bitrate: Bitrate) -> Self {
         const DEFAULT_QUEUE_LIMIT: Duration = Duration::from_secs(2);
 
