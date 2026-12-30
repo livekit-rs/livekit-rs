@@ -4914,11 +4914,19 @@ fn subscription_new_publication_waits_for_grant_except_one_shot() {
 
 #[test]
 fn subscription_explicit_retry_renews_bind_without_duplicate_admission() {
+    for one_shot in [false, true] {
+        check_subscription_retry(one_shot);
+    }
+}
+
+fn check_subscription_retry(one_shot: bool) {
     let (mut room, now) = room();
     let owner = room.join(params("owner", 17, true), now).unwrap();
     let transport = room.participants[&owner.sid].primary;
     let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
-    let viewer = room.join(params("viewer", 17, true), now).unwrap();
+    let mut join = params("viewer", 17, true);
+    join.capabilities.one_shot = one_shot;
+    let viewer = room.join(join, now).unwrap();
     let sid = viewer.sid;
     let transport = transport_of(&room.take_effects(), &sid, PcRole::Single);
     room.handle_media_event(

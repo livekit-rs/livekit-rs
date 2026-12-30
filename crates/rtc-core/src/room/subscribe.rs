@@ -130,13 +130,12 @@ impl Room {
             entry.desired = true;
             entry.keep_until = None;
             entry.subscribe_at = Some(now);
-            if !entry.requested || (!synchronous && !entry.prepared && !entry.bound) {
+            if !entry.requested || (!entry.prepared && !entry.bound) {
                 entry.desired_since = Some(now);
             }
             // A repeated SubscribeToTrack renews a pending bind without
             // allocating another downtrack or recording another attempt.
-            if !synchronous
-                && !entry.bound
+            if !entry.bound
                 && let Some(watch) = self
                     .subscription_monitors
                     .get_mut(&(sid.clone(), track_sid.clone()))
