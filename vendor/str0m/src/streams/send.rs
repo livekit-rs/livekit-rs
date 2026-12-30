@@ -1395,7 +1395,8 @@ impl StreamTx {
         let kind = next.kind;
         let is_retransmission = matches!(kind, NextPacketKind::Resend(_));
         if Some(header.ssrc) == ssrc_rtx {
-            self.stats.repairs.sent(*seq_no as u32, first_repair);
+            // Go accounts both blank probes and replayed payload probes as padding.
+            self.stats.repairs.sent(*seq_no as u32, first_repair, is_padding || probe_original.is_some());
         }
         if !retired && (primary_padding || kind == NextPacketKind::Regular)
             && let Some(playout) = &mut self.playout

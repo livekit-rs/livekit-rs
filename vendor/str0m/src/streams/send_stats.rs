@@ -151,7 +151,12 @@ impl StreamTxStats {
                 nacks: self.nacks,
                 rtt: self.rtt,
                 loss,
-                repair_delta: (self.repairs.repairs, self.repairs.repair_loss, self.repairs.rtx_span),
+                repair_delta: (
+                    self.repairs.repairs,
+                    self.repairs.repair_loss,
+                    self.repairs.rtx_span,
+                    self.repairs.padding,
+                ),
                 delivered_repairs: self.repairs.delivered(),
                 repaired_loss: self.repairs.finish(),
                 timestamp: now,
@@ -218,7 +223,8 @@ pub(crate) struct RepairWindow {
     rtx: Option<(u32, u32)>,
     last_sent: Option<u32>,
     rtx_reported: bool,
-    pending: std::collections::VecDeque<u32>,
+    pending: std::collections::VecDeque<(u32, bool)>,
+    padding: u64,
     expected: u64,
     lost: i64,
     repairs: u64,
@@ -227,15 +233,15 @@ pub(crate) struct RepairWindow {
 }
 
 impl RepairWindow {
-    pub(crate) fn sent(&mut self, sequence: u32, first_repair: bool) {
+    pub(crate) fn sent(&mut self, sequence: u32, first_repair: bool, padding: bool) {
         self.rtx.get_or_insert((sequence.wrapping_sub(1), 0));
         self.last_sent = Some(sequence);
-        if first_repair {
+        if first_repair || padding {
             // A delayed or absent RR must never grow the sender indefinitely.
-            if self.pending.len() == 4096 {
+            if self.pending.len() == 65536 {
                 self.pending.pop_front();
             }
-            self.pending.push_back(sequence);
+            self.pending.push_back((sequence, padding));
         }
     }
 
@@ -276,9 +282,15 @@ impl RepairWindow {
         if repair {
             self.rtx_reported = true;
             self.rtx_span += u64::from(advance);
-            while self.pending.front().is_some_and(|s| s.wrapping_sub(seq) <= advance) {
+            while let Some(&(sn, padding)) = self.pending.front()
+                && sn.wrapping_sub(seq) <= advance
+            {
                 self.pending.pop_front();
-                self.repairs += 1;
+                if padding {
+                    self.padding += 1;
+                } else {
+                    self.repairs += 1;
+                }
             }
             self.repair_loss += delta;
         } else {
@@ -299,11 +311,12 @@ impl RepairWindow {
         let repairs = std::mem::take(&mut self.repairs);
         self.repair_loss = 0;
         self.rtx_span = 0;
+        let padding = std::mem::take(&mut self.padding);
         if expected == 0 || repairs == 0 {
             return None;
         }
         let lost = (lost.max(0) as u64).min(expected);
-        Some(lost.saturating_sub(recovered) as f32 / expected as f32)
+        Some(lost.saturating_sub(recovered) as f32 / (expected + padding) as f32)
     }
 }
 
@@ -324,13 +337,27 @@ mod tests {
     }
 
     #[test]
+    fn only_covered_rtx_probes_count_as_padding() {
+        let mut w = RepairWindow::default();
+        w.sent(65534, false, true);
+        w.sent(65535, true, false);
+        w.sent(65536, false, false); // repeated NACK
+        w.sent(65537, false, true);
+        w.report(rr(0, 0), true);
+        assert_eq!((w.repairs, w.padding), (1, 1));
+        w.finish();
+        w.report(rr(1, 0), true);
+        assert_eq!((w.repairs, w.padding), (0, 1));
+    }
+
+    #[test]
     fn late_repairs_correct_cumulative_loss_even_without_advancing_sequence() {
         for last in [103, 104] {
             let mut w = RepairWindow::default();
             w.report(rr(10, 0), false);
             w.report(rr(110, 5), false);
             for i in 100..=last {
-                w.sent(i, true);
+                w.sent(i, true, false);
             }
             w.report(rr(103, 2), true);
             w.report(rr(last, 0), true);
@@ -345,14 +372,14 @@ mod tests {
             w.report(rr(10, 0), false);
             w.report(rr(110, 5), false);
             for i in 0..4 {
-                w.sent(start.wrapping_add(i), true);
+                w.sent(start.wrapping_add(i), true, false);
             }
             w.report(rr(0xcafe_0002, 0), true); // not sent yet
             assert_eq!(w.repairs, 0);
             w.report(rr(0xcafe_0001, 1), true);
             assert_eq!(w.finish(), Some(0.02));
             // A frozen low word cannot acknowledge a later cycle.
-            w.sent(start.wrapping_add(65539), true);
+            w.sent(start.wrapping_add(65539), true, false);
             w.report(rr(1, 1), true);
             assert_eq!(w.repairs, 0);
         }
@@ -367,7 +394,7 @@ mod tests {
             w.report(rr(110, lost), false);
             let start = u32::MAX - 1;
             for i in 0..=sent {
-                w.sent(start.wrapping_add(i), i > 0 && i < sent);
+                w.sent(start.wrapping_add(i), i > 0 && i < sent, false);
             }
             let end = start.wrapping_add(sent);
             w.report(rr(end.wrapping_add(1), 0), true); // unsent
