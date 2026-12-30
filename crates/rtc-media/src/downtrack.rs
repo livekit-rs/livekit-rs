@@ -1277,9 +1277,16 @@ impl DownTrack {
             history.wide = wide;
             if gap && !restart {
                 for n in last.max(id.saturating_sub(49))..=id {
-                    if !history.dropped.contains(&n)
-                        && !history.missing.iter().any(|(cached, _)| *cached == n)
+                    if history.dropped.contains(&n) {
+                        continue;
+                    }
+                    // Go's ordered map replaces an existing offset in place.
+                    // A second gap may overlap the first after padding.
+                    if let Some((_, offset)) =
+                        history.missing.iter_mut().find(|(cached, _)| *cached == n)
                     {
+                        *offset = ids.picture.offset;
+                    } else {
                         if history.missing.len() == 50 {
                             history.missing.pop_front();
                         }
@@ -2008,6 +2015,27 @@ mod tests {
         let plain = send(&[0x80, 0x20, 0x80, 0x55], 1);
         assert_eq!(&*plain, &[0x80, 0x20, 0x40, 0x55]);
         assert_eq!(&*send(&[0x10, 0x55], 2), &[0x10, 0x55]);
+    }
+
+    #[test]
+    fn vp8_dd_overlapping_gaps_refresh_only_shared_picture_offsets() {
+        let mut down = video(Instant::now());
+        let send = |down: &mut DownTrack, id: u8, gap, late| {
+            let bytes = std::sync::Arc::<[u8]>::from([0x90, 0x80, id, 1]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
+            down.vp8_dd_payload(&bytes, &header, None, true, gap, late)
+                .unwrap()[2]
+        };
+        assert_eq!(send(&mut down, 10, false, false), 10);
+        assert_eq!(send(&mut down, 12, true, false), 12);
+        down.vp8_blank_frame(true);
+        assert_eq!(send(&mut down, 14, true, false), 15);
+        // Both gaps include picture 12. Late fragments share the refreshed
+        // mapping, while picture 11 still uses the pre-padding offset.
+        for (input, output) in [(11, 11), (12, 13), (12, 13), (13, 14)] {
+            assert_eq!(send(&mut down, input, false, true), output);
+        }
+        assert_eq!(send(&mut down, 15, false, false), 16);
     }
 
     #[test]
