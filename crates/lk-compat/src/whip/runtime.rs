@@ -183,10 +183,8 @@ impl WhipSessions {
         tasks.spawn(async move {
             let mut owner = Owner {
                 session,
-                remote: Document::from_validated(&offer),
-                local: None,
+                ice: IceDescriptions::new(&offer),
                 next_id: 1,
-                pending_remote: BTreeMap::new(),
             };
             let prepared = owner
                 .session
@@ -388,11 +386,75 @@ impl WhipSessions {
 }
 struct Owner {
     session: SessionHandle,
+    ice: IceDescriptions,
+    next_id: u32,
+}
+
+struct IceDescriptions {
     remote: Document,
     local: Option<Answer>,
-    next_id: u32,
-    pending_remote: BTreeMap<u32, Document>,
+    pending: BTreeMap<u32, Document>,
 }
+
+impl IceDescriptions {
+    fn new(offer: &str) -> Self {
+        Self {
+            remote: Document::from_validated(offer),
+            local: None,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    // HTTP deadlines do not cancel an offer already queued in the room.
+    // Commit late answers even while another request is waiting, but only
+    // complete that request with its own transaction's result.
+    fn observe(
+        &mut self,
+        sid: &ParticipantSid,
+        event: SignalEvent,
+        waiting: Option<u32>,
+    ) -> Option<Result<Answer, Failure>> {
+        match event {
+            SignalEvent::RequestResponse {
+                request_id,
+                outcome: rtc_core::session::RequestOutcome::UnclassifiedError,
+                message,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                (waiting == Some(request_id)).then_some(Err(Failure::Internal(message)))
+            }
+            SignalEvent::Answer { id, sdp, .. } => {
+                if id == 0 {
+                    if waiting != Some(0) || self.local.is_some() {
+                        return None;
+                    }
+                } else {
+                    let remote = self.pending.remove(&id)?;
+                    self.remote = remote;
+                    // Transaction IDs increase without wrapping. Older replies
+                    // can no longer describe the current peer connection.
+                    self.pending.retain(|key, _| *key > id);
+                }
+                self.local = None;
+                let result = Document::from_validated(&sdp)
+                    .effective_ice_credentials()
+                    .map_err(|e| Failure::Internal(format!("local ICE credentials: {e:?}")))
+                    .map(|(ice_session_id, _)| Answer {
+                        sid: sid.clone(),
+                        sdp,
+                        ice_session_id,
+                    });
+                if let Ok(answer) = &result {
+                    self.local = Some(answer.clone());
+                }
+                (waiting == Some(id)).then_some(result)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Owner {
     async fn wait_and_finalize(
         &mut self,
@@ -442,55 +504,23 @@ impl Owner {
                 .await
                 .map_err(|_| Failure::Deadline)?
                 .ok_or(Failure::RoomGone)?;
-            match event {
-                SessionOutput::Signal(SignalEvent::RequestResponse {
-                    request_id,
-                    outcome: rtc_core::session::RequestOutcome::UnclassifiedError,
-                    message,
-                    ..
-                }) if request_id == id => {
-                    self.pending_remote.remove(&id);
-                    return Err(Failure::Internal(message));
-                }
-                SessionOutput::Signal(SignalEvent::Answer { sdp, id: got, .. }) if id == got => {
-                    if let Some(accepted) = self.pending_remote.remove(&got) {
-                        self.remote = accepted;
-                    }
-                    let (ufrag, _) = Document::from_validated(&sdp)
-                        .effective_ice_credentials()
-                        .map_err(|e| Failure::Internal(format!("local ICE credentials: {e:?}")))?;
-                    let answer = Answer {
-                        sid: self.session.participant_sid.clone(),
-                        sdp,
-                        ice_session_id: ufrag.to_owned(),
-                    };
-                    self.local = Some(answer.clone());
-                    return Ok(answer);
-                }
-                SessionOutput::Close => return Err(Failure::RoomGone),
-                _ => {} // Real room signals are continuously drained, never queued as fake HTTP answers.
+            let SessionOutput::Signal(signal) = event else {
+                return Err(Failure::RoomGone);
+            };
+            if let Some(result) = self.ice.observe(&self.session.participant_sid, signal, Some(id)) {
+                return result;
             }
         }
     }
     async fn run(&mut self, mut rx: mpsc::Receiver<Control>) {
         loop {
             tokio::select! {
+             biased;
              event=self.session.output.recv()=>{match event {
               None|Some(SessionOutput::Close)=>break,
-              Some(SessionOutput::Signal(SignalEvent::RequestResponse{request_id,outcome:rtc_core::session::RequestOutcome::UnclassifiedError,..}))=>{self.pending_remote.remove(&request_id);},
-              Some(SessionOutput::Signal(SignalEvent::Answer{sdp,id,..}))=>{
-               if let Some(accepted)=self.pending_remote.remove(&id){
-                self.remote=accepted;
-                if let Ok((ufrag, _)) = Document::from_validated(&sdp).effective_ice_credentials()
-                {
-                    self.local = Some(Answer {
-                        sid: self.session.participant_sid.clone(),
-                        sdp,
-                        ice_session_id: ufrag.to_owned(),
-                    });
-                }
-               }
-              },_=>{}
+              Some(SessionOutput::Signal(signal)) => {
+                  let _ = self.ice.observe(&self.session.participant_sid, signal, None);
+              }
              }},
              command=rx.recv()=>{let Some(command)=command else{break;};match command{
               Control::Trickle{tag,fragment,deadline,reply}=>{let result=self.trickle(&tag,&fragment,deadline).await;let _=reply.send(result);},
@@ -518,7 +548,7 @@ impl Owner {
         Ok(())
     }
     async fn trickle(&mut self, tag: &str, text: &str, deadline: Instant) -> Result<(), Failure> {
-        let current = self.local.as_ref().ok_or(Failure::RoomGone)?;
+        let current = self.ice.local.as_ref().ok_or(Failure::RoomGone)?;
         if current.ice_session_id != tag {
             return Err(Failure::IceSessionMismatch {
                 expected: current.ice_session_id.clone(),
@@ -526,7 +556,7 @@ impl Owner {
             });
         }
         let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
-        let mid = self.remote.bundle_mid().ok_or_else(|| {
+        let mid = self.ice.remote.bundle_mid().ok_or_else(|| {
             Failure::Internal("remote SDP: MissingBundle".into())
         })?;
         if fragment.media.mid != mid {
@@ -535,7 +565,7 @@ impl Owner {
         let (u, p) = fragment
             .credentials()
             .map_err(|_| Failure::InvalidFragment)?;
-        let (ru, rp) = self.remote
+        let (ru, rp) = self.ice.remote
             .effective_ice_credentials()
             .map_err(|e| Failure::Internal(format!("remote ICE: {e:?}")))?;
         if (!u.is_empty() && u != ru) || (!p.is_empty() && p != rp) {
@@ -562,12 +592,12 @@ impl Owner {
     }
     async fn restart(&mut self, text: &str, deadline: Instant) -> Result<Answer, Failure> {
         let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
-        if self.remote.wire_size() + text.len() > super::fragment::MAX_SDP_BYTES {
+        if self.ice.remote.wire_size() + text.len() > super::fragment::MAX_SDP_BYTES {
             return Err(Failure::Internal(
                 super::fragment::Error::DescriptionLimit.to_string(),
             ));
         }
-        let mut updated = self.remote.clone();
+        let mut updated = self.ice.remote.clone();
         fragment
             .patch(&mut updated)
             .map_err(|e| Failure::Internal(e.to_string()))?;
@@ -576,10 +606,11 @@ impl Owner {
             .next_id
             .checked_add(1)
             .ok_or_else(|| Failure::Internal("SDP transaction id exhausted".into()))?;
-        self.pending_remote.insert(id, updated.clone());
+        // Cancellation during a blocked enqueue must not retain a full SDP.
+        // The matching room answer below is the acknowledgement of application.
         if !tokio::time::timeout_at(
             deadline.into(),
-            self.session.apply(SessionRequest::Offer {
+            self.session.send(SessionRequest::Offer {
                 sdp: updated.marshal(),
                 id,
             }),
@@ -589,8 +620,8 @@ impl Owner {
         {
             return Err(Failure::RoomGone);
         }
-        let answer = self.answer(id, deadline).await?;
-        Ok(answer)
+        self.ice.pending.insert(id, updated);
+        self.answer(id, deadline).await
     }
 }
 
@@ -632,5 +663,58 @@ mod topic_tests {
         state.agents.shutdown().await;
         state.shutdown_whip().await;
         net.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    fn sdp(ufrag: &str) -> String {
+        format!("v=0\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:password\r\n")
+    }
+
+    fn answer(id: u32) -> SignalEvent {
+        SignalEvent::Answer {
+            id,
+            sdp: sdp(&format!("local{id}")),
+            mid_to_track_id: Default::default(),
+        }
+    }
+
+    #[test]
+    fn late_success_survives_failure_of_the_next_restart() {
+        let sid = ParticipantSid::from("PA_whip");
+        let mut ice = IceDescriptions::new(&sdp("remote0"));
+        ice.observe(&sid, answer(0), Some(0)).unwrap().unwrap();
+        for id in 1..=2 {
+            ice.pending.insert(id, Document::from_validated(&sdp(&format!("remote{id}"))));
+        }
+        assert!(ice.observe(&sid, answer(1), Some(2)).is_none());
+        let rejected = SignalEvent::RequestResponse {
+            token: 0,
+            request_id: 2,
+            outcome: rtc_core::session::RequestOutcome::UnclassifiedError,
+            message: "offer rejected".into(),
+        };
+        assert!(ice.observe(&sid, rejected, Some(2)).unwrap().is_err());
+        assert!(ice.pending.is_empty());
+        assert_eq!(ice.local.unwrap().ice_session_id, "local1");
+        assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote1");
+    }
+
+    #[test]
+    fn older_reply_cannot_roll_back_an_accepted_restart() {
+        let sid = ParticipantSid::from("PA_whip");
+        let mut ice = IceDescriptions::new(&sdp("remote0"));
+        for id in 1..=2 {
+            ice.pending.insert(id, Document::from_validated(&sdp(&format!("remote{id}"))));
+        }
+        let accepted = ice.observe(&sid, answer(2), Some(2)).unwrap().unwrap();
+        assert_eq!(accepted.ice_session_id, "local2");
+        assert!(ice.pending.is_empty());
+        assert!(ice.observe(&sid, answer(1), None).is_none());
+        assert_eq!(ice.local.unwrap().ice_session_id, "local2");
+        assert_eq!(ice.remote.effective_ice_credentials().unwrap().0, "remote2");
     }
 }
