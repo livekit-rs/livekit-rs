@@ -1493,6 +1493,7 @@ impl MediaEngine {
                 {
                     return;
                 }
+                let mut keyframe_packet = false;
                 // A missing dependency structure can prevent a complete frame
                 // from ever reaching the frame path. Seed from the packet first.
                 if !data.packet.payload.is_empty()
@@ -1508,7 +1509,7 @@ impl MediaEngine {
                         // Bind before seeding: a codec change resets the seed window.
                         up.set_mime(crate::codecs::mime_of(codec), data.packet.timestamp);
                     }
-                    let key = match codec {
+                    keyframe_packet = match codec {
                         str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),
                         str0m::format::Codec::H265 => crate::dd_fallback::h265_seed(&data.packet.payload),
                         str0m::format::Codec::Vp8 => str0m::format::detect_vp8_keyframe(&data.packet.payload),
@@ -1516,7 +1517,7 @@ impl MediaEngine {
                         str0m::format::Codec::Av1 => crate::dd_fallback::av1_key(&data.packet.payload),
                         _ => false,
                     };
-                    up.observe_seed_frame(data.rid, key, now);
+                    up.observe_seed_frame(data.rid, keyframe_packet, now);
                 }
                 let arrival = (!data.packet.payload.is_empty()).then_some((
                     data.mid,
@@ -1569,6 +1570,18 @@ impl MediaEngine {
                             data.logical_rtp_bytes,
                             data.packet.timestamp,
                         );
+                        let hevc = codec == str0m::format::Codec::H265;
+                        if keyframe_packet && !up.spec.encrypted
+                            && let Some(size) = crate::video_dimensions::h26x_packet(
+                                &data.packet.payload, hevc,
+                            )
+                        {
+                            let one_shot = self.transports.get(&tid).is_some_and(|t| t.spec.one_shot);
+                            Self::observe_video_sizes(
+                                up, &mut self.downs, &mut self.events, layer, false, &[size],
+                                one_shot, now,
+                            ).apply(self, ui, now, false);
+                        }
                         if codec == str0m::format::Codec::H265 {
                             self.observe_temporal_packet(tid, &data);
                         }

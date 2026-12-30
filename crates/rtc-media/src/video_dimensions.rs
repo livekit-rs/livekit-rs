@@ -58,6 +58,39 @@ impl VideoDimensions {
         Some(self.available().to_vec())
     }
 }
+/// Inspect the authenticated RTP payload before a lost slice can prevent
+/// frame assembly. The caller has already checked the codec's keyframe flag.
+pub(crate) fn h26x_packet(payload: &[u8], hevc: bool) -> Option<(u32, u32)> {
+    let first = *payload.first()?;
+    let kind = if hevc { (first >> 1) & 63 } else { first & 31 };
+    let mut units = match (hevc, kind) {
+        (true, 33) => return SpsBits::new(payload.get(2..)?).hevc_size(),
+        (false, 7) => return SpsBits::new(payload.get(1..)?).avc_size(),
+        (false, 28) if payload.get(1)? & 0x9f == 0x87 => {
+            return SpsBits::new(payload.get(2..)?).avc_size();
+        }
+        (true, 48) => payload.get(2..)?,
+        (false, 24) => payload.get(1..)?,
+        (false, 25) => payload.get(3..)?,
+        (false, 26) => payload.get(4..)?,
+        (false, 27) => payload.get(5..)?,
+        _ => return None,
+    };
+    while let [hi, lo, body @ ..] = units {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+        let (nal, tail) = body.split_at_checked(len)?;
+        units = tail;
+        let Some(&header) = nal.first() else { continue };
+        if hevc && (header >> 1) & 63 == 33 {
+            return SpsBits::new(nal.get(2..)?).hevc_size();
+        }
+        if !hevc && header & 31 == 7 {
+            return SpsBits::new(&nal[1..]).avc_size();
+        }
+    }
+    None
+}
+
 /// Both str0m H.26x depacketizers normalize single and aggregated NALs to
 /// Annex B. Parameter sets can arrive without an IDR in the same frame.
 pub(crate) fn h26x(mut frame: &[u8], hevc: bool) -> Option<(u32, u32)> {
@@ -289,6 +322,29 @@ pub(crate) fn vp9(keyframe: bool, extra: str0m::format::CodecExtra) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregated_parameter_sets_are_bounded_by_their_wire_lengths() {
+        // STAP-A and AP from mediatransportutil TestExtractH26xVideoSize.
+        let avc = [
+            0x78, 0x0, 0xf, 0x67, 0x42, 0xc0, 0x16, 0x8c, 0x68, 0xa, 0x2, 0xf7, 0x96, 0x1, 0xe1,
+            0x10, 0x8d, 0x40, 0x0, 0x4, 0x68, 0xce, 0x3c, 0x80,
+        ];
+        let hevc = [
+            0x60, 0x1, 0x0, 0x1a, 0x40, 0x1, 0xc, 0x3, 0xff, 0xff, 0x1, 0x60, 0x0, 0x0, 0x3,
+            0x0, 0xb0, 0x0, 0x0, 0x3, 0x0, 0x0, 0x3, 0x0, 0x3f, 0x0, 0x0, 0x1b, 0x2, 0x40, 0x0,
+            0x30, 0x42, 0x1, 0x3, 0x1, 0x60, 0x0, 0x0, 0x3, 0x0, 0xb0, 0x0, 0x0, 0x3, 0x0, 0x0,
+            0x3, 0x0, 0x3f, 0x0, 0x0, 0xa0, 0x5, 0x2, 0x1, 0x71, 0xf2, 0xe2, 0x6, 0xee, 0x45,
+            0x23, 0x2e, 0x7e, 0x13, 0xd0, 0xbe, 0xa1, 0xbd, 0x52, 0x9a, 0x80, 0x80, 0x80, 0x81,
+            0xfc, 0x20, 0x10, 0x40, 0x0, 0x7, 0x44, 0x1, 0xc0, 0x72, 0xf0, 0x5b, 0x24,
+        ];
+        for (wire, is_hevc) in [(avc.as_slice(), false), (hevc.as_slice(), true)] {
+            assert_eq!(h26x_packet(wire, is_hevc), Some((640, 360)));
+            assert_eq!(h26x_packet(&wire[..wire.len() / 2], is_hevc), None);
+        }
+        assert_eq!(h26x_packet(&[0x7c, 7, 0], false), None);
+    }
+
     #[test]
     fn actual_av1_resolutions_follow_declared_matching_codec_mode() {
         use rtc_core::model::{TrackCodec, VideoLayerMode};

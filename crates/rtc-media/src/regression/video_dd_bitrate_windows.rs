@@ -313,9 +313,28 @@ fn report_after(
                 let mut start_payload = if missing_av1 {
                     vec![0x58, 0x08]
                 } else if selected == Codec::H264 {
-                    vec![0x7c, if unassembled { 0x87 } else { 0x85 }]
+                    // 320x180 SPS samples from mediatransportutil TestExtractH26xVideoSize.
+                    if unassembled {
+                        vec![
+                            0x7c, 0x87, 0x42, 0xc0, 0xc, 0x8c, 0x68, 0x14, 0x19, 0x79, 0xe0,
+                            0x1e, 0x11, 0x8, 0xd4,
+                        ]
+                    } else {
+                        vec![0x7c, 0x85]
+                    }
                 } else if selected == Codec::H265 {
-                    if unassembled { vec![0x44, 1, 0x80] } else { vec![0x62, 1, 0x93] }
+                    if unassembled {
+                        vec![
+                            0x42, 0x1, 0x3, 0x1, 0x60, 0x0, 0x0, 0x3, 0x0, 0xb0, 0x0, 0x0, 0x3,
+                            0x0, 0x0, 0x3, 0x0, 0x3c, 0x0, 0x0, 0xa0, 0xa, 0x8, 0xc, 0x1f, 0x3e,
+                            0x20, 0x33, 0xb9, 0x14, 0x86, 0x2e, 0x7e, 0x13, 0xd0, 0xbe, 0xa1,
+                            0xbd, 0x50, 0xfe, 0xaa, 0x8, 0xf5, 0x54, 0x13, 0xea, 0xaa, 0xa,
+                            0xf5, 0x55, 0x41, 0x7e, 0xaa, 0xaa, 0xc, 0xf5, 0x55, 0x54, 0xa6,
+                            0xa0, 0x20, 0x20, 0x20, 0x7f, 0x8, 0x4, 0x10,
+                        ]
+                    } else {
+                        vec![0x62, 1, 0x93]
+                    }
                 } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else {
@@ -465,6 +484,9 @@ fn report_after(
         }
     }
     if let ReportProfile::H26x { codec, complete } = profile {
+        if !complete {
+            assert_eq!(engine.ups.get(ui).unwrap().media_sizes.available(), &[(320, 180)], "{codec:?}");
+        }
         // Parameter sets satisfy Go's seeder before a complete frame arrives.
         // The complete variant carries only IDR slices, without parameter sets.
         assert_eq!(engine.ups.get(ui).unwrap().seed_deadline().is_some(), complete, "{codec:?}");
