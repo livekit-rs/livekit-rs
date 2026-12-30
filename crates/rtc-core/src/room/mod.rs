@@ -230,7 +230,7 @@ pub struct Room {
     /// Go `protoProxy.message` (`:30`): what that push carried, so a rebuild that equals it
     /// notifies nobody (`:123-131`).
     room_proto_cache: Option<RoomInfo>,
-    /// Last quantized level sent per active speaker.
+    /// Latest raw level per active speaker. Periodic deltas compare quantized levels.
     speakers: BTreeMap<ParticipantSid, f32>,
     /// `simulate speaker_update`: inactive speaker updates due at the given time.
     simulated_speaker_clears: Vec<(Instant, ParticipantSid)>,

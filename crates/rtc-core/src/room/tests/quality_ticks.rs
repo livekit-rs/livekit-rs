@@ -614,3 +614,28 @@ fn async_subscription_probes_once_before_binding() {
     );
     assert!(ratings_of(&room.take_effects(), &subscriber.sid, &publisher.sid).is_empty());
 }
+
+#[test]
+fn first_subscription_reports_the_current_speaker_before_quality() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 2, true);
+    let subscriber = activate(&mut room, viewer("listener"), now);
+    for level in [0.3, 0.31] {
+        room.handle_audio_levels(vec![crate::media_api::AudioLevel {
+            participant: publisher.sid.clone(),
+            level,
+            active: true,
+        }]);
+    }
+    room.take_effects();
+    bind(&mut room, &subscriber, &tracks[0], now);
+    bind(&mut room, &subscriber, &tracks[1], now);
+    let events = signals_to(&room.take_effects(), &subscriber.sid);
+    let mut updates = events.iter().filter(|event| {
+        matches!(event, SignalEvent::SpeakersChanged(_) | SignalEvent::ConnectionQuality(_))
+    });
+    assert!(matches!(updates.next(), Some(SignalEvent::SpeakersChanged(v))
+        if v.len() == 1 && v[0].sid == publisher.sid && v[0].active && v[0].level == 0.31));
+    assert!(matches!(updates.next(), Some(SignalEvent::ConnectionQuality(_))));
+    assert!(updates.next().is_none());
+}

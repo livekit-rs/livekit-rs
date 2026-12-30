@@ -369,28 +369,27 @@ impl Room {
 
     /// Active speaker deltas every `audio.update_interval`.
     pub(super) fn handle_audio_levels(&mut self, levels: Vec<AudioLevel>) {
-        let mut active: Vec<(ParticipantSid, f32)> = levels
+        // Keep the raw sample for a new subscriber even when the periodic
+        // speaker update stays in the same quantization bucket.
+        let quantize = |level: f32| (level * LEVEL_QUANTIZATION).ceil() / LEVEL_QUANTIZATION;
+        let active: Vec<_> = levels
             .into_iter()
             .filter(|l| l.active && self.participants.contains_key(&l.participant))
-            .map(|l| {
-                (
-                    l.participant,
-                    (l.level * LEVEL_QUANTIZATION).ceil() / LEVEL_QUANTIZATION,
-                )
-            })
+            .map(|l| (l.participant, l.level))
             .collect();
-        active.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut changed: Vec<SpeakerInfo> = Vec::new();
-        for (sid, level) in &active {
-            if self.speakers.get(sid) != Some(level) {
+        for (sid, raw) in &active {
+            let level = quantize(*raw);
+            if self.speakers.get(sid).copied().map(quantize) != Some(level) {
                 changed.push(SpeakerInfo {
                     sid: sid.clone(),
-                    level: *level,
+                    level,
                     active: true,
                 });
             }
         }
+        changed.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         let stopped: Vec<ParticipantSid> = self
             .speakers
             .keys()
@@ -595,6 +594,20 @@ impl Room {
             quality: ConnectionQuality::Excellent,
             score: crate::model::QualityStats::MAX_MOS,
         });
+        // Room.onSubscribeStatusChanged sends active speech before quality.
+        // SendSpeakerUpdate checks readiness even for legacy subscribers.
+        if let Some(&level) = self.speakers.get(publisher)
+            && self.participants.get(subscriber).is_some_and(|p| p.ready)
+        {
+            self.signal(
+                subscriber,
+                SignalEvent::SpeakersChanged(vec![SpeakerInfo {
+                    sid: publisher.clone(),
+                    level,
+                    active: true,
+                }]),
+            );
+        }
         self.lifecycle.quality.observe(probe.raw, probe.score);
         self.signal(
             subscriber,
