@@ -636,3 +636,54 @@ fn publisher_opus_fec_controls_loss_penalty_but_inbound_red_is_always_protected(
         assert!((score - (100.0 - 0.8 * 5.0 * weight)).abs() < 0.001, "{mime} {fec} {score}");
     }
 }
+
+#[test]
+fn audio_rebind_resets_receiver_quality_and_updates_retained_sender_fec() {
+    let mut p = SdpAudioPublish::new(RED);
+    p.subscribe_over_server_offer("PA_retained");
+    let ui = p.engine.up_by_sid[&TrackSid::from(SDP_SID)];
+    let di = p.engine.down_by_key[&("PA_retained".into(), SDP_SID.into())];
+    let at = p.start + Duration::from_secs(5);
+    let up = p.engine.ups.get_mut(ui).unwrap();
+    up.observe_ingress(None, 1000, 950, 0);
+    assert!(up.update_ingress_quality(at) < 100.0);
+    let mut reference = crate::quality::Scorer::new(RED);
+    let down = p.engine.downs.get_mut(di).unwrap();
+    for scorer in [&mut reference, &mut down.scorer] {
+        scorer.add_sample(1000, Some(0.05), at);
+    }
+    let previous = reference.update(at);
+    assert_eq!(down.scorer.update(at), previous);
+
+    // Replace the publisher PC only, keeping the track SID and subscription.
+    let tid = transport(&mut p.engine, PcRole::Publisher, at);
+    p.engine.handle_command(
+        MediaCommand::ExpectTrack {
+            transport: tid,
+            track: audio_spec(RED),
+        },
+        at,
+    );
+    let mut client = dual_codec_client(at);
+    let events = negotiate_fec(&mut p.engine, &mut client, tid, at, false, |change| {
+        change.add_media(
+            MediaKind::Audio,
+            Direction::SendOnly,
+            None,
+            Some("primary-cid".into()),
+            None,
+        );
+    });
+    register_remote_media(&mut p.engine, &events, tid, at);
+    let up = p.engine.ups.get(ui).unwrap();
+    assert_eq!(up.transport, tid);
+    assert_eq!(up.scorer.score(), 100.0);
+    let down = p.engine.downs.get_mut(di).unwrap();
+    assert_eq!(down.scorer.score(), previous);
+    let next = at + Duration::from_secs(5);
+    reference.set_codec(RED, false);
+    for scorer in [&mut reference, &mut down.scorer] {
+        scorer.add_sample(1000, Some(0.05), next);
+    }
+    assert_eq!(down.scorer.update(next), reference.update(next));
+}

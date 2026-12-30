@@ -874,7 +874,7 @@ impl MediaEngine {
                         && let Some(up) = self.ups.get_mut(ui).filter(|up| !up.stopped_reported)
                     {
                         up.renegotiate_receiver(info.rids.clone(), replaced, now);
-                        remapped.push((ui, replaced));
+                        remapped.push((ui, replaced, info.opus_fec));
                         if rid_change {
                             self.events.push(MediaEvent::PublisherRidsChanged {
                                 participant: participant.clone(),
@@ -910,11 +910,12 @@ impl MediaEngine {
             }
         }
 
-        for (ui, replaced) in remapped {
+        for (ui, replaced, opus_fec) in remapped {
             // A retained MID can now carry a different receiver. Discard old
             // reference clocks and retransmissions before selecting a layer.
             if replaced {
                 self.restart_receiver_subscribers(ui, false);
+                self.refresh_audio_receiver(ui, opus_fec, now);
             }
             self.refresh_down_layers(ui, now);
         }
@@ -2154,6 +2155,21 @@ impl MediaEngine {
         });
     }
 
+    fn refresh_audio_receiver(&mut self, ui: usize, fec: sdp_munge::OpusFec, now: Instant) {
+        let Some(up) = self.ups.get_mut(ui).filter(|up| up.kind == TrackKind::Audio) else {
+            return;
+        };
+        // Go always treats inbound RED as protected. Outbound RED uses
+        // the associated upstream Opus parameters, even for pass-through.
+        up.sender_opus_fec = fec.sender;
+        up.scorer.set_codec(&up.mime, up.mime.eq_ignore_ascii_case("audio/red") || fec.ingress);
+        // Existing senders keep their own score and negotiated codec. Reapply
+        // the new source's RED policy and FEC weight without a subscriber offer.
+        for di in up.subscribers.clone() {
+            self.configure_red(di, now);
+        }
+    }
+
     fn restart_receiver_subscribers(&mut self, ui: usize, codec_changed: bool) {
         let Some(u) = self.ups.get(ui) else { return };
         for di in &u.subscribers {
@@ -2300,13 +2316,8 @@ impl MediaEngine {
             .entry(track_sid.clone())
             .or_default()
             .bind(&mime, ui);
-        if kind == TrackKind::Audio && let Some(up) = self.ups.get_mut(ui) {
-            // Go always treats inbound RED as protected. Outbound RED uses
-            // the associated upstream Opus parameters, even for pass-through.
-            up.sender_opus_fec = opus_fec.sender;
-            up.scorer.set_codec(&mime, mime.eq_ignore_ascii_case("audio/red") || opus_fec.ingress);
-        }
         self.up_by_mid.insert((tid, mid), ui);
+        self.refresh_audio_receiver(ui, opus_fec, now);
         // A negotiated backup-only subscriber already holds codec demand.
         // Move it to the receiver on bind, before the first packet. Waiting
         // for RTP here can publish an OFF update that stops the backup sender

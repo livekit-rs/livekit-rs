@@ -603,6 +603,10 @@ impl UpTrack {
             // The ingress counters and DD structures belong to the old RTP
             // receiver even when the publication SID and codec are unchanged.
             self.ingress_packets.clear();
+            // Each replacement WebRTCReceiver starts fresh ConnectionStats.
+            // A retained receiver keeps its loss history across ordinary offers.
+            self.scorer = Scorer::started(&self.mime, now);
+            self.scorer.set_muted(self.muted, now);
             if let Some(level) = &mut self.audio_level {
                 level.reset_source();
             }
