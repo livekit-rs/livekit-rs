@@ -164,25 +164,22 @@ pub(crate) fn request_pli(
     if up.kind != TrackKind::Video || up.muted {
         return;
     }
-    let Some(rid) = up.pli_allowed(spatial, throttle, now) else {
+    let Some(t) = transports.get_mut(&up.transport).filter(|t| t.usable()) else {
         return;
     };
-    let Some(t) = transports.get_mut(&up.transport) else {
-        return;
-    };
-    if !t.usable() {
-        return;
-    }
     let Some(mut w) = t.rtc.writer(up.mid) else {
         return;
     };
-    match w.request_keyframe(rid, KeyframeRequestKind::Pli) {
-        Ok(()) => {
-            tracing::debug!(track = %up.sid, spatial, "PLI sent upstream");
-            io.plis += 1
-        }
-        Err(e) => tracing::trace!(track = %up.sid, error = %e, "keyframe request failed"),
+    let sent = up.try_pli(spatial, throttle, now, |rid| {
+        w.request_keyframe(rid, KeyframeRequestKind::Pli)
+            .inspect_err(|e| tracing::trace!(error = %e, "keyframe request failed"))
+            .ok()
+    });
+    if sent.is_none() {
+        return;
     }
+    tracing::debug!(track = %up.sid, spatial, "PLI sent upstream");
+    io.plis += 1;
     if !dirty.contains(&up.transport) {
         dirty.push(up.transport);
     }

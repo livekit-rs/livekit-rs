@@ -50,6 +50,29 @@ fn vp8_frames(
 }
 
 #[test]
+fn missing_publisher_rid_does_not_throttle_the_next_valid_pli() {
+    let now = Instant::now();
+    let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
+    let down = engine.downs.get_mut(di).unwrap();
+    down.target = 0;
+    let mid = down.mid.unwrap();
+    let ui = down.up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.stats[0].clear_last_pli();
+    up.stats[0].rid = Some(str0m::media::Rid::from("missing"));
+    let sent = engine.io.plis;
+    engine.on_keyframe_request(tid, mid, now);
+    assert_eq!(engine.io.plis, sent);
+    assert_eq!(engine.ups.get(ui).unwrap().stats[0].last_pli(), None);
+
+    engine.ups.get_mut(ui).unwrap().stats[0].rid = None;
+    engine.on_keyframe_request(tid, mid, now);
+    assert_eq!(engine.io.plis, sent + 1);
+    engine.on_keyframe_request(tid, mid, now);
+    assert_eq!(engine.io.plis, sent + 1);
+}
+
+#[test]
 fn keyframe_request_keeps_the_packet_rid_before_a_frame_and_across_restart() {
     let now = Instant::now();
     let (mut engine, _, di) = peer_stats_allocation_fixture(now);

@@ -1855,14 +1855,25 @@ impl UpTrack {
         crate::allocator::spatial_costs(&self.active_bitrates(self.bitrate_observation().bitrates, [true; 3]))
     }
 
-    /// Per-layer upstream PLI throttle (`rtc.pli_throttle`, §8.1). Returns the rid to
-    /// request on when allowed.
+    #[cfg(test)]
     pub(crate) fn pli_allowed(
         &mut self,
         spatial: i32,
         throttle: &PliThrottle,
         now: Instant,
     ) -> Option<Option<Rid>> {
+        self.try_pli(spatial, throttle, now, Some)
+    }
+
+    /// A missing receiver has no Go buffer to throttle. Charge the shared
+    /// or per-RID window only after the writer accepts the request.
+    pub(crate) fn try_pli<T>(
+        &mut self,
+        spatial: i32,
+        throttle: &PliThrottle,
+        now: Instant,
+        send: impl FnOnce(Option<Rid>) -> Option<T>,
+    ) -> Option<T> {
         // Go only remaps higher spatial requests to buffer 0 for the declared
         // MULTIPLE mode. An unknown VP9 mode without RIDs has no higher buffer.
         if spatial > 0 && self.base_buffer_only() {
@@ -1884,17 +1895,16 @@ impl UpTrack {
         {
             return None;
         }
+        let rid = if shared {
+            None
+        } else if self.seeders[i].seen {
+            self.seeders[i].rid
+        } else {
+            s.rid.or_else(|| layers::rid_for_spatial(&self.layers, spatial).map(Rid::from))
+        };
+        let result = send(rid)?;
         s.last_pli = Some(now);
-        if shared {
-            return Some(None);
-        }
-        if self.seeders[i].seen {
-            return Some(self.seeders[i].rid);
-        }
-        let rid = s
-            .rid
-            .or_else(|| layers::rid_for_spatial(&self.layers, spatial).map(Rid::from));
-        Some(rid)
+        Some(result)
     }
 
     /// Quality of a spatial layer (dynacast).
