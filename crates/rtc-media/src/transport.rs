@@ -1025,8 +1025,6 @@ impl Transport {
         // Go freezes the ids off the sender's negotiated header extensions (`pkg/sfu/downtrack.go:876-930`):
         // `absSendTimeExtID` and `transportWideExtID` under their own bandwidth-estimation gates, plus the
         // negotiated transport-cc id recorded whether or not anything writes it.
-        // Mirror the sender gate: the interceptor uses only TWCC, while native
-        // str0m retains its own timing policy. FEC must clear every stamped id.
         let exts = self
             .rtc
             .media(mid)
@@ -1037,22 +1035,18 @@ impl Transport {
         let negotiated_twcc = exts
             .id_of(str0m::rtp::Extension::TransportSequenceNumber)
             .unwrap_or(0);
-        let mut cfg = crate::fec_send_flow::FecSendCfg {
+        let cfg = crate::fec_send_flow::FecSendCfg {
             media,
             repair: decl.repair,
             payload_type: decl.pt,
             abs_send_time_ext_id: 0,
             twcc_ext_id: 0,
-            fec_twcc_ext_id: negotiated_twcc,
-        };
-        if mode != rtc_core::config::FeedbackMode::InterceptorEstimate {
-            cfg.abs_send_time_ext_id = exts
-                .id_of(str0m::rtp::Extension::AbsoluteSendTime)
-                .unwrap_or(0);
-        }
-        if mode == rtc_core::config::FeedbackMode::InterceptorEstimate {
-            cfg.twcc_ext_id = negotiated_twcc;
-        }
+            fec_twcc_ext_id: 0,
+        }.with_timing(
+            mode,
+            exts.id_of(str0m::rtp::Extension::AbsoluteSendTime).unwrap_or(0),
+            negotiated_twcc,
+        );
         // The repair SSRC and PT can stay fixed while renegotiation changes
         // which extension bytes the encoder must zero before computing parity.
         // Preserve in-flight protection groups only for an identical mapping.

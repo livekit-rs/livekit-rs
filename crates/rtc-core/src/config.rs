@@ -259,6 +259,18 @@ pub enum FeedbackMode {
     NativeSendSide,
 }
 
+impl FeedbackMode {
+    /// Media and FlexFEC repair packets inherit the same sender timing policy.
+    pub const fn sends_abs_time(self) -> bool {
+        !matches!(self, Self::NativeSendSide)
+    }
+
+    /// Includes TWCC applied by the interceptor after pacing.
+    pub const fn sends_transport_cc(self) -> bool {
+        !matches!(self, Self::ReceiverEstimate)
+    }
+}
+
 /// Explicitly requested sending policy; retaining a value is not proof of a runtime consumer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SendSidePacer {

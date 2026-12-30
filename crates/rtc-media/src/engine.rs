@@ -679,8 +679,8 @@ impl MediaEngine {
             // Go DownTrack stamps absolute send time for RemoteBWE, including
             // interceptor mode. Pion then adds TWCC independently when negotiated.
             // Native SendSideBWE stamps only TWCC, even on a single PC offering both.
-            api.set_send_abs_time(mode != FeedbackMode::NativeSendSide);
-            api.set_send_transport_cc(mode != FeedbackMode::ReceiverEstimate);
+            api.set_send_abs_time(mode.sends_abs_time());
+            api.set_send_transport_cc(mode.sends_transport_cc());
             api.set_interceptor_twcc(mode == FeedbackMode::InterceptorEstimate);
             api.set_remote_feedback_meter(true);
             if mode == FeedbackMode::ReceiverEstimate {

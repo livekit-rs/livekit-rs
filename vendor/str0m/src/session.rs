@@ -2631,6 +2631,15 @@ impl Session {
                     transport_seq = Some(seq);
                 }
             }
+            // Go reserves AST and native TWCC before observing the repair.
+            // Pion adds interceptor TWCC only after that accounting step.
+            let binding_bytes = if self.interceptor_twcc && transport_seq.is_some() {
+                let base = 12 + 4 * header.csrc_count;
+                let block = &wire[base..header.header_len];
+                block.len() - exts.pacer_block_len(block, &header.ext_vals, true)
+            } else {
+                0
+            };
             let payload_size = wire.len().saturating_sub(header.header_len);
             let srtp_index = self.fec_egress.ext_seq_for(ssrc, header.sequence_number);
             let protected = srtp_tx.protect_rtp(&wire, &header, srtp_index);
@@ -2654,7 +2663,7 @@ impl Session {
                     header_bytes: header.header_len,
                     payload_bytes: payload_size,
                     packet_bytes: wire.len(),
-                    binding_bytes: 0,
+                    binding_bytes,
                     is_audio: false,
                     is_padding: false,
                     is_rtx: false,
@@ -2667,7 +2676,7 @@ impl Session {
                 && let Some(stream) = self.streams.stream_tx(&pair.media)
                 && stream.ssrc() == pair.media
             {
-                stream.observe_remote_fec(wire.len(), sent_at);
+                stream.observe_remote_fec(wire.len() - binding_bytes, sent_at);
             }
             if !ssrc.is_probe() {
                 self.node_traffic.send_rtp(wire.len(), false, false);

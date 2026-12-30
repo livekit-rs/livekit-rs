@@ -45,16 +45,21 @@ pub(crate) struct FecSendCfg {
     /// it. Go inherits `p.AbsSendTimeExtID` onto the repair packet
     /// (`pkg/sfu/pacer/base.go:106`), so the reservation follows the media.
     pub(crate) abs_send_time_ext_id: u8,
-    /// The negotiated transport-wide-cc id of the sending m-line, or 0. Go uses
-    /// `p.TransportWideExtID` for the repair (`pkg/sfu/pacer/base.go:108`) — the id that is only
-    /// set when send-side congestion control is active on this track.
+    /// Space to reserve for TWCC on repair packets, including the value
+    /// Pion adds after pacing in interceptor mode.
     pub(crate) twcc_ext_id: u8,
-    /// The negotiated transport-wide-cc id whether or not a sender fills it, i.e. Go's
-    /// `d.fecTransportWideExtID` (`pkg/sfu/downtrack.go:907-908`, `pacer/base.go:102-104`): a
-    /// send-side BWE interceptor can write transport-cc in `WriteRTP` even when
-    /// `twcc_ext_id` is 0, and libwebrtc's receiver zeroes the negotiated id of a media packet
-    /// before using it for recovery, so the protection input must see it as zeros too.
+    /// Always clear the negotiated TWCC field before computing parity,
+    /// even if the pacer does not stamp the sequence itself.
     pub(crate) fec_twcc_ext_id: u8,
+}
+
+impl FecSendCfg {
+    pub(crate) fn with_timing(mut self, mode: rtc_core::config::FeedbackMode, ast: u8, twcc: u8) -> Self {
+        self.abs_send_time_ext_id = if mode.sends_abs_time() { ast } else { 0 };
+        self.twcc_ext_id = if mode.sends_transport_cc() { twcc } else { 0 };
+        self.fec_twcc_ext_id = twcc;
+        self
+    }
 }
 
 /// Repairs a transport actually handed to the send path, i.e. the arguments Go's
@@ -527,6 +532,51 @@ mod tests {
         assert!(flow.set_protection(want));
         assert!(!flow.set_protection(want), "the same setting is a no-op");
         assert_eq!(flow.protection(), want);
+    }
+
+    #[test]
+    fn repair_timing_follows_media_feedback_mode() {
+        use rtc_core::config::FeedbackMode::*;
+        for (mode, ast, twcc) in [
+            (InterceptorEstimate, true, true),
+            (NativeSendSide, false, true),
+            (ReceiverEstimate, true, false),
+        ] {
+            let cfg = cfg().with_timing(mode, 4, 3);
+            let mut packet = media(1, 1000, true, &[1; 400]);
+            if !ast {
+                packet.wire[19..24].fill(0);
+            }
+            if !twcc {
+                packet.wire[16..24].copy_from_slice(&[0x42, 1, 2, 3, 0, 0, 0, 0]);
+            }
+            if !ast || !twcc {
+                packet.wire[15] = 1;
+                packet.wire.drain(20..24);
+            }
+            let (cleared, _) = cleared_media(&packet, &cfg).unwrap();
+            if twcc {
+                assert_eq!(&cleared[17..19], &[0; 2], "{mode:?}");
+            }
+            if ast {
+                let start = if twcc { 20 } else { 17 };
+                assert_eq!(&cleared[start..start + 3], &[0; 3], "{mode:?}");
+            }
+            let mut flow = FecSendFlow::new(cfg, None, LossAggregator::default(), Protection::default(), 0, 0);
+            fixed(&mut flow);
+            flow.note_frame(1000, true);
+            let repairs = flow.encode(&[packet], 0);
+            let header = RtpHeader::unmarshal(&repairs[0]).unwrap();
+            assert_eq!(header.extensions.iter().any(|e| e.0 == 4), ast, "{mode:?}");
+            assert_eq!(header.extensions.iter().any(|e| e.0 == 3), twcc, "{mode:?}");
+
+            // Withhold the only member and recover it entirely from parity.
+            let mut decoder = crate::flexfec::FlexFecDecoder::new(cfg.repair, cfg.media, vec![3, 4]);
+            let (head, body) = repairs[0].split_at(header.marshal_size());
+            let recovered = decoder.decode_fec(head, body, &mut |_: u16, _: &mut [u8]| None);
+            assert_eq!(recovered.len(), 1, "{mode:?}");
+            assert_eq!(recovered[0].wire(), cleared, "{mode:?}");
+        }
     }
 
     #[test]
