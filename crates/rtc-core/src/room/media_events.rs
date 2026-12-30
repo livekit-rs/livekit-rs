@@ -220,15 +220,11 @@ impl Room {
                 else {
                     return;
                 };
-                let eligible = match track.kind {
-                    TrackKind::Audio => mime_type.starts_with("audio/"),
-                    TrackKind::Video => {
-                        mime_type.starts_with("video/")
-                            && (!p.capabilities.video_publication_requires_rtp || payload_type != 0)
-                    }
-                    TrackKind::Data | TrackKind::Unrecognized(_) => false,
-                };
-                if !eligible {
+                if !track.kind.accepts_media_mime(&mime_type)
+                    || (track.kind == TrackKind::Video
+                        && p.capabilities.video_publication_requires_rtp
+                        && payload_type == 0)
+                {
                     return;
                 }
                 let kind = track.kind;
@@ -399,7 +395,7 @@ impl Room {
                     return;
                 };
                 // A depacketized Opus frame cannot rename an audio/RED receiver.
-                let frame_mime = |info: &TrackInfo| {
+                let frame_mime = |info: &TrackInfo, mime_type: String| {
                     if info.kind == TrackKind::Audio && !info.mime_type.is_empty()
                         && !info.mime_type.eq_ignore_ascii_case(&mime_type)
                     {
@@ -411,8 +407,11 @@ impl Room {
                 if let Some(deferred) = p.deferred_publications.iter_mut()
                     .find(|d| d.info.sid == track_sid)
                 {
+                    if !deferred.info.kind.accepts_media_mime(&mime_type) {
+                        return;
+                    }
                     let owner = participant;
-                    let mime_type = frame_mime(&deferred.info);
+                    let mime_type = frame_mime(&deferred.info, mime_type);
                     if undeclared_video_codec(&deferred.info, &mime_type) {
                         self.release_unknown_codec(&owner, &track_sid, &mime_type, now);
                         return;
@@ -426,8 +425,10 @@ impl Room {
                     }
                     return;
                 }
-                if let Some(track) = p.published(&track_sid) {
-                    let mime_type = frame_mime(track);
+                if let Some(track) = p.published(&track_sid)
+                    && track.kind.accepts_media_mime(&mime_type)
+                {
+                    let mime_type = frame_mime(track, mime_type);
                     self.track_media_started(&track_sid, mime_type, layers, now);
                 }
             }

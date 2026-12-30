@@ -20,6 +20,16 @@ pub enum TrackKind {
 pub struct UnrecognizedTrackKind(i32);
 
 impl TrackKind {
+    /// Match the receiver kind before consuming a pending track (Go validMediaTrackCodec).
+    pub(crate) fn accepts_media_mime(self, mime: &str) -> bool {
+        match self {
+            Self::Audio => mime.starts_with("audio/"),
+            Self::Video => mime.starts_with("video/"),
+            Self::Data | Self::Unrecognized(_) => false,
+        }
+    }
+
+
     pub fn from_i32(value: i32) -> Self {
         match value {
             0 => Self::Audio,

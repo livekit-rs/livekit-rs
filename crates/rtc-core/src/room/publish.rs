@@ -501,6 +501,10 @@ impl Room {
         if p.is_disconnected() || p.publish_transport() != media.transport {
             return;
         }
+        // An SDP section may still be waiting for the first RTP codec.
+        if !media.mime_type.is_empty() && !media.kind.accepts_media_mime(&media.mime_type) {
+            return;
+        }
         // Go resolves an open publication before consulting cancelled pending
         // IDs. A SID-based backup update can explicitly reuse one of those IDs.
         let cid = &media.msid_track_id;

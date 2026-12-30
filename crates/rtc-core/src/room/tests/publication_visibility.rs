@@ -604,7 +604,11 @@ fn the_join_notice_excludes_sections_whose_publication_waits_for_its_first_rtp()
                 participant: alice.sid.clone(),
                 transport,
                 track_sid: sid,
-                mime_type: String::new(),
+                mime_type: match t.kind {
+                    TrackKind::Audio => "audio/opus",
+                    TrackKind::Video => "video/VP8",
+                    _ => unreachable!(),
+                }.into(),
                 layers: vec![],
             },
             now,
@@ -2073,5 +2077,65 @@ fn frame_from_retired_transport_cannot_publish_or_rewrite_video() {
     assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
     room.handle_media_event(frame(alice.sid.clone(), old, 99), now);
     assert_eq!(room.participants[&alice.sid].info.tracks[0].layers[0].ssrc, 42);
+    assert!(room.take_effects().is_empty());
+}
+
+#[test]
+fn wrong_kind_media_cannot_consume_or_publish_a_microphone() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    let mut media = audio(&alice.sid, transport, Pending, vec![]);
+    let mut wrong = media.clone();
+    wrong.mime_type = "video/VP8".into();
+    room.take_effects();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(wrong), now);
+    assert_eq!(room.participants[&alice.sid].pending.len(), 1);
+    assert!(room.take_effects().is_empty());
+    media.mime_type = "audio/red".into();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    let track_sid = room.participants[&alice.sid].deferred_publications[0].info.sid.clone();
+    let frame = |mime: &str| MediaEvent::TrackMediaStarted {
+        participant: alice.sid.clone(),
+        transport,
+        track_sid: track_sid.clone(),
+        mime_type: mime.into(),
+        layers: vec![],
+    };
+    room.take_effects();
+    for mime in ["video/VP8", "application/data", ""] {
+        room.handle_media_event(frame(mime), now);
+        assert_eq!(room.published_track_count(), 0);
+        assert!(room.take_effects().is_empty());
+    }
+    room.handle_media_event(frame("audio/opus"), now);
+    let tracks = publication_tracks(&room.take_effects());
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].mime_type, "audio/red");
+}
+
+#[test]
+fn audio_frame_cannot_reject_a_pending_video_codec() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    connected(&mut room, &alice.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(video_media(&alice, transport, Pending)),
+        now,
+    );
+    let frame = |mime: &str| MediaEvent::TrackMediaStarted {
+        participant: alice.sid.clone(),
+        transport,
+        track_sid: ack.sid.clone(),
+        mime_type: mime.into(),
+        layers: vec![],
+    };
+    room.take_effects();
+    room.handle_media_event(frame("audio/opus"), now);
+    assert!(room.take_effects().is_empty());
+    assert_eq!(room.participants[&alice.sid].deferred_publications.len(), 1);
+    room.handle_media_event(frame("video/VP8"), now);
+    assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
+    room.handle_media_event(frame("audio/opus"), now);
     assert!(room.take_effects().is_empty());
 }
