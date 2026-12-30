@@ -327,11 +327,14 @@ impl Room {
                 if let Some(p) = self.participants.get_mut(&participant)
                     && !p.is_disconnected()
                     && p.publish_transport() == transport
-                    && let Some(track) = p.info.tracks.iter_mut()
-                        .chain(p.deferred_publications.iter_mut().map(|d| &mut d.info))
-                        .find(|t| t.sid == track_sid && t.kind == TrackKind::Video)
+                    && let Some((track, pending)) = p.info.tracks.iter_mut()
+                        .map(|t| (t, false))
+                        .chain(p.deferred_publications.iter_mut().map(|d| (&mut d.info, true)))
+                        .find(|(t, _)| t.sid == track_sid && t.kind == TrackKind::Video)
                 {
-                    if track.mid == mid {
+                    // Initial publication derives track layers from SDP. Later
+                    // Go UpdateCodecRids only rewrites the selected codec.
+                    if pending && track.mid == mid {
                         super::publish::apply_sdp_rids(&mut track.layers, &rids);
                     }
                     if let Some(codec) = track.codecs.iter_mut().find(|c| c.mid == mid) {

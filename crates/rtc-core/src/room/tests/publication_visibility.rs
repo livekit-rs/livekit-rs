@@ -1623,12 +1623,14 @@ fn publisher_rid_reoffer_updates_bound_video_without_republishing() {
     connected(&mut room, &alice.sid, transport, now);
     let tracks = publication_tracks(&room.take_effects());
     assert_eq!(tracks.len(), 1);
+    let original_layers = tracks[0].layers.clone();
+    assert_eq!(original_layers[0].rid, "h");
     assert_eq!(tracks[0].codecs[0].layers[0].rid, "h");
     room.handle_media_event(change(transport, "0", "f"), now);
     room.handle_media_event(change(transport, "1", "q"), now);
     room.handle_media_event(change(TransportId::next(), "0", "q"), now);
     let track = &room.participants[&alice.sid].info.tracks[0];
-    assert_eq!(track.layers[0].rid, "f");
+    assert_eq!(track.layers, original_layers);
     assert_eq!(track.codecs[0].layers[0].rid, "f");
     assert!(room.take_effects().is_empty());
 }
