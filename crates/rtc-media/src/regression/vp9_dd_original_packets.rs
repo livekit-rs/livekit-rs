@@ -759,6 +759,7 @@ fn vp9_dd_original_packets_case(
     );
     assert_eq!(checkpoints.len(), 17);
     let base = wire_receipts[0].1;
+    assert_eq!(base, 1000, "first media packet preserves the source sequence");
     let expected_offsets = if dropped_slot {
         vec![0, 1, 4, 5, 6, 7, 10, 11, 8, 9, 12, 13]
     } else {
@@ -802,11 +803,10 @@ fn vp9_dd_original_packets_case(
             12,
             "exact original physical fragments, no no-tests/partial receipt"
         );
-        let go_base = rows[0]["sequence"].as_u64().unwrap();
         for (i, row) in rows.iter().enumerate() {
             let (frame, sequence, marker) = wire_receipts[i];
             assert_eq!(row["frame"].as_u64(), Some(u64::from(frame)));
-            assert_eq!(row["sequence"].as_u64().unwrap() - go_base, sequence - base);
+            assert_eq!(row["sequence"].as_u64(), Some(sequence));
             assert_eq!(row["part"].as_u64(), Some((i % 2) as u64));
             assert_eq!(row["marker"].as_bool(), Some(marker));
             let payload_hex = subscribers[0].3[i]

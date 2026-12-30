@@ -500,7 +500,7 @@ impl MediaEngine {
             }
             if source_changed || resumed || !down.av1_packet_sequences.is_initialized() {
                 down.av1_packet_sequences
-                    .reset(sequence, *stream.next_seq_no());
+                    .reset(sequence, *stream.next_source_seq_no(sequence));
                 down.one_dd.start_source(data.source_id, spatial);
                 if codec == Codec::Vp8 {
                     down.start_vp8_dd(*packet.header.ssrc);

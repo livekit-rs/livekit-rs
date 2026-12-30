@@ -393,7 +393,7 @@ impl MediaEngine {
                 };
                 if !d.av1_packet_sequences.is_initialized() || (selection.is_some() && resuming) {
                     d.av1_packet_sequences
-                        .reset(*packet.seq_no, *stream.next_seq_no());
+                        .reset(*packet.seq_no, *stream.next_source_seq_no(*packet.seq_no));
                 }
                 if resuming && !up.one_dd_incomplete_sr() {
                     d.resume_packet_clock(
