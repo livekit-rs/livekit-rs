@@ -1097,6 +1097,7 @@ impl StreamTx {
         let retained_opus_nack = self.retained_opus_nack;
 
         let retired_head = self.send_queue.front_is_retired();
+        let predates_fec = self.send_queue.front_predates_fec();
         let mut first_repair = false;
         let (mut next, is_padding) = if let Some(original) = probe_original {
             let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
@@ -1548,6 +1549,7 @@ impl StreamTx {
         Some(PacketReceipt {
             binding_bytes: header_len - charged,
             retired,
+            predates_fec: pop_send_queue && predates_fec,
             header,
             seq_no,
             is_padding,
@@ -1782,6 +1784,10 @@ impl StreamTx {
 
     fn is_audio(&self) -> bool {
         self.kind.is_some_and(|kind| kind.is_audio())
+    }
+
+    pub(crate) fn begin_fec_binding(&mut self) {
+        self.send_queue.begin_fec_binding();
     }
 
     /// Forwarder.resyncLocked clears lastSSRC but preserves reference reports.

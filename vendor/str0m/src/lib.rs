@@ -1613,12 +1613,20 @@ impl Rtc {
         payload_type: Pt,
         twcc_ext_id: u8,
     ) {
-        self.session.fec_egress.declare(FecSendPair {
+        let pair = FecSendPair {
             media,
             repair,
             payload_type,
             twcc_ext_id,
-        });
+        };
+        // Go attaches the encoder when queueing media. A changed binding
+        // cannot retroactively protect packets already waiting in the pacer.
+        if self.session.fec_egress.pair_for(media) != Some(&pair)
+            && let Some(stream) = self.session.streams.stream_tx(&media)
+        {
+            stream.begin_fec_binding();
+        }
+        self.session.fec_egress.declare(pair);
     }
 
     /// Stop protecting a media stream, discarding its queued samples and repairs. The engine calls

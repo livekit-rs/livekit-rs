@@ -2514,6 +2514,7 @@ impl Session {
         let PacketReceipt {
             binding_bytes,
             retired,
+            predates_fec,
             header,
             seq_no,
             is_padding,
@@ -2541,6 +2542,7 @@ impl Session {
         if primary
             && !retired
             && !is_padding
+            && !predates_fec
             && self.fec_egress.protects(header.ssrc)
             && header
                 .ext_vals
@@ -3340,6 +3342,7 @@ impl Session {
 pub struct PacketReceipt {
     pub(crate) binding_bytes: usize,
     pub(crate) retired: bool,
+    pub(crate) predates_fec: bool,
     pub header: RtpHeader,
     pub seq_no: SeqNo,
     pub is_padding: bool,

@@ -158,12 +158,19 @@ impl FecSendFlow {
         }
         self.protection = protection;
         self.encoder.set_protection(protection);
+        if !self.enabled() {
+            self.key_frames.clear();
+            self.key_order.clear();
+        }
         self.notified = self.encoder.overhead();
         true
     }
 
     /// Remember that the frame with `timestamp` is a key frame, as the forwarding pass knows it.
     pub(crate) fn note_frame(&mut self, timestamp: u32, key: bool) {
+        if !self.enabled() {
+            return;
+        }
         // Match Go Encoder.encode's frameKey latch even if several
         // fragments are queued before the pacer reads their timestamp.
         if let Some(known) = self.key_frames.get_mut(&timestamp) {
@@ -537,6 +544,21 @@ mod tests {
         assert!(flow.set_protection(want));
         assert!(!flow.set_protection(want), "the same setting is a no-op");
         assert_eq!(flow.protection(), want);
+    }
+
+    #[test]
+    fn disabled_frames_do_not_mark_reused_timestamps_as_keyframes() {
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
+        fixed(&mut flow);
+        flow.note_frame(1000, true);
+        flow.set_protection(Protection::default());
+        flow.note_frame(4000, true);
+        fixed(&mut flow);
+        for (seq, timestamp) in [(1, 1000), (2, 4000)] {
+            flow.note_frame(timestamp, false);
+            let _ = flow.encode(&[media(seq, timestamp, true, &[1; 400])], 0);
+            assert_eq!(flow.encoder.frame(), (timestamp, false));
+        }
     }
 
     #[test]

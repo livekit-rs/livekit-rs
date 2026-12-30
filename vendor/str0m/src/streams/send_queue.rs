@@ -11,6 +11,8 @@ pub(crate) struct SendQueue {
     queue: VecDeque<RtpPacket>,
     // FIFO prefix owned by subscriptions that have already detached.
     retired: usize,
+    // FIFO prefix queued before the active FlexFEC encoder was attached.
+    before_fec: usize,
     total: TotalQueue,
 }
 
@@ -19,6 +21,7 @@ impl SendQueue {
         Self {
             queue: VecDeque::new(),
             retired: 0,
+            before_fec: 0,
             total: TotalQueue::default(),
         }
     }
@@ -29,6 +32,14 @@ impl SendQueue {
         for packet in &mut self.queue {
             packet.nackable = false;
         }
+    }
+
+    pub fn begin_fec_binding(&mut self) {
+        self.before_fec = self.queue.len();
+    }
+
+    pub fn front_predates_fec(&self) -> bool {
+        self.before_fec != 0
     }
 
     pub fn retire_subscription(&mut self) {
@@ -85,6 +96,7 @@ impl SendQueue {
         // for us to be here.
         let packet = self.queue.pop_front().unwrap();
         self.retired = self.retired.saturating_sub(1);
+        self.before_fec = self.before_fec.saturating_sub(1);
 
         // Must be timestamped
         assert!(packet.timestamp != not_happening());
@@ -128,6 +140,7 @@ impl SendQueue {
     pub(crate) fn clear(&mut self) {
         self.queue.clear();
         self.retired = 0;
+        self.before_fec = 0;
         self.total.clear();
     }
 }
