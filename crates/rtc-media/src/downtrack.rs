@@ -644,13 +644,19 @@ impl DownTrack {
             self.start_layers = std::array::from_fn(|i| available[i] && configured[i]);
         }
         let t = if self.is_video() {
-            // AllocateOptimal keeps the current receiver when no RID is
-            // available, including an overshoot above subscriber preference.
-            // A pause or an explicit bandwidth cap still takes precedence.
+            // A cooperative no-op keeps the committed selector target. A
+            // tracker gap alone must not trigger PauseOnDowngrade or block
+            // RTX for a locked layer while a lower encoding remains active.
+            let retained = self.allocation_deficient
+                && self.last_grant.valid()
+                && self.last_grant.spatial == self.current
+                && self.current <= max;
+            // AllocateOptimal also retains a dry receiver, even on overshoot.
             if max >= 0
                 && (0..=self.alloc_cap.min(MAX_SPATIAL)).contains(&self.current)
                 && configured[self.current as usize]
-                && !(0..3).any(|i| configured[i] && available[i] && (!svc || i as i32 <= max))
+                && (retained
+                    || !(0..3).any(|i| configured[i] && available[i] && (!svc || i as i32 <= max)))
             {
                 self.current
             } else if svc {
@@ -3107,6 +3113,34 @@ mod tests {
         assert!(!down.take_layer_pli(due));
         down.commit_one_dd_selection(2, 0, due);
         assert_eq!(down.layer_lock_deadline(), None);
+    }
+
+    #[test]
+    fn deficient_locked_layer_waits_for_a_committed_downgrade() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        d.allow_opportunistic_start = false;
+        d.allocation_deficient = true;
+        d.alloc_cap = 1;
+        d.last_grant = crate::allocator::LayerGrant { spatial: 1, temporal: 0 };
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: true });
+
+        // S2 is still live. A cooperative pass keeps the locked S1 target
+        // while its tracker has no samples, even with S0 still available.
+        let available = [true, false, true];
+        assert!(!d.refresh_target(available, [true; 3]));
+        assert_eq!(d.rtx_max_spatial(), Some(1));
+        assert!(!d.wants_keyframe());
+        assert_eq!(d.on_frame(1, false, now), Forward::Send { resumed: false });
+
+        d.last_grant.spatial = 0;
+        d.alloc_cap = 0;
+        assert!(d.refresh_target(available, [true; 3]));
+        assert_eq!(d.rtx_max_spatial(), Some(INVALID_SPATIAL));
+        assert_eq!(d.on_frame(1, false, now), Forward::Drop);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
     }
 
     #[test]
