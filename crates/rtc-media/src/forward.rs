@@ -188,7 +188,7 @@ pub(crate) fn request_pli(
 
 #[derive(Default)]
 pub(crate) struct LayerChanges {
-    video_size_changed: bool,
+    refresh_siblings: bool,
     changed: bool,
     refreshed: Vec<usize>,
     // No hash seeding or allocation on the unchanged packet path.
@@ -207,11 +207,11 @@ impl LayerChanges {
         now: Instant,
         refresh: bool,
     ) {
-        // OnVideoSizeChanged calls UpdateVideoLayers for the whole publication,
+        // Both size and FPS callbacks call UpdateVideoLayers for the whole publication,
         // even when the publisher keeps its original TrackInfo. Each receiver
         // uses its own sizes and FPS samples when applying pending settings.
         let mut siblings = Vec::new();
-        if self.video_size_changed
+        if self.refresh_siblings
             && let Some(source) = engine.ups.get(ui)
             && let Some(group) = engine.codec_receivers.get(&source.sid)
         {
@@ -872,8 +872,16 @@ impl MediaEngine {
                 sizes,
             });
         }
+        Self::refresh_publication_limits(up, downs, now)
+    }
+
+    pub(crate) fn refresh_publication_limits(
+        up: &UpTrack,
+        downs: &mut crate::slab::Slab<DownTrack>,
+        now: Instant,
+    ) -> LayerChanges {
         LayerChanges {
-            video_size_changed: true,
+            refresh_siblings: true,
             ..Self::refresh_subscriber_limits(up, downs, now)
         }
     }

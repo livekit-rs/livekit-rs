@@ -302,12 +302,14 @@ impl MediaEngine {
         // MediaTrack's OnFpsChanged revisits subscriptions made before the
         // receiver had enough pictures to measure the temporal layers.
         if !completed && up.source_rates.encodings[index].calculated {
-            Self::refresh_subscriber_limits(up, &mut self.downs, data.packet.timestamp).apply(
-                self,
-                ui,
-                data.packet.timestamp,
-                false,
-            );
+            self.on_receiver_fps_changed(ui, data.packet.timestamp);
+        }
+    }
+
+    pub(crate) fn on_receiver_fps_changed(&mut self, ui: usize, now: std::time::Instant) {
+        if let Some(up) = self.ups.get(ui) {
+            Self::refresh_publication_limits(up, &mut self.downs, now)
+                .apply(self, ui, now, false);
         }
     }
 }

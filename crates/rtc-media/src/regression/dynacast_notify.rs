@@ -2027,3 +2027,33 @@ fn codec_regression_respects_negotiated_subscriber_switch_capability() {
         assert_eq!(transport.pending_single.contains(&di), renegotiate);
     }
 }
+
+#[test]
+fn measured_fps_refreshes_pending_settings_on_other_codecs() {
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture(2, Duration::ZERO, now);
+    let (vp8, _) = tracks[0];
+    let (vp9, di) = tracks[1];
+    let up = engine.ups.get_mut(vp9).unwrap();
+    for frame in 0..64u16 {
+        let temporal = [0, 2, 1, 2][usize::from(frame % 4)];
+        for spatial in 0..3 {
+            up.source_rates.observe_vp9_test_source(
+                spatial, frame, temporal, u32::from(frame) * 3000,
+            );
+        }
+    }
+    engine.refresh_down_layers(vp9, now);
+    let down = engine.downs.get_mut(di).unwrap();
+    let mut settings = down.settings.clone();
+    settings.fps = 15;
+    assert!(!down.update_settings(settings, now));
+    assert!(down.settings_deadline().is_some());
+
+    // VP8 completes its measurement while the VP9 request is debouncing.
+    // Apply the latest request using the VP9 receiver's own measured rates.
+    engine.on_receiver_fps_changed(vp8, now);
+    let down = engine.downs.get(di).unwrap();
+    assert_eq!(down.subscriber_temporal_limit, 1);
+    assert!(down.settings_deadline().is_none());
+}
