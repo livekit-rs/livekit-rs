@@ -622,6 +622,47 @@ impl RepairLeg {
 }
 
 #[test]
+fn publisher_report_rebind_uses_only_the_new_publication_with_same_ssrc() {
+    let mut leg = RepairLeg::with_publisher(false, true);
+    leg.media(100);
+    leg.media(102);
+    assert_eq!(leg.reception_report().packets_lost, 1);
+    leg.session.restart_receive_traffic("v".into());
+    leg.media(150);
+    leg.media(151);
+    let rr = leg.reception_report();
+    assert_eq!((rr.max_seq, rr.packets_lost, rr.fraction_lost), (152, 0, 0));
+}
+
+#[test]
+fn publisher_rebind_rejects_old_holes_and_preserves_transport_rollover() {
+    let mut leg = RepairLeg::with_publisher(false, true);
+    leg.media(65533);
+    leg.media(65535);
+    assert!(leg.session.pending_packet.is_some());
+    leg.session.restart_receive_traffic("v".into());
+    assert!(leg.session.pending_packet.is_none());
+    // Neither replay nor a delayed original filling an old hole can start
+    // the replacement sender's media clock.
+    for seq in [65535, 65534] {
+        leg.media(seq);
+        assert!(leg.session.pending_packet.is_none());
+        assert!(!leg.session.streams.stream_rx(&101.into()).unwrap().receive_traffic.is_started());
+    }
+    for seq in [0u16, 1] {
+        let bytes = leg.bytes_for(101, leg.media_pt, seq, &[0x10, 0, 1]);
+        let header = RtpHeader::parse(&bytes, &leg.exts).unwrap();
+        let wire = leg.tx.protect_rtp(&bytes, &header, 65_536 + u64::from(seq));
+        leg.session.handle_rtp_receive(leg.now, &wire);
+        let packet = leg.session.pending_packet.take().expect("new publication packet");
+        assert_eq!(*packet.seq_no, u64::from(seq));
+    }
+    let rr = leg.reception_report();
+    assert_eq!((rr.max_seq, rr.packets_lost, rr.fraction_lost), (2, 0, 0));
+    assert_eq!(*leg.session.max_rx_seq_lookup[&101.into()], 65_537);
+}
+
+#[test]
 fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
     for protected in [false, true] {
         let mut leg = RepairLeg::with_publisher(protected, true);

@@ -39,6 +39,9 @@ pub struct StreamRx {
     ssrc: Ssrc,
     pub(crate) receive_traffic: crate::receive_traffic::Tracker,
     admitted_timestamp: Option<u64>,
+    // Last authenticated primary packet of the previous publication, in
+    // transport sequence space (independent of the new media register).
+    retired_primary_through: Option<SeqNo>,
 
     /// Identifier of a resend (RTX) stream. This can be set later, once we discover it.
     rtx: Option<Ssrc>,
@@ -569,6 +572,20 @@ impl StreamRx {
         self.pending_request_remb = None;
     }
 
+    pub(crate) fn rebind_publication(&mut self, previous: Option<SeqNo>) {
+        self.restart_receive_traffic();
+        if self.publisher_nack.is_some() {
+            self.retired_primary_through = previous;
+            // Go creates a fresh buffer on bind. Keep the SRTP watermark
+            // and outer RTX register but start a new primary report interval.
+            self.reset_primary_reports();
+        }
+    }
+
+    pub(crate) fn retired_primary(&self, sequence: SeqNo) -> bool {
+        self.retired_primary_through.is_some_and(|last| sequence <= last)
+    }
+
     pub(crate) fn restart_receive_traffic(&mut self) {
         let tracker = crate::receive_traffic::Tracker::new(
             self.mid(),
@@ -599,6 +616,7 @@ impl StreamRx {
                 Default::default(),
             ),
             admitted_timestamp: None,
+            retired_primary_through: None,
             ssrc,
             rtx: None,
             previous_ssrc: None,
@@ -1563,6 +1581,12 @@ impl StreamRx {
 
     pub(crate) fn reset_detected_source(&mut self) {
         self.reset_source_recovery();
+        self.reset_primary_reports();
+    }
+
+    fn reset_primary_reports(&mut self) {
+        self.stats.loss = None;
+        self.stats.jitter = 0;
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
         self.stats.rtt = None;
@@ -1607,6 +1631,7 @@ impl StreamRx {
         // Remember which was the previous in case a stray packet turns up
         // so do we don't go "backwards".
         self.previous_ssrc = Some(self.ssrc);
+        self.retired_primary_through = None;
         self.reset_publisher_nack();
         self.stats.rtt = None;
         self.ssrc = ssrc;
@@ -1667,6 +1692,7 @@ impl StreamRx {
     /// > initial value is provided by out of band signaling such as key
     /// > management).
     pub fn reset_roc(&mut self, roc: u64) {
+        self.retired_primary_through = None;
         self.reset_publisher_nack();
         self.register = None;
         self.register_rtx = None;

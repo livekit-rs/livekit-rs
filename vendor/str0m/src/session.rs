@@ -1008,7 +1008,11 @@ impl Session {
         self.discard_receiver_feedback(mid);
         self.pending_media_packets.retain(|packet| packet.mid != mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
-            stream.restart_receive_traffic();
+            let ssrc = stream.ssrc();
+            if self.pending_packet.as_ref().is_some_and(|p| p.header.ssrc == ssrc) {
+                self.pending_packet = None;
+            }
+            stream.rebind_publication(self.max_rx_seq_lookup.get(&ssrc).copied());
             // Retained repair packets must never decode against a new
             // publication, even when the negotiated FEC pair is unchanged.
             self.fec.retire_receiver(stream.ssrc());
@@ -1464,7 +1468,9 @@ impl Session {
             // Buffer.writeRTX checks the current codec before the OSN enters
             // media history. Keep acknowledging the outer transport packet.
             media_admission =
-                if is_repair && (!rtx_payload || !stream.receive_traffic.accepts_rtx_for(pt)) {
+                if (!is_repair && stream.retired_primary(seq_no))
+                    || (is_repair && (!rtx_payload || !stream.receive_traffic.accepts_rtx_for(pt)))
+                {
                     crate::receive_traffic::Admission::Rejected
                 } else {
                     stream.receive_traffic.receive(
