@@ -44,7 +44,7 @@ pub(super) fn extend(raw: u16, highest: u64, restarted: bool) -> (u64, bool) {
     (highest.checked_sub(back).unwrap_or(u64::from(raw)), false)
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FrameClock {
     highest: Option<u64>,
     last_at: Option<Instant>,
@@ -111,17 +111,20 @@ impl Receiver {
         *seed = false;
         let raw = &values.user_values.get::<RawDescriptor>()?.0;
         self.observed = true;
+        if let Some(snapshot) = values.user_values.get::<super::PendingClock>() {
+            if snapshot.restarts != 0 {
+                let generation = self.generation.wrapping_add(snapshot.restarts);
+                self.restart();
+                self.generation = generation;
+            }
+            self.frames = snapshot.frames;
+        }
         let pending = values.user_values.get::<super::PendingStructure>();
         if let Some(previous) = pending {
             let prior = descriptor::parse(&previous.raw.0, None)?;
-            let structure = prior.attached?;
-            let (frame, _) = self.advance_frame(prior.frame, previous.received_at);
-            if self.structure.as_ref().is_none_or(|old| old.id != structure.id) {
-                self.changed_at = frame;
-            }
-            self.structure_frame = frame;
-            self.structure = Some(structure);
-
+            self.structure = Some(prior.attached?);
+            self.changed_at = previous.changed_at;
+            self.structure_frame = previous.frame;
         }
         let mut mask_changed = false;
         if let Some(mask) = values.user_values.get::<super::PendingMask>() {

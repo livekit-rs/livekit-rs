@@ -25,6 +25,7 @@ use str0m::rtp::{ExtensionSerializer, ExtensionValues, FramePacketization, Frame
 pub(crate) struct Admission {
     disabled: bool,
     pending: Option<PendingStructure>,
+    pending_clock: Option<PendingClock>,
     pending_mask: Option<(u16, u32)>,
     structure: Option<Structure>,
     frames: packet_receiver::FrameClock,
@@ -37,7 +38,16 @@ pub(crate) struct Admission {
 #[derive(Clone, Debug)]
 struct PendingStructure {
     raw: RawDescriptor,
-    received_at: Option<std::time::Instant>,
+    frame: u64,
+    changed_at: u64,
+}
+
+// Go advances the DD clock after parsing, before checking frame order and
+// layer limits. A run of discarded descriptors needs just one clock snapshot.
+#[derive(Clone, Copy, Debug)]
+struct PendingClock {
+    frames: packet_receiver::FrameClock,
+    restarts: u64,
 }
 
 // A discarded layer can still change the active decode targets. Keep only
@@ -49,6 +59,14 @@ struct PendingMask {
 }
 
 impl Admission {
+    fn record_discard(&mut self, restarted: bool) {
+        let restarts = self.pending_clock.map_or(0, |prior| prior.restarts);
+        self.pending_clock = Some(PendingClock {
+            frames: self.frames,
+            restarts: restarts.wrapping_add(u64::from(restarted)),
+        });
+    }
+
     fn descriptor(
         &mut self,
         codec: str0m::format::Codec,
@@ -57,6 +75,7 @@ impl Admission {
         clock: Option<std::time::Instant>,
     ) -> bool {
         // The common three-byte delta needs only a template lookup, no cloning.
+        let mut invalid_attachment = false;
         let (number, attached, spatial, temporal, active) = if let &[id, hi, lo] = raw {
             let Some(previous) = &self.structure else { return false };
             let index = usize::from(id.wrapping_sub(previous.id) & 63);
@@ -68,9 +87,7 @@ impl Admission {
             let Some(dd) = descriptor::parse(raw, self.structure.as_ref()) else {
                 return false;
             };
-            if dd.attached.is_some() && !dd.first {
-                return false;
-            }
+            invalid_attachment = dd.attached.is_some() && !dd.first;
             (dd.frame, dd.attached, dd.dependency.spatial, dd.dependency.temporal, dd.active)
         };
         let (frame, restarted) = self.frames.advance(number, clock);
@@ -82,16 +99,17 @@ impl Admission {
             self.attached_at = 0;
             self.pending_mask = None;
         }
-        if frame < self.changed_at {
+        if invalid_attachment
+            || frame < self.changed_at
+            || (attached.is_some() && frame < self.attached_at)
+        {
+            self.record_discard(restarted);
             return false;
         }
         let supported = i32::from(temporal) <= crate::layers::MAX_TEMPORAL
             && (codec == str0m::format::Codec::Vp8
                 || i32::from(spatial) <= crate::layers::MAX_SPATIAL);
         if let Some(next) = attached {
-            if frame < self.attached_at {
-                return false;
-            }
             if self.structure.as_ref().is_none_or(|old| old.id != next.id) {
                 self.changed_at = frame;
             }
@@ -99,7 +117,8 @@ impl Admission {
             self.structure = Some(next);
             self.pending = (!supported).then(|| PendingStructure {
                 raw: RawDescriptor(raw.into()),
-                received_at: clock,
+                frame,
+                changed_at: self.changed_at,
             });
         }
         if !supported
@@ -109,6 +128,9 @@ impl Admission {
             })
         {
             self.pending_mask = Some((sequence, active));
+        }
+        if !supported {
+            self.record_discard(restarted);
         }
         supported
     }
@@ -126,6 +148,9 @@ impl str0m::rtp::VideoAdmission for Admission {
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
                 let supported = self.descriptor(codec, &raw.0, header.sequence_number, clock);
+                if supported && let Some(snapshot) = self.pending_clock.take() {
+                    header.ext_vals.user_values.set(snapshot);
+                }
                 if supported && let Some(pending) = self.pending.take() {
                     header.ext_vals.user_values.set(pending);
                 }
@@ -1584,5 +1609,32 @@ fn rejected_dd_mask_survives_an_older_supported_packet() {
         assert_eq!(receive(2, &[195, 0, 3, 68]).unwrap().0, 0);
         assert_eq!(receive(4, &[195, 0, 4]), Some((0, false)));
         assert_eq!(receive(5, &[195, 0, 5, 68]), Some((1, true)));
+    }
+}
+
+#[test]
+fn rejected_dd_clock_distinguishes_layer_drops_from_silence() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let start = Instant::now();
+        let mut state = Admission::default();
+        let mut rx = PacketReceiver::default();
+        let mut receive = |seconds, bytes: &[u8]| {
+            let now = start + Duration::from_secs(seconds);
+            let mut header = str0m::rtp::RtpHeader::default();
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            if !state.admit(codec, &mut header, &[0x10, 1, 0, 1], Some(now)) {
+                return None;
+            }
+            rx.parse(&header.ext_vals, seconds + 1, now, true)
+                .map(|dd| (dd.generation, dd.frame, dd.keyframe))
+        };
+        let initial = [195, 0, 1, 128, 0, 85, 255, 240, 0];
+        assert_eq!(receive(0, &initial), Some((0, 1, 1)));
+        assert_eq!(receive(20, &[196, 0, 2]), None);
+        assert_eq!(receive(40, &[195, 0, 3]), Some((0, 3, 1)));
+        assert_eq!(receive(60, &[196, 0, 4]), None);
+        assert_eq!(receive(91, &initial), Some((1, 65537, 65537)));
     }
 }
