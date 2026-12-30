@@ -453,10 +453,7 @@ impl<'a> DirectApi<'a> {
 
         let midrid = MidRid(mid, rid);
 
-        self.rtc
-            .session
-            .streams
-            .expect_stream_rx(ssrc, rtx, midrid, suppress_nack)
+        self.rtc.session.bind_receive_source(ssrc, rtx, midrid, suppress_nack)
     }
 
     /// Remove the receive stream for the given SSRC.

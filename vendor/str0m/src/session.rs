@@ -3129,6 +3129,22 @@ impl Session {
         true
     }
 
+    // Only an explicit FID binding can turn a primary into a repair
+    // source. Retire its media, feedback and cached RTX routes together.
+    pub(crate) fn bind_receive_source(
+        &mut self,
+        primary: Ssrc,
+        repair: Option<Ssrc>,
+        midrid: MidRid,
+        suppress_nack: bool,
+    ) -> &mut crate::streams::StreamRx {
+        let repair = repair.filter(|id| *id != primary);
+        if let Some(id) = repair && self.streams.has_stream_rx(id) {
+            self.remove_stream_rx(id);
+        }
+        self.streams.expect_stream_rx(primary, repair, midrid, suppress_nack)
+    }
+
     pub(crate) fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
         let source = self.streams.stream_rx(&ssrc).map(|s| s.receive_traffic.source_id());
         if !self.streams.remove_stream_rx(ssrc) {
@@ -5511,6 +5527,30 @@ mod tests {
         assert_eq!(session.mid_and_ssrc_for_header(now, &repair), None);
         session.streams.expect_stream_rx(102.into(), Some(202.into()), MidRid(mid, None), false);
         assert_eq!(session.mid_and_ssrc_for_header(now, &repair), Some((mid, 102.into())));
+    }
+
+    #[test]
+    fn repair_ssrc_binding_retires_old_primary_feedback_only() {
+        let now = Instant::now();
+        let mut rtc = crate::Rtc::new(now);
+        let mid = Mid::from("v");
+        rtc.session.add_media(Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        ));
+        for id in [101u32, 103] {
+            rtc.direct_api().expect_stream_rx(id.into(), None, mid, None)
+                .request_keyframe(KeyframeRequestKind::Pli);
+        }
+        rtc.session.handle_timeout(now).unwrap();
+        rtc.direct_api().expect_stream_rx(102.into(), Some(101.into()), mid, None);
+        let targets: Vec<_> = rtc.session.feedback_tx.iter().filter_map(|packet| match packet {
+            Rtcp::Pli(p) => Some(*p.ssrc),
+            _ => None,
+        }).collect();
+        assert_eq!(targets, [103]);
+        let streams = &mut rtc.session.streams;
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 101.into()), Some((mid, 102.into())));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 103.into()), Some((mid, 103.into())));
     }
 
     #[test]

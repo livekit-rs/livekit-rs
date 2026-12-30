@@ -24,7 +24,7 @@ use crate::{Candidate, IceCreds};
 use str0m_proto::Id;
 
 pub use crate::sdp::{SdpAnswer, SdpOffer};
-use crate::streams::{DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP, Streams};
+use crate::streams::{DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP};
 
 /// Changes to the Rtc via SDP Offer/Answer dance.
 pub struct SdpApi<'a> {
@@ -1175,11 +1175,11 @@ fn sync_medias<'a>(
                         m,
                         &session.codec_config,
                         &session.exts,
-                        &mut session.streams,
                         bundle_mids,
                         is_offer,
                     );
 
+                    sync_receive_sources(session, m);
                     session.discard_withdrawn_sources(m.mid());
                     continue;
                 }
@@ -1258,12 +1258,12 @@ fn add_new_lines(
                 m,
                 &session.codec_config,
                 &session.exts,
-                &mut session.streams,
                 bundle_mids,
                 is_offer,
             );
 
             session.add_media(media);
+            sync_receive_sources(session, m);
         } else if m.typ.is_channel() {
             session.set_app(m.mid(), idx)?;
         } else {
@@ -1318,7 +1318,6 @@ fn update_media(
     m: &MediaLine,
     config: &CodecConfig,
     exts: &ExtensionMap,
-    streams: &mut Streams,
     bundle_mids: Option<&[Mid]>,
     is_offer: bool,
 ) {
@@ -1464,18 +1463,20 @@ fn update_media(
             media.set_simulcast(s.invert());
         }
     }
+}
 
-    // SSRC changes
-    // This will always be for ReceiverSource since any incoming a=ssrc line will be
-    // about the remote side's SSRC.
-    if !new_dir.is_receiving() {
+fn sync_receive_sources(session: &mut Session, m: &MediaLine) {
+    let mid = m.mid();
+    let media = session.media_by_mid(mid).expect("media just negotiated");
+    if !media.direction().is_receiving() {
         return;
     }
 
     let video = media.kind() == crate::media::MediaKind::Video;
+    let video_nack = media.video_feedback.iter().any(|f| f.nack);
     if video {
         // Re-negotiation also affects previously learned simulcast SSRCs.
-        streams.update_video_nack(media.mid(), media.video_feedback.iter().any(|f| f.nack));
+        session.streams.update_video_nack(mid, video_nack);
     }
 
     // Only use pre-communicated SSRC if we are running without simulcast.
@@ -1497,13 +1498,8 @@ fn update_media(
             .find(|r| r.repairs == Some(i.ssrc))
             .map(|r| r.ssrc);
 
-        let midrid = MidRid(media.mid(), None);
-        let suppress_nack = if video {
-            !media.video_feedback.iter().any(|f| f.nack)
-        } else {
-            repair_ssrc.is_none()
-        };
-        streams.expect_stream_rx(i.ssrc, repair_ssrc, midrid, suppress_nack);
+        let suppress_nack = if video { !video_nack } else { repair_ssrc.is_none() };
+        session.bind_receive_source(i.ssrc, repair_ssrc, MidRid(mid, None), suppress_nack);
     }
 }
 
@@ -2315,6 +2311,34 @@ mod test {
             mid_screen,
             "New screen-share should be at position 3"
         );
+    }
+
+    #[test]
+    fn repair_ssrc_replaces_previous_primary_on_reoffer() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut local = Rtc::new(now);
+        let mut remote = Rtc::new(now);
+        let mut change = local.sdp_api();
+        let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        let base = offer.to_sdp_string().lines()
+            .filter(|line| !line.starts_with("a=ssrc"))
+            .collect::<Vec<_>>().join("\r\n");
+        let offer = |primary, repair| {
+            let sdp = format!("{base}\r\na=ssrc-group:FID {primary} {repair}\r\n\
+                a=ssrc:{primary} cname:camera\r\na=ssrc:{repair} cname:camera\r\n");
+            SdpOffer::from_sdp_string(&sdp).unwrap()
+        };
+        remote.sdp_api().accept_offer(offer(101, 201)).unwrap();
+        let streams = &mut remote.session.streams;
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 101.into()), Some((mid, 101.into())));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 101.into())));
+        remote.sdp_api().accept_offer(offer(102, 101)).unwrap();
+        let streams = &mut remote.session.streams;
+        assert!(!streams.has_stream_rx(101.into()));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 101.into()), Some((mid, 102.into())));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), None);
     }
 
     #[test]
