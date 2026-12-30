@@ -280,7 +280,7 @@ impl MediaEngine {
         self.with_allocator_estimate_clock(clock)
     }
 
-    /// Timestamp allocator estimates and outgoing TWCC records while draining queued packets.
+    /// Timestamp media dispatch, allocator estimates and outgoing TWCC records while draining queued packets.
     /// Configure before creating transports so their send observers use this clock.
     /// By default the engine uses the supplied event time for deterministic replay.
     pub fn with_allocator_estimate_clock(mut self, clock: fn() -> Instant) -> Self {
@@ -1493,6 +1493,11 @@ impl MediaEngine {
                 {
                     return;
                 }
+                // Go StreamTracker.Observe starts its workers when the SFU
+                // processes the packet. A queued datagram must not consume
+                // part of the first activity or bitrate interval. Keep the
+                // packet's ingress timestamp for RTP translation and RTX.
+                let now = self.allocator_estimate_clock.map_or(now, |clock| clock());
                 let mut keyframe_packet = false;
                 // A missing dependency structure can prevent a complete frame
                 // from ever reaching the frame path. Seed from the packet first.
@@ -1519,11 +1524,7 @@ impl MediaEngine {
                     };
                     up.observe_seed_frame(data.rid, keyframe_packet, now);
                 }
-                let arrival = (!data.packet.payload.is_empty()).then_some((
-                    data.mid,
-                    data.rid,
-                    data.packet.timestamp,
-                ));
+                let arrival = (!data.packet.payload.is_empty()).then_some((data.mid, data.rid));
                 let frame = self.up_by_mid.get(&(tid, data.mid)).and_then(|&ui| {
                     self.ups
                         .get(ui)?
@@ -1534,7 +1535,6 @@ impl MediaEngine {
                                 spatial,
                                 data.packet.header.marker,
                                 data.packet.header.timestamp,
-                                data.packet.timestamp,
                             )
                         })
                 });
@@ -1568,7 +1568,7 @@ impl MediaEngine {
                             layer,
                             usize::from(temporal),
                             data.logical_rtp_bytes,
-                            data.packet.timestamp,
+                            now,
                         );
                         let hevc = codec == str0m::format::Codec::H265;
                         if keyframe_packet && !up.spec.encrypted
@@ -1590,7 +1590,7 @@ impl MediaEngine {
                 // Count fragments even when no frame is emitted before the
                 // next tracker tick. The cumulative counter also covers the
                 // descriptor path and frame delivery without counting twice.
-                if let Some((mid, rid, received)) = arrival
+                if let Some((mid, rid)) = arrival
                     && let Some(&ui) = self.up_by_mid.get(&(tid, mid))
                     && !self.codec_receiver_unavailable(ui)
                     && let Some(up) = self.ups.get_mut(ui)
@@ -1603,14 +1603,14 @@ impl MediaEngine {
                     })
                 {
                     let spatial = up.tracker_spatial(rid);
-                    up.observe_layer_count(spatial, count, received);
+                    up.observe_layer_count(spatial, count, now);
                 }
                 // Descriptor-driven SVC can claim the tracker on this very
                 // packet. Its availability takes precedence over frame mode.
-                if let Some((ui, spatial, marker, timestamp, received)) = frame
+                if let Some((ui, spatial, marker, timestamp)) = frame
                     && let Some(up) = self.ups.get_mut(ui)
                 {
-                    up.observe_layer_frame(spatial, marker, timestamp, received);
+                    up.observe_layer_frame(spatial, marker, timestamp, now);
                 }
             }
             Event::MediaData(data) => {

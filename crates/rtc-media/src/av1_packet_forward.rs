@@ -88,7 +88,7 @@ impl MediaEngine {
                     layer,
                     usize::from(info.temporal),
                     data.logical_rtp_bytes,
-                    data.packet.timestamp,
+                    now,
                 );
                 // The first fragment contains the scalability structure even
                 // when loss prevents the depacketizer from emitting a frame.

@@ -214,14 +214,31 @@ fn report_after(
                 }
             }
         }
+        // Queue an incomplete video packet for 40 ms before the tracker
+        // sees it. The report period starts at dispatch, not socket ingress.
+        let queued = first_fragment && profile == ReportProfile::UnassembledVp8;
+        let received_at = if queued {
+            thread_local! { static DISPATCH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+            DISPATCH.set(Some(now));
+            engine.allocator_estimate_clock = Some(|| DISPATCH.get().unwrap());
+            now - Duration::from_millis(40)
+        } else {
+            now
+        };
         engine.handle_datagram(crate::net::Datagram {
             transport: tid,
             proto: Proto::Udp,
             source: remote,
             destination: server,
             data: contents,
-            received_at: now,
+            received_at,
         });
+        if queued {
+            engine.allocator_estimate_clock = None;
+            let up = engine.ups.get(ui).unwrap();
+            assert_eq!(up.next_bitrate_report(), Some(now + Duration::from_millis(125)));
+            assert!(up.layer_available(0, now + Duration::from_millis(980)));
+        }
         if first_fragment {
             let up = engine.ups.get(ui).unwrap();
             if up.packet_tracking_eligible() {

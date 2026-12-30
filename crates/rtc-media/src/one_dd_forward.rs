@@ -229,7 +229,7 @@ impl MediaEngine {
                         layer as i32,
                         usize::from(fields.temporal),
                         data.logical_rtp_bytes,
-                        data.packet.timestamp,
+                        now,
                     );
                     // The keyframe header is complete before its final fragment.
                     if let Some(size) = fields.dimensions() {
