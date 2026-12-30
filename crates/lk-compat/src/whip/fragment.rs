@@ -304,6 +304,38 @@ fn replace_existing(lines: &mut [String], ice: &Ice) {
         }
     }
 }
+// lksdp builds the restart answer from Pion's parsed MediaName, including
+// decimal port and optional range. Payload format identifiers stay strings.
+fn answer_media_info(raw: &str) -> String {
+    let mut fields = raw.split_ascii_whitespace();
+    let (Some(kind), Some(port), Some(protocol)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return raw.to_owned();
+    };
+    let mut parts = port.split('/');
+    let Ok(number) = parts.next().unwrap_or_default().parse::<u16>() else {
+        return raw.to_owned();
+    };
+    let mut info = format!("{kind} {number}");
+    if let Some(count) = parts.next() {
+        let Ok(count) = count.parse::<i64>() else {
+            return raw.to_owned();
+        };
+        info.push('/');
+        info.push_str(&count.to_string());
+    }
+    info.push(' ');
+    info.push_str(protocol);
+    info.push(' ');
+    for (index, format) in fields.enumerate() {
+        if index > 0 {
+            info.push(' ');
+        }
+        info.push_str(format);
+    }
+    info
+}
+
 /// Structural editing representation AFTER a real full SDP parser has accepted it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Document {
@@ -398,13 +430,16 @@ impl Document {
                 info: lines
                     .first()
                     .and_then(|s| s.strip_prefix("m="))
-                    .unwrap_or_default()
-                    .to_owned(),
+                    .map(answer_media_info)
+                    .unwrap_or_default(),
                 mid: mid.to_owned(),
                 ice: extract(lines),
                 candidates: lines
                     .iter()
-                    .filter_map(|s| s.strip_prefix("a=candidate:").map(str::to_owned))
+                    .filter_map(|s| match attribute(s) {
+                        Some(("candidate", value)) => Some(value.to_owned()),
+                        _ => None,
+                    })
                     .collect(),
                 end_of_candidates: attr(lines, "end-of-candidates").is_some(),
             },
@@ -415,6 +450,30 @@ impl Document {
 #[cfg(test)]
 mod restart_limits {
     use super::*;
+
+    #[test]
+    fn restart_answer_uses_pion_media_and_candidate_serialization() {
+        let header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+        let group = "a=group:BUNDLE 0\r\n";
+        let media = "m=audio 0009/02  UDP/TLS/RTP/SAVPF 111  0\r\n";
+        let ice = "a=mid:0\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\n";
+        let tail = "a=candidate:1 1 udp 1 192.0.2.1 5000 typ host\r\na=end-of-candidates\r\n";
+        let extract = |bundle: &str| {
+            Document::from_validated(&format!(
+                "{header}{bundle}{media}{ice}a=candidate\r\n{tail}"
+            ))
+            .extract_fragment()
+        };
+        assert_eq!(
+            extract(group).unwrap().marshal(),
+            format!("{group}m=audio 9/2 UDP/TLS/RTP/SAVPF 111 0\r\n{ice}a=candidate:\r\n{tail}")
+        );
+        assert_eq!(extract("").unwrap_err().to_string(), "could not get bundle mid");
+        assert_eq!(
+            extract("a=group:BUNDLE x\r\n").unwrap_err().to_string(),
+            "could not find bundle media: x"
+        );
+    }
 
     #[test]
     fn restart_patches_valueless_credentials_and_checks_empty_options() {

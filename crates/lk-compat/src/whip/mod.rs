@@ -611,7 +611,7 @@ async fn patch(state: AppState, request: Request, sid: ParticipantSid) -> Respon
                     Err(e) => error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Some(CONTENT),
-                        format!("local SDP fragment: {e:?}"),
+                        e.to_string(),
                     ),
                 }
             }

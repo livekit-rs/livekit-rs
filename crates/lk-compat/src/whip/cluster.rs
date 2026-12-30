@@ -434,9 +434,7 @@ impl WhipRpc {
                                 .map_err(rpc_error)?;
                             let fragment = Document::from_validated(&answer.sdp)
                                 .extract_fragment()
-                                .map_err(|e| {
-                                    RpcError::new("internal", format!("local SDP fragment: {e:?}"))
-                                })?;
+                                .map_err(|e| RpcError::new("internal", e.to_string()))?;
                             Ok(rpc::WhipParticipantIceRestartResponse {
                                 ice_session_id: answer.ice_session_id,
                                 sdp_fragment: fragment.marshal(),
