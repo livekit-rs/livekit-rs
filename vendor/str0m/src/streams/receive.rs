@@ -906,6 +906,12 @@ impl StreamRx {
         self.need_paused_event = true;
     }
 
+    /// Drain recovery feedback independently of the forwarded packet queue.
+    pub fn take_admission_keyframe_request(&mut self) -> bool {
+        self.receive_traffic.descriptor_state.as_mut()
+            .is_some_and(|state| state.take_keyframe_request())
+    }
+
     /// Current primary sequence space, independent of transport replay state.
     pub fn receive_source_id(&self) -> u64 {
         self.receive_traffic.source_id()

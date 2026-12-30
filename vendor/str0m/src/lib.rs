@@ -781,6 +781,11 @@ use rtp_::{Bitrate, DataSize, Ssrc};
 pub mod rtp {
     /// Per-source validation before SFU activity tracking.
     pub trait VideoAdmission: std::fmt::Debug + Send + Sync + std::panic::UnwindSafe {
+        /// Consume a keyframe request even when admission dropped the packet.
+        fn take_keyframe_request(&mut self) -> bool {
+            false
+        }
+
         /// Non-padding packets, including repairs. The clock is supplied when
         /// stream restart detection is enabled.
         fn admit(

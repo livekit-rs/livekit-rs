@@ -31,6 +31,7 @@ pub(crate) struct Admission {
     last_mask: Option<(u64, u32)>,
     pending_maximum: Option<(usize, usize)>,
     rate_restart: bool,
+    request_keyframe: bool,
     structure: Option<Structure>,
     frames: packet_receiver::FrameClock,
     changed_at: u64,
@@ -111,6 +112,11 @@ impl Admission {
             self.record_discard(restarted);
             return None;
         }
+        // Go starts the seeder before layer validation. Without a new
+        // structure even subsequent valid deltas cannot reach forwarding.
+        if restarted && attached.is_none() {
+            self.request_keyframe = true;
+        }
         let supported = i32::from(temporal) <= crate::layers::MAX_TEMPORAL
             && (codec == str0m::format::Codec::Vp8
                 || i32::from(spatial) <= crate::layers::MAX_SPATIAL);
@@ -145,6 +151,10 @@ impl Admission {
 }
 
 impl str0m::rtp::VideoAdmission for Admission {
+    fn take_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.request_keyframe)
+    }
+
     fn admit(
         &mut self,
         codec: str0m::format::Codec,
@@ -1885,5 +1895,30 @@ fn dd_rate_restart_delta_uses_old_template_once_and_resets_target_limits() {
         assert_eq!(delta, (id == 0xc3).then_some((Some((0, 0)), false)));
         let next = [0xc3, 0, 3, 0x80, 0, 0x55, 0xff, 0xf0, 0];
         assert_eq!(receive(3, 32, &next), Some(((id == 0xc4).then_some((0, 0)), true)));
+    }
+}
+
+#[test]
+fn rejected_dd_restart_requests_a_keyframe_without_waiting_for_forwarding() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let start = Instant::now();
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let mut admission = Admission::default();
+        let mut receive = |sequence: u16, seconds, raw: &[u8]| {
+            let mut header = str0m::rtp::RtpHeader {
+                sequence_number: sequence,
+                ..Default::default()
+            };
+            header.ext_vals.user_values.set(RawDescriptor(raw.into()));
+            let now = start + Duration::from_secs(seconds);
+            let accepted = admission.admit(codec, &mut header, &[0x10, 1, 0, 1], Some(now));
+            (accepted, admission.take_keyframe_request())
+        };
+        let template = [0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+        assert_eq!(receive(1, 0, &template), (true, false));
+        assert_eq!(receive(2, 31, &[0xc4, 0, 2, 68]), (false, true));
+        assert_eq!(receive(3, 32, &[0xc3, 0, 3]), (false, false));
+        assert_eq!(receive(4, 63, &template), (true, false));
     }
 }

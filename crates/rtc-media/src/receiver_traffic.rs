@@ -103,8 +103,18 @@ impl MediaEngine {
                 continue;
             }
             let previous = self.receiver_traffic.sources.remove(&key);
+            let owner = previous
+                .as_ref()
+                .and_then(|source| source.owner)
+                .filter(|ui| self.ups.get(*ui).is_some())
+                .or_else(|| {
+                    (!snapshot.retired)
+                        .then(|| self.up_by_mid.get(&(tid, snapshot.mid)).copied())
+                        .flatten()
+                });
             // MID can be reused while the old SRTP stream still receives delayed packets.
             // Retired snapshots can only flush their existing owner's final counters.
+            let mut seed = None;
             if !snapshot.retired {
                 let Some(transport) = self.transports.get_mut(&tid) else {
                     continue;
@@ -121,16 +131,10 @@ impl MediaEngine {
                 {
                     continue;
                 }
+                if owner.is_some() && stream.take_admission_keyframe_request() {
+                    seed = Some(stream.rid());
+                }
             }
-            let owner = previous
-                .as_ref()
-                .and_then(|source| source.owner)
-                .filter(|ui| self.ups.get(*ui).is_some())
-                .or_else(|| {
-                    (!snapshot.retired)
-                        .then(|| self.up_by_mid.get(&(tid, snapshot.mid)).copied())
-                        .flatten()
-                });
             let Some(ui) = owner else {
                 if !snapshot.retired {
                     self.receiver_traffic.sources.insert(
@@ -180,6 +184,9 @@ impl MediaEngine {
             let Some(first) = snapshot.first_at else {
                 continue;
             };
+            if let Some(rid) = seed {
+                self.ups.get_mut(ui).unwrap().seed_after_dd_restart(rid, now);
+            }
             let Some(codec) = snapshot.codec else {
                 continue;
             };
