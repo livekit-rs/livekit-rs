@@ -5372,6 +5372,32 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
         room.take_effects().is_empty(),
         "cached dimensions are idempotent"
     );
+    // A queued first-frame snapshot predates the native size observation.
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            participant: publisher.sid.clone(),
+            transport,
+            track_sid: track.sid.clone(),
+            mime_type: "video/VP8".into(),
+            layers: track.layers.clone(),
+        },
+        now,
+    );
+    let current = &room.participants[&publisher.sid].info.tracks[0];
+    assert_eq!(current.layers[0].width, 640);
+    assert_eq!(current.codecs[0].layers[0].height, 360);
+    assert_eq!(current.version, track.version);
+    assert!(room.take_effects().is_empty());
+    room.handle_media_event(
+        MediaEvent::TrackVideoSizeChanged {
+            track_sid: track.sid.clone(),
+            mime_type: "video/VP9".into(),
+            sizes: vec![(1920, 1080)],
+        },
+        now,
+    );
+    assert_eq!(room.participants[&publisher.sid].info.tracks[0].width, 640);
+    assert!(room.take_effects().is_empty());
     room.participants
         .get_mut(&publisher.sid)
         .unwrap()

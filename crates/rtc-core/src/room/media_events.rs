@@ -609,7 +609,7 @@ impl Room {
         &mut self,
         track_sid: &TrackSid,
         mime_type: String,
-        layers: Vec<VideoLayer>,
+        mut layers: Vec<VideoLayer>,
         now: Instant,
     ) {
         let Some(owner) = self.track_owner.get(track_sid).cloned() else {
@@ -619,11 +619,27 @@ impl Room {
             let Some(p) = self.participants.get_mut(&owner) else {
                 return;
             };
+            let one_shot = p.capabilities.one_shot;
             let Some(track) = p.published_mut(track_sid) else {
                 return;
             };
             if undeclared_video_codec(track, &mime_type) {
                 return;
+            }
+            // A queued receiver snapshot can predate a native size update.
+            // Keep dimensions owned by UpdateVideoSize for this codec only.
+            if (one_shot || track.source == TrackSource::ScreenShare)
+                && let Some(codec) = track.codecs.iter()
+                    .find(|c| c.mime_type.eq_ignore_ascii_case(&mime_type))
+            {
+                for layer in &mut layers {
+                    if let Some(old) = codec.layers.iter().find(|old| old.quality == layer.quality)
+                        && (old.width != 0 || old.height != 0)
+                    {
+                        layer.width = old.width;
+                        layer.height = old.height;
+                    }
+                }
             }
             let changed = update_receiver_metadata(track, &mime_type, layers);
             if changed {
@@ -872,6 +888,11 @@ impl Room {
         if let Some(track) = p.published_mut(sid)
             && track.kind == TrackKind::Video
             && (one_shot || track.source == TrackSource::ScreenShare)
+            // UpdateVideoSize requires a receiver for this exact codec.
+            && track.kind.accepts_media_mime(mime)
+            && track.codecs.iter().any(|codec| {
+                !codec.mid.is_empty() && codec.mime_type.eq_ignore_ascii_case(mime)
+            })
             && track.apply_observed_video_sizes(mime, sizes)
         {
             spec = Some(super::publish::published_spec(
