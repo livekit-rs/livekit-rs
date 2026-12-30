@@ -207,10 +207,12 @@ impl WhipSessions {
                     let _ = owner.delete_applied(cleanup).await;
                 }
             }
+            // Participant closure cancels ingress heartbeats immediately, even
+            // when unregistering the cluster RPC topic has to wait for the bus.
+            done_tx.send_replace(true);
             if let Some(topics) = lifecycle {
                 topics.closed(&room, &identity, &owned_sid).await;
             }
-            done_tx.send_replace(true);
             // A unique real participant SID is the generation key; never identity-only cleanup.
             if let Some(resources) = weak.upgrade() {
                 resources.lock().await.remove(&owned_sid);
