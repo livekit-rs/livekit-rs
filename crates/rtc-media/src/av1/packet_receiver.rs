@@ -27,7 +27,7 @@ pub(crate) struct Receiver {
     structure_frame: u64,
     changed_at: u64,
     active: u32,
-    active_sequence: Option<u64>,
+    active_sequence: Option<i128>,
     generation: u64,
     integrity: Integrity,
 }
@@ -121,8 +121,18 @@ impl Receiver {
             }
             self.structure_frame = frame;
             self.structure = Some(structure);
-            self.active = prior.active.unwrap_or_default();
-            self.active_sequence = None;
+
+        }
+        let mut mask_changed = false;
+        if let Some(mask) = values.user_values.get::<super::PendingMask>() {
+            // Reconstruct the rejected packet's position relative to this
+            // packet, which may itself have arrived out of order.
+            let position = i128::from(sequence) + i128::from(mask.offset);
+            if self.active_sequence.is_none_or(|old| position > old) {
+                mask_changed = self.active != mask.active;
+                self.active = mask.active;
+                self.active_sequence = Some(position);
+            }
         }
         let dd = descriptor::parse(raw, self.structure.as_ref())?;
         // Parse with the prior templates before the timeout drops them.
@@ -148,13 +158,13 @@ impl Receiver {
             self.structure_frame = frame;
         }
         let structure = self.structure.clone()?;
-        let mut active_targets_updated = updated || pending.is_some();
+        let mut active_targets_updated = updated || pending.is_some() || (mask_changed && !restarted);
         if let Some(active) = dd.active
-            && self.active_sequence.is_none_or(|old| sequence > old)
+            && self.active_sequence.is_none_or(|old| i128::from(sequence) > old)
         {
             active_targets_updated |= self.active != active;
             self.active = active;
-            self.active_sequence = Some(sequence);
+            self.active_sequence = Some(i128::from(sequence));
         }
         Some(Parsed {
             descriptor: dd,

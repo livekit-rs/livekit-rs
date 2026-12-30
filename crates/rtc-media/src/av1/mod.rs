@@ -25,6 +25,7 @@ use str0m::rtp::{ExtensionSerializer, ExtensionValues, FramePacketization, Frame
 pub(crate) struct Admission {
     disabled: bool,
     pending: Option<PendingStructure>,
+    pending_mask: Option<(u16, u32)>,
     structure: Option<Structure>,
     frames: packet_receiver::FrameClock,
     changed_at: u64,
@@ -39,21 +40,30 @@ struct PendingStructure {
     received_at: Option<std::time::Instant>,
 }
 
+// A discarded layer can still change the active decode targets. Keep only
+// the newest such update and deliver it with the next admitted descriptor.
+#[derive(Clone, Copy, Debug)]
+struct PendingMask {
+    offset: i16,
+    active: u32,
+}
+
 impl Admission {
     fn descriptor(
         &mut self,
         codec: str0m::format::Codec,
         raw: &[u8],
+        sequence: u16,
         clock: Option<std::time::Instant>,
     ) -> bool {
         // The common three-byte delta needs only a template lookup, no cloning.
-        let (number, attached, spatial, temporal) = if let &[id, hi, lo] = raw {
+        let (number, attached, spatial, temporal, active) = if let &[id, hi, lo] = raw {
             let Some(previous) = &self.structure else { return false };
             let index = usize::from(id.wrapping_sub(previous.id) & 63);
             let Some(layer) = previous.templates.get(index) else {
                 return false;
             };
-            (u16::from_be_bytes([hi, lo]), None, layer.spatial, layer.temporal)
+            (u16::from_be_bytes([hi, lo]), None, layer.spatial, layer.temporal, None)
         } else {
             let Some(dd) = descriptor::parse(raw, self.structure.as_ref()) else {
                 return false;
@@ -61,7 +71,7 @@ impl Admission {
             if dd.attached.is_some() && !dd.first {
                 return false;
             }
-            (dd.frame, dd.attached, dd.dependency.spatial, dd.dependency.temporal)
+            (dd.frame, dd.attached, dd.dependency.spatial, dd.dependency.temporal, dd.active)
         };
         let (frame, restarted) = self.frames.advance(number, clock);
         if restarted {
@@ -70,6 +80,7 @@ impl Admission {
             self.structure = None;
             self.changed_at = 0;
             self.attached_at = 0;
+            self.pending_mask = None;
         }
         if frame < self.changed_at {
             return false;
@@ -91,6 +102,14 @@ impl Admission {
                 received_at: clock,
             });
         }
+        if !supported
+            && let Some(active) = active
+            && self.pending_mask.is_none_or(|previous| {
+                (1..=32768).contains(&sequence.wrapping_sub(previous.0))
+            })
+        {
+            self.pending_mask = Some((sequence, active));
+        }
         supported
     }
 }
@@ -106,9 +125,17 @@ impl str0m::rtp::VideoAdmission for Admission {
         use str0m::format::Codec;
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
-                let supported = self.descriptor(codec, &raw.0, clock);
+                let supported = self.descriptor(codec, &raw.0, header.sequence_number, clock);
                 if supported && let Some(pending) = self.pending.take() {
                     header.ext_vals.user_values.set(pending);
+                }
+                if supported && let Some((sequence, active)) = self.pending_mask.take() {
+                    // Compute the distance before the forwarding path removes
+                    // padding positions from the source sequence space.
+                    header.ext_vals.user_values.set(PendingMask {
+                        offset: sequence.wrapping_sub(header.sequence_number) as i16,
+                        active,
+                    });
                 }
                 return supported;
             }
@@ -1529,5 +1556,33 @@ fn resumed_dd_structure_survives_a_rejected_first_layer() {
         assert_eq!(receive(2, 31, &[0xc4, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0]), None);
         assert_eq!(receive(3, 32, &[0xc3, 0, 2]), Some((1, 3, 65537)));
         assert_eq!(receive(4, 33, &[0xc0, 0, 3]), Some((1, 0, 65537)));
+    }
+}
+
+#[test]
+fn rejected_dd_mask_survives_an_older_supported_packet() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        let mut state = Admission::default();
+        let mut rx = PacketReceiver::default();
+        let mut receive = |sequence: u16, bytes: &[u8]| {
+            let mut header = str0m::rtp::RtpHeader {
+                sequence_number: sequence,
+                ..Default::default()
+            };
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            if !state.admit(codec, &mut header, &[0x10, 1, 0, 1], None) {
+                return None;
+            }
+            rx.parse(&header.ext_vals, sequence.into(), std::time::Instant::now(), false)
+                .map(|p| (p.active, p.active_targets_updated))
+        };
+        let initial = [195, 0, 1, 128, 0, 85, 255, 240, 0];
+        assert_eq!(receive(1, &initial), Some((1, true)));
+        // T4 is out of range, but its mask precedes layer validation in Go.
+        assert_eq!(receive(3, &[196, 0, 2, 64]), None);
+        assert_eq!(receive(2, &[195, 0, 3, 68]).unwrap().0, 0);
+        assert_eq!(receive(4, &[195, 0, 4]), Some((0, false)));
+        assert_eq!(receive(5, &[195, 0, 5, 68]), Some((1, true)));
     }
 }
