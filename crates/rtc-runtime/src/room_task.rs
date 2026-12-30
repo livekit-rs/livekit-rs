@@ -1545,12 +1545,16 @@ impl RoomTask {
                         }
                         self.agent_signal_retirements.remove(&participant.sid);
                         self.agent_publishers.remove(&participant.sid);
-                        self.agent_jobs_by_identity.remove(&participant.identity.0);
-                        self.emit_agent_work(crate::api::AgentWorkEvent::ParticipantLeft {
-                            key: self.room.key().clone(),
-                            room_sid: self.room.info().sid,
-                            identity: participant.identity.clone(),
-                        });
+                        if let Some(job_id) =
+                            self.agent_jobs_by_identity.remove(&participant.identity.0)
+                        {
+                            self.emit_agent_work(crate::api::AgentWorkEvent::ParticipantLeft {
+                                key: self.room.key().clone(),
+                                room_sid: self.room.info().sid,
+                                job_id,
+                                identity: participant.identity.clone(),
+                            });
+                        }
                     }
                     EngineEvent::RoomFinished { room, .. } => {
                         if let Some(recording) = self.recording.as_mut() {
@@ -3226,6 +3230,13 @@ mod tests {
         let mut job = ended_room_job(&dispatch_id, room.clone());
         job.state.participant_identity = "agent-gone".into();
         job.state.status = 1;
+        let mut prior = job.clone();
+        prior.id = "AJ_prior".into();
+        manager
+            .commit_agent_job(&key, room.sid.clone(), prior)
+            .await
+            .unwrap();
+        let latest = job.id.clone();
         manager
             .commit_agent_job(&key, room.sid.clone(), job)
             .await
@@ -3234,6 +3245,18 @@ mod tests {
             .remove_participant(&key, &Identity::from("agent-gone"))
             .await
             .unwrap();
+        let departed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let crate::api::AgentWorkEvent::ParticipantLeft { job_id, .. } =
+                    receiver.recv().await.unwrap()
+                {
+                    break job_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(departed, latest);
         let owner = manager.capture_room_owner(&key, &room.sid).unwrap();
         let (_, commit) = owner
             .prepare_agent_dispatch(AgentDispatchOptions {

@@ -140,6 +140,7 @@ pub enum AgentWorkEvent {
     ParticipantLeft {
         key: RoomKey,
         room_sid: RoomSid,
+        job_id: String,
         identity: Identity,
     },
     RoomClosed {

@@ -355,3 +355,63 @@ async fn settle_to_a_vanished_room_attempts_once_and_is_not_rearmed() {
     state.manager.close_all().await;
     net.shutdown();
 }
+
+#[tokio::test]
+async fn participant_left_only_terminates_the_selected_job_even_during_commit() {
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    register_worker(&mut bridge, "AW_settle", "live-agent");
+    let key = RoomKey::new(ProjectId::local(), "leave-during-commit");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    bridge.runtime_event(launch_event(
+        &key,
+        &room,
+        dispatch("AD_live", "live-agent"),
+        31,
+    ));
+    let context = bridge.queue.pop_front().unwrap();
+    let assigned = |id: &str| Assigned {
+        context: context.clone(),
+        worker: "AW_settle".into(),
+        via_rpc: true,
+        job: pb::Job {
+            id: id.into(),
+            state: Some(pb::JobState {
+                status: 1,
+                participant_identity: "same".into(),
+                ..Default::default()
+            }),
+            ..context.job.clone()
+        },
+    };
+    let left = |id: &str| AgentWorkEvent::ParticipantLeft {
+        key: key.clone(),
+        room_sid: room.sid.clone(),
+        identity: "same".into(),
+        job_id: id.into(),
+    };
+    bridge.committed(assigned("AJ_old"), true);
+    bridge
+        .committing
+        .insert("AJ_new".into(), assigned("AJ_new"));
+    bridge.runtime_event(left("AJ_new"));
+    assert!(bridge.cleanup_queue.is_empty());
+    let pending = bridge.committing.remove("AJ_new").unwrap();
+    bridge.committed(pending, true);
+    bridge.runtime_event(left("AJ_new"));
+    assert!(bridge.owned.contains_key("AJ_old"));
+    bridge.runtime_event(left("AJ_old"));
+    for expected in ["AJ_new", "AJ_old"] {
+        let (id, _, agent_left) = bridge.cleanup_queue.pop_front().unwrap();
+        assert_eq!(id, expected);
+        assert!(agent_left);
+    }
+    assert!(bridge.cleanup_queue.is_empty());
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
+}

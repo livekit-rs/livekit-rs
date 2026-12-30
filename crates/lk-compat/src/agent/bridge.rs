@@ -93,6 +93,7 @@ pub(super) struct Bridge {
     deleted: HashSet<(RoomSid, String)>,
     closed: HashSet<RoomSid>,
     ended_before_assignment: HashSet<String>,
+    left_during_commit: HashSet<String>,
     /// The durable catalog, installed late by `AgentService::bind_job_store`.
     job_store: Arc<Mutex<Option<Arc<RoomCatalog>>>>,
 }
@@ -139,6 +140,7 @@ impl Bridge {
             deleted: HashSet::new(),
             closed: HashSet::new(),
             ended_before_assignment: HashSet::new(),
+            left_during_commit: HashSet::new(),
             job_store,
         }
     }
@@ -355,16 +357,27 @@ impl Bridge {
                 self.terminate_after_launch.extend(ids);
             }
             AgentWorkEvent::ParticipantLeft {
-                room_sid, identity, ..
+                room_sid,
+                identity,
+                job_id,
+                ..
             } => {
-                let ids = self
+                // The room selected this job at departure. A later assignment
+                // may already have reused the identity by the time we read it.
+                if self
                     .owned
-                    .iter()
-                    .filter(|(_, o)| o.room_sid == room_sid && o.identity == identity.0)
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>();
-                for id in ids {
-                    self.terminate_owned(&id, true);
+                    .get(&job_id)
+                    .is_some_and(|o| o.room_sid == room_sid && o.identity == identity.0)
+                {
+                    self.terminate_owned(&job_id, true);
+                } else if self.committing.get(&job_id).is_some_and(|a| {
+                    a.context.room_sid == room_sid
+                        && a.job
+                            .state
+                            .as_ref()
+                            .is_some_and(|s| s.participant_identity == identity.0)
+                }) {
+                    self.left_during_commit.insert(job_id);
                 }
             }
         }
@@ -425,6 +438,7 @@ impl Bridge {
         self.commit_jobs.insert(task.id(), id);
     }
     fn committed(&mut self, assigned: Assigned, stored: bool) {
+        let left = self.left_during_commit.remove(&assigned.job.id);
         let state = assigned.job.state.as_ref().expect("genuine assign state");
         let running = state.status == 1
             && !self.ended_before_assignment.contains(&assigned.job.id)
@@ -444,6 +458,10 @@ impl Bridge {
             via_rpc: assigned.via_rpc,
             identity: state.participant_identity.clone(),
         };
+        if left {
+            self.cleanup_queue.push_back((assigned.job.id, owned, true));
+            return;
+        }
         if !stored || self.cancelled(&assigned.context) {
             // Go DeleteAgentDispatch waits the accepted LaunchJob, including
             // namespace discovery, before terminating its genuine late jobs.
