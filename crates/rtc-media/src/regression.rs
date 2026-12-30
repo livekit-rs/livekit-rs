@@ -4679,6 +4679,49 @@ fn check_paused_media_probe(hide: bool) {
 }
 
 #[test]
+fn cooperative_upgrade_before_first_report_uses_the_locked_vp9_layer() {
+    use crate::allocator::LayerGrant;
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let d = e.downs.get_mut(di).unwrap();
+    let up = e.ups.get_mut(d.up).unwrap();
+    up.mime = "video/VP9".into();
+    up.svc = true;
+    d.target = 0;
+    d.on_vp9_frame(0, 0, true, 2, false, true);
+    d.on_vp9_frame(0, 2, false, 2, true, true);
+    let locked = LayerGrant { spatial: 0, temporal: 2 };
+    assert_eq!(d.current_layer(up), locked);
+    assert!(!up.bitrate_observation().has_report_at(now));
+    // A requested downgrade has not taken effect on the wire yet.
+    d.last_grant = LayerGrant { spatial: 0, temporal: 0 };
+    d.last_requested_bps = 500_000;
+    d.subscriber_temporal_limit = 3;
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_changed_tracks(tid, &[di], now, false);
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_grant, locked);
+    assert_eq!(d.last_requested_bps, 0);
+    assert!(!d.bw_paused);
+    e.periodic_tick(now);
+    assert_eq!(e.transports[&tid].allocated_bps, 0);
+
+    // The first real window must replace the zero cost without waiting
+    // for another subscription change or congestion notification.
+    let up = e.ups.get_mut(e.downs.get(di).unwrap().up).unwrap();
+    for temporal in 0..=2 {
+        up.on_frame(0, None, temporal, 12_500, now);
+    }
+    e.periodic_tick(now + Duration::from_secs(1));
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_grant, locked);
+    assert_eq!(d.last_requested_bps, 300_000);
+    assert_eq!(e.transports[&tid].allocated_bps, 300_000);
+}
+
+#[test]
 fn cooperative_layer_change_before_first_report_follows_the_forwarded_layer() {
     use crate::allocator::LayerGrant;
     for (locked, pending) in [(false, true), (true, true), (true, false)] {
