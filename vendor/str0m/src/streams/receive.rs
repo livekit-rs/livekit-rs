@@ -201,6 +201,7 @@ struct SourceHistory {
     prior_padding: u64,
     received: u64,
     slots: u64,
+    audio: bool,
     limit: u64,
     sample: Option<(Instant, u64)>,
 }
@@ -209,7 +210,8 @@ impl SourceHistory {
     fn grow(&mut self, pps: u64) {
         // Go's bucket adds an entire initial allocation even across the limit.
         let requested = pps.min(self.limit).max(1);
-        self.slots = self.slots.max(requested.div_ceil(300).saturating_mul(300));
+        let step = if self.audio { 70 } else { 300 };
+        self.slots = self.slots.max(requested.div_ceil(step).saturating_mul(step));
     }
 
     fn ordinal(&self, sn: u64) -> u64 {
@@ -267,6 +269,13 @@ impl SourceHistory {
             self.grow(pps as u64);
             self.sample = Some((now, self.received));
         }
+    }
+
+    fn audio_window(&mut self, max_packets: usize, sn: u64) -> SourceWindow {
+        // BufferBase starts audio at 70 packets regardless of declared bitrate.
+        // Later growth follows the same measured packet rate as video.
+        self.audio = true;
+        self.window(max_packets, 0, sn)
     }
 
     fn window(&mut self, max_packets: usize, bitrate: u32, sn: u64) -> SourceWindow {
@@ -391,6 +400,28 @@ mod source_history_tests {
         }
         assert!(recent.readable());
         history.observe(now + Duration::from_secs(2), history.received + 1, false);
+        assert!(!recent.readable());
+    }
+
+    #[test]
+    fn audio_history_expires_at_seventy_and_grows_in_audio_steps() {
+        let now = Instant::now();
+        let mut history = SourceHistory::default();
+        history.observe(now, 10, false);
+        let old = history.audio_window(200, 10);
+        for sn in 11..80 {
+            history.observe(now, sn, false);
+        }
+        assert!(old.readable());
+        history.observe(now, 80, false);
+        assert!(!old.readable());
+        history.observe(now + Duration::from_secs(1), 81, false);
+        assert_eq!(history.slots, 140);
+        assert!(!old.readable());
+        let recent = history.audio_window(200, 81);
+        history.observe(now + Duration::from_secs(1), 220, false);
+        assert!(recent.readable());
+        history.observe(now + Duration::from_secs(1), 221, false);
         assert!(!recent.readable());
     }
 
@@ -563,6 +594,15 @@ impl StreamRx {
 
     pub(crate) fn observe_source_packet(&mut self, now: Instant, packet: &RtpPacket) {
         self.history.observe(now, *packet.seq_no, packet.payload.is_empty());
+    }
+
+    /// Tag forwarded audio with the lifetime of its publisher cache entry.
+    pub fn audio_source_window(
+        &mut self,
+        max_packets: usize,
+        sn: u64,
+    ) -> impl Clone + Send + Sync + 'static + use<> {
+        self.history.audio_window(max_packets, sn)
     }
 
     /// Tag forwarded video with the lifetime of its publisher cache entry.

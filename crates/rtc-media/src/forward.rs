@@ -1039,9 +1039,17 @@ impl MediaEngine {
             } else {
                 None
             };
+            let mut audio_window = None;
             let clock_ssrc = observed_ssrc.map(|(ssrc, _)| ssrc).or_else(|| {
                 transports.get_mut(&tid)?.rtc.direct_api().stream_rx_by_mid(data.mid, data.rid)
-                    .map(|rx| *rx.ssrc())
+                    .map(|rx| {
+                        if !is_video {
+                            audio_window = Some(rx.audio_source_window(
+                                cfg.rtc.packet_buffer_size_audio, **data.seq_range.end(),
+                            ));
+                        }
+                        *rx.ssrc()
+                    })
             });
             let h26x = matches!(
                 data.params.spec().codec,
@@ -1538,6 +1546,8 @@ impl MediaEngine {
                     w = w.user_extension_value(crate::packet_trailer::filter(data.params.spec().codec));
                 }
                 if let Some(window) = &source_window {
+                    w = w.user_extension_value(window.clone());
+                } else if let Some(window) = &audio_window {
                     w = w.user_extension_value(window.clone());
                 }
                 if is_video && !up.svc {
