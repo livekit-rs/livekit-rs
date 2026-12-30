@@ -501,14 +501,9 @@ impl Room {
         if let Some(p) = self.participants.get_mut(sid) {
             p.ready = true;
         }
+        // Resume replays publisher demand and queued updates. Existing data
+        // subscriptions keep their handles until a route actually changes.
         self.flush_queued_updates(sid, now);
-        if self
-            .participants
-            .get(sid)
-            .is_some_and(|p| !p.data_subscriptions.is_empty())
-        {
-            self.send_data_handles(sid);
-        }
 
         // v>8: participants that disconnected while the signal was down.
         if !reconnect_refused && capabilities.disconnected_update {

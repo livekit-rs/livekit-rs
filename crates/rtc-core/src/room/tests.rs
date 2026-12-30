@@ -5124,6 +5124,39 @@ fn sync_state_disabled_track_uses_wire_defaults_before_subscription() {
 }
 
 #[test]
+fn data_track_subscriber_resume_keeps_the_route_without_reannouncing_it() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut options = params("listener", 17, true);
+    options.auto_subscribe_data_track = true;
+    let sub = room.join(options, now).unwrap();
+    activate_data_participant(&mut room, &sub.sid, now);
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::PublishDataTrack(data_publish(9, "persistent")),
+        now,
+    );
+    let track = room.participants[&publisher.sid].info.data_tracks[0].sid.clone();
+    let handle = room.participants[&sub.sid].data_subscriptions[&track].handle.unwrap();
+    room.take_effects();
+
+    let mut reconnect = params("listener", 17, true);
+    reconnect.reconnect = true;
+    reconnect.participant_sid = Some(sub.sid.clone());
+    room.join(reconnect, now + Duration::from_secs(1)).unwrap();
+    let events = signals_to(&room.take_effects(), &sub.sid);
+    assert!(events.iter().any(|e| matches!(e, SignalEvent::Reconnect(_))));
+    assert!(!events.iter().any(|e| matches!(e, SignalEvent::DataTrackSubscriberHandles(_))));
+    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &data_packet(9));
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SendDataTrack { to, payload })
+            if to == &sub.sid && payload == &data_packet(handle)
+    )));
+}
+
+#[test]
 fn data_track_resume_retains_publications_and_validates_reported_inventory() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();
