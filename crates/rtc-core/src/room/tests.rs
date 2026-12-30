@@ -8602,21 +8602,30 @@ fn filtered_empty_participant_update_does_not_create_an_empty_signal_frame() {
 #[test]
 fn actual_owner_binds_backup_codec_cid_without_consuming_another_pending_publication() {
     for announced_mime in ["video/VP8", "video/VP9"] {
-        check_backup_codec_announcement(announced_mime, None);
+        check_backup_codec_announcement(announced_mime, None, false);
     }
 }
 
 #[test]
 fn backup_codec_in_initial_offer_binds_before_primary_rtp() {
-    check_backup_codec_announcement("video/VP8", Some(false));
+    check_backup_codec_announcement("video/VP8", Some(false), false);
 }
 
 #[test]
 fn backup_codec_first_preserves_primary_mid_and_rids_on_backup_rtp() {
-    check_backup_codec_announcement("video/VP8", Some(true));
+    check_backup_codec_announcement("video/VP8", Some(true), false);
 }
 
-fn check_backup_codec_announcement(announced_mime: &str, backup_first: Option<bool>) {
+#[test]
+fn parked_codec_binds_as_soon_as_the_existing_track_gets_its_backup_cid() {
+    check_backup_codec_announcement("video/VP9", None, true);
+}
+
+fn check_backup_codec_announcement(
+    announced_mime: &str,
+    backup_first: Option<bool>,
+    media_before_update: bool,
+) {
     let now = Instant::now();
     let mut policy = test_policy();
     policy.enabled_codecs.push(CodecSpec {
@@ -8743,6 +8752,14 @@ fn check_backup_codec_announcement(announced_mime: &str, backup_first: Option<bo
         room.participants.get_mut(&owner.sid).unwrap()
             .remember_released_cids(vec!["old".into(), "backup-cid".into()]);
     }
+    if media_before_update {
+        room.handle_media_event(
+            MediaEvent::RemoteMediaAdded(event("1", "backup-cid", "video/vp8", transport)),
+            now,
+        );
+        assert_eq!(room.participants[&owner.sid].parked_media.len(), 1);
+        room.take_effects();
+    }
     let mut backup = add_track("backup-cid", TrackKind::Video, TrackSource::Camera);
     backup.sid = Some(track.clone());
     backup.simulcast_codecs = vec![SimulcastCodecRequest {
@@ -8757,6 +8774,16 @@ fn check_backup_codec_announcement(announced_mime: &str, backup_first: Option<bo
         SessionRequest::AddTrack(backup),
         now,
     );
+    if media_before_update {
+        let p = &room.participants[&owner.sid];
+        assert!(p.parked_media.is_empty());
+        assert_eq!(p.info.tracks[0].codecs[1].mid, "1");
+        assert!(room.take_effects().iter().any(|effect| matches!(
+            effect, Effect::Media(MediaCommand::BindTrack { track_sid, mid, .. })
+                if track_sid == &track && mid == "1"
+        )));
+        return;
+    }
     assert!(room.take_effects().iter().any(|effect| matches!(
         effect, Effect::Media(MediaCommand::ExpectTrack { track, .. })
             if track.codecs[1].cid == "backup-cid"

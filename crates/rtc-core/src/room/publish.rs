@@ -132,6 +132,7 @@ impl Room {
                             track,
                         },
                     );
+                    self.retry_parked_media(sid, now);
                 }
                 // The source answers this branch with a bare reason: no message text
                 // (participant.go:3076-3086).
@@ -284,7 +285,12 @@ impl Room {
             track: spec,
         });
 
-        // Media that arrived before this AddTrack.
+        self.retry_parked_media(sid, now);
+    }
+
+    // Go retries pending receivers after acknowledging both new tracks and
+    // existing-SID codec updates. New arrivals may still need a later CID.
+    fn retry_parked_media(&mut self, sid: &ParticipantSid, now: Instant) {
         let parked: Vec<RemoteMedia> = match self.participants.get_mut(sid) {
             Some(p) => std::mem::take(&mut p.parked_media),
             None => Vec::new(),
