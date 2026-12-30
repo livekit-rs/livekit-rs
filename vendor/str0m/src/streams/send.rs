@@ -2127,6 +2127,10 @@ impl StreamTx {
         self.cname = (stream_id.len() <= u8::MAX as usize).then(|| stream_id.to_owned());
     }
 
+    pub(super) fn has_subscription_sdes(&self) -> bool {
+        self.subscription_sdes && self.cname.is_some()
+    }
+
     fn create_sdes(&self) -> Option<Descriptions> {
         let cname = self.cname.as_ref()?;
         let mut s = Sdes {
@@ -4074,6 +4078,52 @@ mod test {
         stream.update_publisher_report(resumed, at);
         assert!(stream.reportable(true));
         assert_eq!(stream.sender_info(at).rtp_time, MediaTime::from_90khz(460));
+    }
+
+    #[test]
+    fn subscriber_report_tick_groups_late_audio_and_video_without_bursts() {
+        use crate::streams::{StreamTimeoutConfig, Streams};
+        let start = Instant::now();
+        let period = Duration::from_secs(3);
+        let intervals = RtcpReportIntervals { audio: period, video: period };
+        let mut streams = Streams::new(false, 1200, Duration::from_secs(1));
+        streams.sender_intervals = Some(intervals);
+        streams.downtrack_counts = true;
+        streams.require_primary_for_sr = true;
+        streams.start_subscriber_reports(start);
+        let codecs = CodecConfig::empty();
+        let tick = |streams: &mut Streams, elapsed| {
+            let mut feedback = VecDeque::new();
+            streams.handle_timeout(
+                start + Duration::from_secs(elapsed),
+                1.into(),
+                false,
+                &[],
+                StreamTimeoutConfig { codecs: &codecs, intervals },
+                &mut feedback,
+            );
+            feedback.len()
+        };
+        let add = |streams: &mut Streams, id: u32, kind| {
+            let mid = Mid::from(id.to_string().as_str());
+            let stream = streams.declare_stream_tx(id.into(), None, MidRid(mid, None));
+            stream.kind = Some(kind);
+            stream.bind_subscription_sdes("PA_test");
+            stream.rr_rtt.primary(1);
+        };
+        assert_eq!(tick(&mut streams, 0), 0);
+        add(&mut streams, 42, MediaKind::Audio);
+        assert_eq!(tick(&mut streams, 1), 0);
+        assert_eq!(streams.regular_feedback_at(intervals, &[]), Some(start + period));
+        assert_eq!(tick(&mut streams, 3), 2);
+        add(&mut streams, 43, MediaKind::Video);
+        streams.start_subscriber_reports(start + Duration::from_secs(4));
+        assert_eq!(tick(&mut streams, 4), 0);
+        assert_eq!(tick(&mut streams, 6), 4);
+        streams.stream_tx(&42.into()).unwrap().retire_subscription();
+        assert_eq!(tick(&mut streams, 14), 2);
+        assert_eq!(tick(&mut streams, 15), 0);
+        assert_eq!(tick(&mut streams, 17), 2);
     }
 
     #[test]

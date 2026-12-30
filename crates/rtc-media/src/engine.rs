@@ -1444,6 +1444,9 @@ impl MediaEngine {
                 let mut initial_connection = false;
                 if let Some(t) = self.transports.get_mut(&tid) {
                     t.connected = true;
+                    if t.sends_media() {
+                        t.rtc.start_subscriber_reports(now);
+                    }
                     initial_connection = t.record_data_connection_proof();
                     t.disconnected_since = None;
                     let participant = t.spec.participant.clone();

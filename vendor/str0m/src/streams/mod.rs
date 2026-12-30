@@ -186,6 +186,7 @@ pub(crate) struct Streams {
     pub(crate) downtrack_counts: bool,
     pub(crate) require_primary_for_sr: bool,
     pub(crate) sender_intervals: Option<RtcpReportIntervals>,
+    subscriber_report_at: Option<Instant>,
     pause_threshold: Duration,
 }
 
@@ -230,6 +231,7 @@ impl Streams {
             downtrack_counts: false,
             require_primary_for_sr: false,
             sender_intervals: None,
+            subscriber_report_at: None,
             pause_threshold,
         }
     }
@@ -520,6 +522,14 @@ impl Streams {
             }))
     }
 
+    // LiveKit starts one subscriberRTCPWorker on initial connection. A
+    // subsequent subscription joins its next tick, even after an idle period.
+    pub(crate) fn start_subscriber_reports(&mut self, now: Instant) {
+        if self.downtrack_counts && self.sender_intervals.is_some() {
+            self.subscriber_report_at.get_or_insert(now);
+        }
+    }
+
     pub(crate) fn regular_feedback_at(
         &self,
         i: RtcpReportIntervals,
@@ -530,6 +540,9 @@ impl Streams {
             .values()
             .filter(|s| Self::reportable_rx(s, medias))
             .filter_map(|s| s.receiver_report_at(i));
+        if let Some(at) = self.subscriber_report_at {
+            return r.chain(Some(at)).min();
+        }
         let tx = self.sender_intervals.unwrap_or(i);
         let s = self.streams_tx.values()
             .filter(|s| s.reportable(self.require_primary_for_sr))
@@ -597,20 +610,32 @@ impl Streams {
         }
 
         self.mids_to_report.clear(); // start over for StreamTx.
-        for stream in self.streams_tx.values() {
-            if stream.reportable(self.require_primary_for_sr)
-                && stream.need_sr(now, self.sender_intervals.unwrap_or(intervals))
-            {
-                self.mids_to_report.push(stream.mid());
+        let tx = self.sender_intervals.unwrap_or(intervals);
+        let subscriber_due = self.subscriber_report_at.as_mut().map(|at| {
+            if now < *at {
+                return false;
+            }
+            // The worker sleeps after each pass, without replaying missed ticks.
+            *at = now + tx.audio;
+            true
+        });
+        if subscriber_due.is_none() {
+            for stream in self.streams_tx.values() {
+                if stream.reportable(self.require_primary_for_sr) && stream.need_sr(now, tx) {
+                    self.mids_to_report.push(stream.mid());
+                }
             }
         }
 
         for stream in self.streams_tx.values_mut() {
             let mid = stream.mid();
-
-            // All StreamTx belonging to the same Mid are reported together.
-            // A sibling RID on this MID can be due before this sender starts.
-            if self.mids_to_report.contains(&mid) && stream.reportable(self.require_primary_for_sr) {
+            // Ordinary peers group sibling RIDs. LiveKit groups all bound
+            // downtracks, retaining each sender's primary and clock gates.
+            let due = match subscriber_due {
+                Some(due) => due && stream.has_subscription_sdes(),
+                None => self.mids_to_report.contains(&mid),
+            };
+            if due && stream.reportable(self.require_primary_for_sr) {
                 stream.create_sr_and_update(now, feedback, self.downtrack_counts);
             }
 

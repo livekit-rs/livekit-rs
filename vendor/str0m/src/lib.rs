@@ -1535,6 +1535,12 @@ impl Rtc {
         });
     }
 
+    /// Start the shared LiveKit subscriber SR timer at initial connection.
+    /// Repeated connection notifications preserve the current deadline.
+    pub fn start_subscriber_reports(&mut self, now: Instant) {
+        self.session.streams.start_subscriber_reports(now);
+    }
+
     /// Require the FIR's common media SSRC to match a target in its FCI.
     ///
     /// Disabled by default. Enable this for applications that use LiveKit's
