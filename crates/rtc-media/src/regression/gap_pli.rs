@@ -306,16 +306,28 @@ fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
             sender_octet_count: 100,
         };
         up.publisher_reports[i] = Some((report, now));
+        up.one_dd.observe_frame_source(i, *report.ssrc, Some(report));
     }
     let restart = now + Duration::from_millis(10);
     let high = Some(str0m::media::Rid::from("f"));
-    up.bind_video_seeder(high, restart);
+    let mut replacement = up.publisher_report(43).unwrap().0;
+    up.bind_video_source(high, restart);
+    assert!(up.publisher_report(42).is_some());
+    assert!(up.publisher_report(43).is_none());
+    assert!(up.one_dd.get_report(0).is_some());
+    assert!(up.one_dd.get_report(1).is_none());
     assert_eq!(up.pli_allowed(0, &throttle, restart), None);
     assert_eq!(up.pli_allowed(1, &throttle, restart), Some(high));
     assert_eq!(up.seed_deadline(), Some(restart + Duration::from_secs(1)));
     up.observe_seed_frame(high, true, restart);
     assert!(up.seed_deadline().is_none());
+    replacement.rtp_time = str0m::media::MediaTime::from_90khz(100);
+    up.one_dd.report(1, replacement);
+    assert_eq!(up.one_dd.get_report(1), Some(replacement));
+    up.publisher_reports[1] = Some((replacement, restart));
     up.detected_source_restart(high, &engine.audio_params, restart);
+    assert!(up.one_dd.get_report(0).is_some());
+    assert!(up.one_dd.get_report(1).is_none());
     assert!(up.publisher_report(42).is_some());
     assert!(up.publisher_report(43).is_none());
     assert_eq!(up.pli_allowed(0, &throttle, restart), None);

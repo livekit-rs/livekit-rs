@@ -260,10 +260,15 @@ impl UpTrack {
         seeder.rid = rid;
     }
 
-    pub(crate) fn bind_video_seeder(&mut self, rid: Option<Rid>, now: Instant) {
+    pub(crate) fn bind_video_source(&mut self, rid: Option<Rid>, now: Instant) {
         // A replacement SSRC gets a new Go buffer even on an unchanged RID.
         // Its first PLI must not inherit the previous buffer's throttle.
         let layer = self.tracker_spatial(rid) as usize;
+        // Reports belong to the buffer generation, even when the new
+        // source reuses the SSRC and starts at a lower RTP timestamp.
+        let reference = self.reference_report_layer(rid).clamp(0, 2) as usize;
+        self.publisher_reports[reference] = None;
+        self.one_dd.clear_layer_reports(layer);
         self.stats[layer].clear_last_pli();
         self.seeders[layer] = KeyframeSeeder::default();
         self.observe_seed_frame(rid, false, now);
@@ -528,6 +533,7 @@ impl UpTrack {
         // Sibling buffers keep their sender clocks, PLI throttle and seeder.
         let restarted = self.reference_report_layer(rid).clamp(0, 2) as usize;
         self.publisher_reports[restarted] = None;
+        self.one_dd.clear_layer_reports(self.tracker_spatial(rid) as usize);
         for (layer, stat) in self.stats.iter_mut().enumerate() {
             let last_pli = stat.last_pli;
             *stat = Default::default();

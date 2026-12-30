@@ -214,7 +214,7 @@ impl MediaEngine {
             // Bind starts Go's seeder before the first codec header is
             // validated. A rejected packet has stats but no media event.
             if before.is_none() && !snapshot.retired && codec.is_video() && seed.is_none() {
-                self.ups.get_mut(ui).unwrap().bind_video_seeder(rid, now);
+                self.ups.get_mut(ui).unwrap().bind_video_source(rid, now);
             }
             let delta = SourceDelta {
                 bytes: snapshot

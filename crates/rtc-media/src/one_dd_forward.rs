@@ -50,6 +50,13 @@ impl Sources {
         self.observe_frame_source(layer, *data.packet.header.ssrc, data.packet.last_sender_info);
     }
 
+    pub(crate) fn clear_layer_reports(&mut self, layer: usize) {
+        self.frame_reports[layer] = None;
+        if let Some(encoding) = &mut self.encodings[layer] {
+            encoding.report = None;
+        }
+    }
+
     pub(crate) fn restart_frame_source(&mut self, ssrc: u32) {
         // H26x frame events carry no source generation. Invalidate the
         // matching clock before dispatching frames that reuse the same SSRC.
