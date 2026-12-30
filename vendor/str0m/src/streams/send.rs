@@ -1226,8 +1226,11 @@ impl StreamTx {
                 header.sequence_number = *next.seq_no as u16;
 
                 header.ext_vals.rid = None;
-                header.ext_vals.rid_repair = if remote_acked_rtx_ssrc { None } else { rid };
-                header.ext_vals.mid = (!remote_acked_rtx_ssrc).then_some(mid);
+                // DownTrack.WriteProbePackets replays cached media without
+                // BUNDLE identifiers. Keep the ordinary NACK binding policy.
+                let bind_rtx = probe_original.is_none() && !remote_acked_rtx_ssrc;
+                header.ext_vals.rid_repair = if bind_rtx { rid } else { None };
+                header.ext_vals.mid = bind_rtx.then_some(mid);
 
                 header
             }
@@ -4100,6 +4103,8 @@ mod test {
         let mut exts = ExtensionMap::empty();
         exts.set(2, Extension::PlayoutDelay);
         exts.set(3, Extension::AbsoluteCaptureTime);
+        exts.set(4, Extension::RtpMid);
+        exts.set(5, Extension::RepairedRtpStreamId);
         let capture = crate::rtp_::AbsCaptureTime {
             capture_time: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             clock_offset: Some(-17),
@@ -4108,7 +4113,7 @@ mod test {
         let mut stream = StreamTx::new(
             42.into(),
             Some(44.into()),
-            MidRid(Mid::from("vid"), None),
+            MidRid(Mid::from("vid"), Some(Rid::from("h"))),
             false,
             1200,
         );
@@ -4161,6 +4166,13 @@ mod test {
             assert!(receipt.is_retransmission);
             let header = RtpHeader::parse(&buf, &exts).unwrap();
             assert_eq!(*header.ssrc, if pts.is_empty() { 42 } else { 44 });
+            if probe {
+                assert_eq!(header.ext_vals.mid, None);
+                assert_eq!(header.ext_vals.rid_repair, None);
+            } else if !pts.is_empty() {
+                assert_eq!(header.ext_vals.mid, Some(Mid::from("vid")));
+                assert_eq!(header.ext_vals.rid_repair, Some(Rid::from("h")));
+            }
             assert_eq!(header.ext_vals.abs_capture_time, Some(capture));
             assert_eq!(header.ext_vals.play_delay_min, None);
             assert_eq!(header.ext_vals.play_delay_max, None);
