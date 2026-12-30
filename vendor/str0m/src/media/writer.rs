@@ -369,10 +369,17 @@ impl<'a> Writer<'a> {
 
         let midrid = MidRid(self.mid, rid);
 
+        // A reoffer can retain the old SRTP stream under the same MID/RID.
+        // Do not consume a PLI throttle window on a retired source.
+        let media = self.session.medias.iter().find(|m| m.mid() == self.mid);
         let stream = self
             .session
             .streams
-            .stream_rx_by_midrid(midrid, false)
+            .streams_rx_by_mid(self.mid)
+            .find(|s| {
+                s.is_midrid(midrid)
+                    && media.is_none_or(|m| m.accepts_receive_source(*s.ssrc(), s.rid()))
+            })
             .ok_or(RtcError::NoReceiverSource(rid))?;
 
         stream.request_keyframe(kind);

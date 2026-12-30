@@ -965,7 +965,39 @@ impl Session {
         self.handle_rtp(now, header, message);
     }
 
+    // Feedback may already have left StreamRx but still await SRTCP output.
+    // A compound FIR can contain requests for several different publications.
+    fn discard_receiver_requests(&mut self, mid: Mid) {
+        if self.feedback_tx.is_empty() {
+            return;
+        }
+        for stream in self.streams.streams_rx_by_mid(mid) {
+            let old = stream.ssrc();
+            self.feedback_tx.retain_mut(|packet| match packet {
+                Rtcp::Pli(pli) => pli.ssrc != old,
+                Rtcp::Nack(nack) => nack.ssrc != old,
+                Rtcp::Fir(fir) => {
+                    for entry in std::mem::take(&mut fir.reports) {
+                        if entry.ssrc != old {
+                            fir.reports.push(entry);
+                        }
+                    }
+                    if fir.media_ssrc == old {
+                        fir.media_ssrc = 0.into();
+                    }
+                    !fir.reports.is_empty()
+                }
+                Rtcp::Remb(remb) if remb.ssrcs.contains(&*old) => {
+                    remb.ssrcs.retain(|ssrc| *ssrc != *old);
+                    !remb.ssrcs.is_empty()
+                }
+                _ => true,
+            });
+        }
+    }
+
     pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
+        self.discard_receiver_requests(mid);
         self.pending_media_packets.retain(|packet| packet.mid != mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
             stream.restart_receive_traffic();
@@ -3008,6 +3040,7 @@ impl Session {
     }
 
     pub fn remove_media(&mut self, mid: Mid) {
+        self.discard_receiver_requests(mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
             self.fec.retire_receiver(stream.ssrc());
         }
@@ -3130,8 +3163,9 @@ impl Session {
             self.streams.reset_buffers_tx(mid);
         }
 
-        let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
         if old_dir.is_receiving() && !direction.is_receiving() {
+            self.discard_receiver_requests(mid);
+            let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
             self.streams.reset_buffers_rx(mid, max_seq_lookup);
         }
 
@@ -5005,6 +5039,79 @@ mod tests {
             new_repair.ext_vals = Default::default();
             assert_eq!(resolve(&mut session, &new_repair), Some((mid, 102.into())));
         }
+    }
+
+    #[test]
+    fn keyframe_request_tracks_the_negotiated_source_on_a_reused_mid() {
+        let mut session = Session::new(&RtcConfig::default());
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_depayload_sources(&[102]);
+        session.add_media(media);
+        session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+        let request = |session: &mut Session| {
+            crate::media::Writer::new(session, mid).request_keyframe(None, KeyframeRequestKind::Pli)
+        };
+        assert!(matches!(request(&mut session), Err(RtcError::NoReceiverSource(None))));
+        session.streams.expect_stream_rx(102.into(), None, MidRid(mid, None), false);
+        request(&mut session).unwrap();
+        session.handle_timeout(Instant::now()).unwrap();
+        let targets: Vec<_> = session.feedback_tx.iter().filter_map(|fb| match fb {
+            Rtcp::Pli(pli) => Some(*pli.ssrc),
+            _ => None,
+        }).collect();
+        assert_eq!(targets, [102]);
+    }
+
+    #[test]
+    fn keyframe_and_nack_queue_retire_only_the_replaced_publication() {
+        let now = Instant::now();
+        let mut session = Session::new(&RtcConfig::default());
+        session.streams.publisher_nack = true;
+        for (mid, ssrc) in [("v", 101u32), ("other", 202)] {
+            let stream = session.streams.expect_stream_rx(
+                ssrc.into(), None, MidRid(mid.into(), None), false,
+            );
+            stream.ensure_media_register(false);
+            for seq in [100u64, 102] {
+                stream.update_register(
+                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                );
+            }
+            stream.request_keyframe(KeyframeRequestKind::Pli);
+        }
+        session.handle_timeout(now + Duration::from_millis(100)).unwrap();
+        let targets = |session: &Session| {
+            let mut ids: Vec<_> = session.feedback_tx.iter().filter_map(|fb| match fb {
+                Rtcp::Pli(pli) => Some(*pli.ssrc),
+                Rtcp::Nack(nack) => Some(*nack.ssrc),
+                _ => None,
+            }).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(targets(&session), [101, 101, 202, 202]);
+        use crate::rtp_::{Fir, FirEntry, Remb};
+        let mut reports = ReportList::new();
+        for id in [101u32, 202] {
+            reports.push(FirEntry { ssrc: id.into(), seq_no: 7 });
+        }
+        session.feedback_tx.push_back(Rtcp::Fir(Fir {
+            sender_ssrc: 999.into(), media_ssrc: 101.into(), reports,
+        }));
+        session.feedback_tx.push_back(Rtcp::Remb(Remb {
+            sender_ssrc: 999.into(), ssrc: 0.into(), bitrate: 500_000.0, ssrcs: vec![101, 202],
+        }));
+        session.restart_receive_traffic("v".into());
+        assert_eq!(targets(&session), [202, 202]);
+        assert!(session.feedback_tx.iter().any(|fb| matches!(fb, Rtcp::Fir(fir)
+            if *fir.media_ssrc == 0 && fir.reports.len() == 1 && *fir.reports[0].ssrc == 202)));
+        assert!(session.feedback_tx.iter().any(|fb| matches!(fb, Rtcp::Remb(r) if r.ssrcs == [202])));
+        session.remove_media("other".into());
+        assert!(targets(&session).is_empty());
+        assert!(!session.feedback_tx.iter().any(|fb| matches!(fb, Rtcp::Fir(_) | Rtcp::Remb(_))));
     }
 
     #[test]
