@@ -688,11 +688,7 @@ impl StreamTx {
         self.sr_octets = 0;
         self.remote_feedback_rtt = Duration::from_millis(70);
         self.playout = None;
-        // Media activity and feedback belong to this subscription. Keep the
-        // transport's cumulative wire counters and SRTP sequence intact.
-        self.stats.media_packets = 0;
-        self.stats.quality_report = None;
-        self.stats.repairs = Default::default();
+        self.stats.reset_report_source();
         self.rr_rtt.source_id
     }
 
@@ -4454,7 +4450,7 @@ mod test {
     fn receiver_report_rebind_starts_with_no_media_on_reused_sender() {
         let now = Instant::now();
         let mut stream = StreamTx::new(
-            42.into(), Some(44.into()), MidRid(Mid::from("vid"), None), false, 1200,
+            42.into(), Some(44.into()), MidRid(Mid::from("vid"), None), true, 1200,
         );
         stream.kind = Some(MediaKind::Video);
         stream.write_rtp(RtpWrite::new(
@@ -4464,10 +4460,23 @@ mod test {
         let codecs = CodecConfig::new_with_defaults();
         stream.poll_packet(now, &ExtensionMap::empty(), None, codecs.params(), &mut Vec::new())
             .unwrap();
+        let report = |max_seq| RtcpFb::ReceptionReport(crate::rtp_::ReceptionReport {
+            ssrc: 42.into(),
+            fraction_lost: 64,
+            packets_lost: 1,
+            max_seq,
+            jitter: 90,
+            last_sr_time: 0,
+            last_sr_delay: 0,
+        });
+        stream.handle_rtcp(now, report(6));
+        stream.handle_rtcp(now, report(7));
         let mut before = StatsSnapshot::new(now);
         stream.visit_stats(&mut before, now);
         let old = before.egress.values().next().unwrap();
         assert!(old.primary_packets > 0);
+        assert!(old.remote.is_some());
+        assert!(old.loss.is_some());
         let id = stream.reset_receiver_report_source();
         let mut after = StatsSnapshot::new(now);
         stream.visit_stats(&mut after, now);
@@ -4477,6 +4486,16 @@ mod test {
         assert_eq!(new.primary_packets, 0);
         assert_eq!(new.packets, old.packets);
         assert_eq!(new.quality_report, None);
+        assert!(new.remote.is_none());
+        assert_eq!(new.last_receiver_report, None);
+        assert!(!stream.has_receiver_report(false));
+
+        stream.handle_rtcp(now, report(8));
+        let mut fresh = StatsSnapshot::new(now);
+        stream.visit_stats(&mut fresh, now);
+        let fresh = fresh.egress.values().next().unwrap();
+        assert!(fresh.remote.is_some());
+        assert_eq!(fresh.loss, None, "first report must start a new loss window");
     }
 
     #[test]

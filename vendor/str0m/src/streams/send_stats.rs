@@ -98,6 +98,20 @@ impl StreamTxStats {
         self.firs += 1;
     }
 
+    /// A new subscription on the same SSRC retains transport totals, but
+    /// its first report cannot form a loss interval with the previous track.
+    pub(super) fn reset_report_source(&mut self) {
+        self.media_packets = 0;
+        self.quality_report = None;
+        self.repairs = RepairWindow::default();
+        self.last_rr = None;
+        self.last_rr_at = None;
+        self.rtt = None;
+        if let Losses::Enabled(samples) = &mut self.losses {
+            samples.clear();
+        }
+    }
+
     /// True once a Receiver Report has arrived for this stream. LiveKit's probe
     /// padding refuses output until the remote proves it knows the SSRC.
     pub(crate) fn has_receiver_report(&self) -> bool {
