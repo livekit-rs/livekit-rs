@@ -5875,6 +5875,39 @@ fn stable_statistics_reprice_without_replacing_the_committed_request() {
 }
 
 #[test]
+fn simulcast_first_grant_follows_published_rids_before_bitrate_feedback() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    let d = e.downs.get_mut(di).unwrap();
+    d.max_spatial = 2;
+    let ui = d.up;
+    let up = e.ups.get_mut(ui).unwrap();
+    let template = up.layers[0].clone();
+    up.layers = ["q", "h", "f"].into_iter().enumerate().map(|(i, rid)| {
+        let mut layer = template.clone();
+        layer.spatial_layer = i as i32;
+        layer.rid = rid.into();
+        layer.bitrate = [160_000, 450_000, 1_800_000][i];
+        layer
+    }).collect();
+    up.configure_bitrate_reports(Default::default());
+    for (spatial, rid) in [(1, "h"), (2, "f")] {
+        e.ups.get_mut(ui).unwrap().on_frame(spatial, Some(str0m::media::Rid::from(rid)), 0, 50_000, now);
+        e.allocate_changed_tracks(tid, &[di], now, false);
+        let d = e.downs.get(di).unwrap();
+        assert_eq!(d.last_grant.spatial, spatial);
+        assert_eq!(d.last_requested_bps, 0);
+        let t = e.transports.get_mut(&tid).unwrap();
+        assert_eq!(crate::forward::feedback_video_usage(t, &e.downs, &e.ups, now), 0);
+    }
+    let at = now + Duration::from_secs(1);
+    e.bitrate_report_timers(at);
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_grant.spatial, 2);
+    assert_eq!(d.last_requested_bps, 400_000);
+}
+
+#[test]
 fn bitrate_feedback_reprices_the_live_target_between_allocations() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);

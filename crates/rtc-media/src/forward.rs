@@ -3205,7 +3205,11 @@ impl MediaEngine {
                         // but probes and cooperative changes can only select
                         // measured cells. Keep an empty measurement mask until
                         // the first report so a declaration cannot resume video.
+                        // AllocateOptimal can select a published simulcast
+                        // RID before its first report. Do not promote an unseen
+                        // encoding or charge its advertised rate to REMB.
                         obs.has_report_at(now) || use_current || untouched(di)
+                            || (!constrained && u.is_simulcast())
                     }).map(|mut target| {
                         target.simulcast = u.is_simulcast();
                         if target.simulcast {
