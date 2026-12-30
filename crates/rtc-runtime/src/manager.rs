@@ -816,6 +816,13 @@ impl RoomManager {
                 validate(recording).map_err(ApiError::InvalidArgument)?;
             }
         }
+        // Validate the complete request first. Only publication policies
+        // belong to the running room, even for a preset-backed creation.
+        let (room_leg, on_publish) = resolved
+            .automatic_recording
+            .take()
+            .map(|recording| recording.into_launch_parts())
+            .unwrap_or_default();
         let overrides = &resolved;
         let deps = &self.inner.deps;
         let mut room = if let Some(info) = bootstrap {
@@ -893,10 +900,7 @@ impl RoomManager {
         task.set_peer_connection_counters(self.inner.peer_connections.clone());
         task.set_process_stats(self.inner.process_stats.reporter());
         task.set_idle_hold(idle_hold.clone());
-        task.initialize_recording(
-            overrides.automatic_recording.clone(),
-            self.inner.recording.clone(),
-        );
+        task.initialize_recording(on_publish, self.inner.recording.clone());
         task.set_agent_event_sender(self.inner.agent_events.clone());
         let agents = overrides.agent_dispatches.clone();
         let owner_lifecycle = self
@@ -950,10 +954,7 @@ impl RoomManager {
             inbox: tx,
             snapshot,
             created: true,
-            room_leg: overrides
-                .automatic_recording
-                .as_ref()
-                .and_then(|e| e.room_leg()),
+            room_leg,
             _hold: hold,
             owner_ready,
         })

@@ -292,6 +292,24 @@ pub enum RoomRecordingLeg {
 }
 
 impl AutomaticRecording {
+    /// Separate the one-shot room launch from the RoomInternal publication
+    /// policy. Neither room request (including its storage credentials) should
+    /// be retained by the room task once the creation lease is released.
+    pub fn into_launch_parts(mut self) -> (Option<RoomRecordingLeg>, Option<Self>) {
+        let composite = self.room.take();
+        let room = self
+            .room_egress_wire
+            .take()
+            .map(RoomRecordingLeg::StartEgress)
+            .or_else(|| composite.map(RoomRecordingLeg::Composite));
+        let on_publish = self.participant.is_some()
+            || self.tracks.is_some()
+            || self.participant_config.is_some()
+            || self.track_config.is_some();
+        (room, on_publish.then_some(self))
+    }
+
+
     /// `protocol@74479d5d egress/auto.go:29-40` returns the v2 request whenever the field is
     /// *present*, so `room_egress: {}` launches an otherwise empty request; only its absence falls
     /// through to the v1 composite.
@@ -894,6 +912,37 @@ mod tests {
     }
     /// `protocol@74479d5d egress/auto.go:29-40` decides the room arm by field presence before it
     /// looks at contents, so an empty v2 request outranks a populated v1 composite.
+    #[test]
+    fn room_leg_is_consumed_without_retaining_create_requests_on_publish() {
+        let mut mixed = policy();
+        mixed.room = Some(Default::default());
+        mixed.room_egress_wire = Some(vec![10, 1, b'r']);
+        let expected = mixed.room_leg();
+        let (room, publishing) = mixed.into_launch_parts();
+        assert_eq!(room, expected);
+        assert_eq!(publishing, Some(policy()));
+
+        let room_only = AutomaticRecording {
+            room: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(room_only.clone().into_launch_parts(), (room_only.room_leg(), None));
+        assert_eq!(AutomaticRecording::default().into_launch_parts(), (None, None));
+        for publishing in [
+            policy(),
+            AutomaticRecording {
+                participant_config: Some(Default::default()),
+                ..Default::default()
+            },
+            AutomaticRecording {
+                track_config: Some(Default::default()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(publishing.clone().into_launch_parts(), (None, Some(publishing)));
+        }
+    }
+
     #[test]
     fn room_leg_resolves_v2_presence_over_the_v1_composite() {
         assert_eq!(AutomaticRecording::default().room_leg(), None);
