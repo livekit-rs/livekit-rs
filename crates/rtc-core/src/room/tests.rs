@@ -3784,6 +3784,38 @@ fn subscription_limit_timeout_recovers_as_one_new_attempt() {
 }
 
 #[test]
+fn pending_unsubscribe_delays_new_subscriptions_for_at_most_one_second() {
+    for release in [true, false] {
+        let (mut room, now) = room();
+        let mut publish = |name: &str| {
+            let owner = room.join(params(name, 17, true), now).unwrap();
+            let transport = room.participants[&owner.sid].primary;
+            video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true)
+        };
+        let first = publish("first");
+        let second = publish("second");
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        let sid = room.join(join, now).unwrap().sid;
+        room.subscribe(&sid, &first, now);
+        room.subscription_bound(&sid, &first, now);
+        room.unsubscribe(&sid, &first, now);
+        room.subscribe(&sid, &second, now);
+        assert!(!room.participants[&sid].subscriptions[&second].requested);
+        if release {
+            room.subscription_removed(&sid, &first, now + Duration::from_millis(50));
+        }
+        for ms in [199, 200, 400, 600, 800, 1000] {
+            room.reconcile_missing_subscriptions(now + Duration::from_millis(ms));
+            assert_eq!(
+                room.participants[&sid].subscriptions[&second].requested,
+                ms >= if release { 200 } else { 1000 }
+            );
+        }
+    }
+}
+
+#[test]
 fn subscription_capacity_released_by_publisher_change() {
     for revoke in [false, true] {
         let (mut room, now) = room();

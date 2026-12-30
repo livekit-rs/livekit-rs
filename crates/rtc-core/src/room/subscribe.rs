@@ -171,6 +171,22 @@ impl Room {
         now: Instant,
         synchronous: bool,
     ) {
+        // Let pending removals flush blank frames before negotiating another
+        // downtrack. Like Go, bound the wait by the new request's age.
+        if let Some(p) = self.participants.get_mut(sid) {
+            p.deferred_subscriptions.remove(track_sid);
+            if !synchronous
+                && !p.pending_unsubscribes.is_empty()
+                && let Some(sub) = p.subscriptions.get(track_sid)
+                && sub.desired && !sub.requested && !sub.closing
+                && let Some(start) = sub.desired_since
+                && now < start + Duration::from_secs(1)
+            {
+                let retry = (now + Duration::from_millis(200)).min(start + Duration::from_secs(1));
+                p.deferred_subscriptions.insert(track_sid.clone(), retry);
+                return;
+            }
+        }
         if let Some(sub) = self
             .participants
             .get_mut(sid)
@@ -330,8 +346,16 @@ impl Room {
         let mut expired_data = Vec::new();
         for (sid, participant) in &mut self.participants {
             if now < participant.next_subscription_reconcile {
+                if !participant.is_disconnected() && !participant.deferred_subscriptions.is_empty() {
+                    for (track, due) in &participant.deferred_subscriptions {
+                        if now >= *due {
+                            retry.push((sid.clone(), track.clone()));
+                        }
+                    }
+                }
                 continue;
             }
+            participant.deferred_subscriptions.clear();
             let elapsed = now.saturating_duration_since(participant.next_subscription_reconcile);
             participant.next_subscription_reconcile +=
                 Duration::from_secs((elapsed.as_secs() / 3 + 1) * 3);
@@ -415,6 +439,10 @@ impl Room {
                 sub.bound = false;
                 sub.prepared = false;
                 sub.closing |= requested;
+                p.deferred_subscriptions.remove(track_sid);
+                if requested && !p.capabilities.one_shot {
+                    p.pending_unsubscribes.insert(track_sid.clone());
+                }
                 (requested, p.capabilities.one_shot, changed)
             }
             None => return,
@@ -461,10 +489,11 @@ impl Room {
         track_sid: &TrackSid,
         now: Instant,
     ) {
-        let desired = match self
-            .participants
-            .get_mut(sid)
-            .and_then(|p| p.subscriptions.get_mut(track_sid))
+        let Some(p) = self.participants.get_mut(sid) else {
+            return;
+        };
+        p.pending_unsubscribes.remove(track_sid);
+        let desired = match p.subscriptions.get_mut(track_sid)
         {
             Some(sub) if sub.closing => {
                 sub.closing = false;

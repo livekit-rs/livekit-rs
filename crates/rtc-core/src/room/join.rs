@@ -175,6 +175,8 @@ impl Room {
             deferred_publications: Vec::new(),
             subscription_permission: None,
             subscriptions: BTreeMap::new(),
+            pending_unsubscribes: HashSet::new(),
+            deferred_subscriptions: BTreeMap::new(),
             next_subscription_reconcile: now + Duration::from_secs(3),
             dynacast_resend: None,
             track_settings: HashMap::new(),

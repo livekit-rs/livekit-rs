@@ -224,6 +224,9 @@ pub(crate) struct Participant {
     pub subscription_permission: Option<SubscriptionPermission>,
     /// Subscriptions this participant wants (track → state).
     pub subscriptions: BTreeMap<TrackSid, Subscription>,
+    /// Explicit asynchronous removals, excluding publisher permission revocations.
+    pub pending_unsubscribes: HashSet<TrackSid>,
+    pub deferred_subscriptions: BTreeMap<TrackSid, Instant>,
     /// Original per-participant subscription-manager three-second ticker.
     pub next_subscription_reconcile: Instant,
     pub dynacast_resend: Option<(Instant, Instant)>,
