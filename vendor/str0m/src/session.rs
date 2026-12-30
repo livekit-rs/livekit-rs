@@ -1151,7 +1151,7 @@ impl Session {
         }
         let seq_no = flow.seq.into();
         stream.set_admitted_timestamp(flow.timestamp);
-        let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
+        let receipt = stream.record_arrival(now, &header, clock_rate, false, seq_no, wire.len() > header.header_len);
         // The FlexFEC decoder re-enters the media buffer as a repair (buffer_base.go:1220), so the
         // recovered sequence number stays lost in this publisher's reception report. `protects` was
         // checked above, which is the same gate as the reference's FlexFEC payload type.
@@ -1578,7 +1578,7 @@ impl Session {
         {
             if is_repair {
                 stream.ensure_media_register(true);
-                stream.update_register(now, &header, clock_rate, true, seq_no);
+                stream.record_arrival(now, &header, clock_rate, true, seq_no, false);
             }
             return;
         }
@@ -1620,7 +1620,7 @@ impl Session {
             }
         }
         // Register reception in nack registers.
-        let receipt_outer = stream.update_register(now, &header, clock_rate, is_repair, seq_no);
+        let receipt_outer = stream.record_arrival(now, &header, clock_rate, is_repair, seq_no, !data.is_empty());
         // This is the media parser boundary, after TWCC/transport reception.
         // Blank padding still has to acknowledge its transport sequence.
         if is_repair && (data.len() < 2 || !source_started) {
@@ -1657,7 +1657,7 @@ impl Session {
             }
 
             // Now update the "main" register with the repaired packet info.
-            let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
+            let receipt = stream.record_arrival(now, &header, clock_rate, false, seq_no, !data.is_empty());
             // A publisher that negotiated FlexFEC is reported the loss before the repair, so a
             // retransmission of an already reported sequence number stays lost in its reception
             // report (`buffer_base.go:919-925`). Publishers without FlexFEC keep the
@@ -4007,6 +4007,7 @@ mod tests {
             let key = KeyingMaterial::new(&material);
             let mut tx = SrtpContext::new(crypto, profile, &key, true);
             let mut session = Session::new(&RtcConfig::default().enable_vp9(true));
+            session.streams.publisher_nack = true;
             session.video_packet_events = true;
             session.forwarding_timing_enabled = timing;
             session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
@@ -4064,7 +4065,12 @@ mod tests {
                 let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
                 let encrypted = tx.protect_rtp(&bytes, &header, u64::from(sequence));
                 let at = now + Duration::from_millis(index as u64);
+                let deadline = session.streams.stream_rx(&101.into()).unwrap().paused_at();
                 session.handle_rtp_receive(at, &encrypted);
+                if padding {
+                    assert!(deadline.is_some());
+                    assert_eq!(session.streams.stream_rx(&101.into()).unwrap().paused_at(), deadline);
+                }
                 let mut packet = None;
                 while let Some(event) = session.poll_event() {
                     if let Event::MediaPacket(value) = event {
@@ -4366,6 +4372,7 @@ mod tests {
         let key = KeyingMaterial::new(&material);
         let mut tx = SrtpContext::new(crypto, profile, &key, true);
         let mut session = Session::new(&RtcConfig::default().set_rtp_mode(true));
+        session.streams.publisher_nack = true;
         session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
         let params = session
             .codec_config
@@ -4474,6 +4481,16 @@ mod tests {
         feed(&mut session, None, 102, 407, &[0x10, 0, 1]);
         let packet = session.pending_packet.take().unwrap();
         assert_eq!((*packet.header.ssrc, *packet.seq_no), (101, 102));
+
+        let stream = session.streams.stream_rx(&101.into()).unwrap();
+        stream.handle_timeout(stream.paused_at().unwrap());
+        assert!(stream.poll_paused().unwrap().paused);
+        feed(&mut session, params.resend(), 14, 408, &[0, 103]);
+        assert_eq!(session.twcc_rx_register.max_seq().map(|s| *s), Some(408));
+        assert!(session.pending_packet.is_none());
+        assert!(session.streams.poll_stream_paused().is_none());
+        feed(&mut session, None, 104, 409, &[0x10, 0, 1]);
+        assert!(!session.streams.poll_stream_paused().unwrap().paused);
     }
 
     #[test]

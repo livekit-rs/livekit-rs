@@ -1119,6 +1119,7 @@ impl StreamRx {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_register(
         &mut self,
         now: Instant,
@@ -1126,6 +1127,18 @@ impl StreamRx {
         clock_rate: Frequency,
         is_repair: bool,
         seq_no: SeqNo,
+    ) -> RegisterUpdateReceipt {
+        self.record_arrival(now, header, clock_rate, is_repair, seq_no, true)
+    }
+
+    pub(crate) fn record_arrival(
+        &mut self,
+        now: Instant,
+        header: &RtpHeader,
+        clock_rate: Frequency,
+        is_repair: bool,
+        seq_no: SeqNo,
+        has_payload: bool,
     ) -> RegisterUpdateReceipt {
         if !is_repair && self.publisher_nack.is_some() {
             // The first packet binds this source. Go Buffer.getRTCPReceiverReport
@@ -1136,16 +1149,7 @@ impl StreamRx {
             self.last_primary_arrival = Some(now);
         }
 
-        // The outer RTX sequence can be acknowledged even for a rejected
-        // repair. Accepted repairs update the primary register separately.
         let was_paused = self.paused;
-        if !is_repair || self.publisher_nack.is_none() {
-            if was_paused {
-                self.paused = false;
-                self.need_paused_event = true;
-            }
-            self.check_paused_at = Some(now + self.pause_threshold);
-        }
 
         let register = if is_repair
             && let Some(old) = &mut self.previous_repair
@@ -1162,6 +1166,15 @@ impl StreamRx {
             register.enable_publisher_history();
         }
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
+        // Go StreamTracker.Observe ignores zero-length payloads. Padding
+        // and outer RTX still count for transport and sequence accounting.
+        if self.publisher_nack.is_none() || (!is_repair && has_payload && is_new_packet) {
+            if was_paused {
+                self.paused = false;
+                self.need_paused_event = true;
+            }
+            self.check_paused_at = Some(now + self.pause_threshold);
+        }
         let hole_fill = register.filled_hole();
         if !is_repair && let Some(queue) = &mut self.publisher_nack {
             queue.received(*seq_no, now);
