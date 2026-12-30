@@ -486,21 +486,32 @@ impl RoomTask {
         generation: SessionGeneration,
         request: SessionRequest,
     ) -> Option<SessionRequest> {
+        let filter_sdp = |sdp: String, target| {
+            // Pion checks the original description before filtering candidates.
+            // Keep rejected input intact for the SDK or WHIP rejection path.
+            if (!sdp.contains(".local") && !sdp.contains(".invalid"))
+                || !rtc_media::remote_sdp_within_limits(&sdp)
+            {
+                return sdp;
+            }
+            let (kept, extracted) = mdns::split_sdp_mdns_candidates(&sdp);
+            self.forward_mdns_candidates(sid, generation, extracted, target);
+            kept
+        };
         match request {
-            SessionRequest::Offer { sdp, id } => {
-                let (sdp, extracted) = mdns::split_sdp_mdns_candidates(&sdp);
-                self.forward_mdns_candidates(sid, generation, extracted, SignalTarget::Publisher);
-                Some(SessionRequest::Offer { sdp, id })
-            }
-            SessionRequest::Answer { sdp, id } => {
-                let (sdp, extracted) = mdns::split_sdp_mdns_candidates(&sdp);
-                self.forward_mdns_candidates(sid, generation, extracted, SignalTarget::Subscriber);
-                Some(SessionRequest::Answer { sdp, id })
-            }
+            SessionRequest::Offer { sdp, id } => Some(SessionRequest::Offer {
+                sdp: filter_sdp(sdp, SignalTarget::Publisher),
+                id,
+            }),
+            SessionRequest::Answer { sdp, id } => Some(SessionRequest::Answer {
+                sdp: filter_sdp(sdp, SignalTarget::Subscriber),
+                id,
+            }),
             SessionRequest::PrepareOneShotOffer { sdp, id } => {
-                let (sdp, extracted) = mdns::split_sdp_mdns_candidates(&sdp);
-                self.forward_mdns_candidates(sid, generation, extracted, SignalTarget::Publisher);
-                Some(SessionRequest::PrepareOneShotOffer { sdp, id })
+                Some(SessionRequest::PrepareOneShotOffer {
+                    sdp: filter_sdp(sdp, SignalTarget::Publisher),
+                    id,
+                })
             }
             SessionRequest::Trickle {
                 candidate,
@@ -538,6 +549,11 @@ impl RoomTask {
         extracted: Vec<mdns::ExtractedCandidate>,
         target: SignalTarget,
     ) {
+        // Room::handle_request rejects stale sessions, but DNS work starts
+        // before that check. Only the current signal source may trigger it.
+        if self.room.participant_generation(sid) != Some(generation) {
+            return;
+        }
         for candidate in extracted {
             let Some(address) = mdns::candidate_address(&candidate.line) else {
                 continue;

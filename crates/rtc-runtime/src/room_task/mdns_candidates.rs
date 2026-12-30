@@ -437,3 +437,36 @@ fn production_targets_are_the_standard_mdns_groups() {
     assert_eq!(MdnsPolicy::from_config(false), MdnsPolicy::Disabled);
     assert_eq!(MdnsPolicy::from_config(true), MdnsPolicy::Accept);
 }
+
+#[tokio::test]
+async fn original_sdp_limits_precede_mdns_filtering_and_lookup() {
+    let (mut task, net) = task(true).await;
+    let (spy, queries) = mdns::test_support::silent_spy().await;
+    task.mdns_targets = vec![spy];
+    let handle = join(&mut task, "mdns-limit").await;
+    let line = "a=candidate:1 1 udp 2130706431 browser.invalid 5000 typ host\r\n";
+    let sdp = format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n{}a=candidate:2 1 udp 2130706431 browser.local 5001 typ host\r\n",
+        line.repeat(256)
+    );
+    for request in [
+        offer(&sdp),
+        SessionRequest::Answer { sdp: sdp.clone(), id: 2 },
+        SessionRequest::PrepareOneShotOffer { sdp: sdp.clone(), id: 3 },
+    ] {
+        let original = task.mdns_filter(&handle.participant_sid, handle.generation, request);
+        let Some(SessionRequest::Offer { sdp: kept, .. }
+            | SessionRequest::Answer { sdp: kept, .. }
+            | SessionRequest::PrepareOneShotOffer { sdp: kept, .. }) = original
+        else {
+            panic!("media must receive the original for transport-specific rejection");
+        };
+        assert_eq!(kept, sdp);
+        assert!(!rtc_media::remote_sdp_within_limits(&kept));
+    }
+    let stale = offer("a=candidate:2 1 udp 2130706431 browser.local 5001 typ host\r\n");
+    task.mdns_filter(&handle.participant_sid, handle.generation.bump(), stale);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(queries.load(Ordering::SeqCst), 0);
+    net.shutdown();
+}

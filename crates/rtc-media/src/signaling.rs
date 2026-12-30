@@ -60,7 +60,7 @@ const MAX_ICE_CANDIDATES: usize = 256;
 
 /// Go validates each description independently of the trickle counter.
 /// Count the original attributes before filtering candidates or rewriting SDP.
-fn remote_sdp_within_limits(sdp: &str) -> bool {
+pub fn remote_sdp_within_limits(sdp: &str) -> bool {
     if sdp.len() > 2 * 1024 * 1024 {
         return false;
     }
