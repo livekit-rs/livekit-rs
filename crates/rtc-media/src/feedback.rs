@@ -189,7 +189,7 @@ pub(crate) struct Feedback {
     expected: i64,
     video_mids: Vec<Mid>,
     remb_ssrc: Option<u32>,
-    /// m-line carrying the last accepted REMB; probe padding binds to it.
+    /// m-line carrying the last accepted REMB, independent of probe output.
     remb_mid: Option<Mid>,
     /// Local sender SSRCs the remote has reported on (REMB message membership).
     /// This is the pre-probe proof that the peer knows the stream, independent of
@@ -417,7 +417,7 @@ impl Feedback {
             .map(|s| s.mid);
         true
     }
-    /// The m-line whose REMB the estimate currently follows; probe padding binds to it.
+    /// The m-line whose REMB the estimate currently follows.
     pub fn remb_mid(&self) -> Option<Mid> {
         self.remb_mid
     }
@@ -708,7 +708,6 @@ impl Feedback {
         };
         let stats = rtc.direct_api().remote_feedback_stats();
         let baseline = self.counts(&stats);
-        let bound = self.remb_mid;
         self.active = Some(Active {
             id: self.next_id,
             goal,
@@ -718,7 +717,7 @@ impl Feedback {
             done: false,
             result: ProbeResult::default(),
             padding_id: None,
-            bound,
+            bound: None,
             emitted_logged: None,
             schedule,
         });
@@ -821,9 +820,9 @@ impl Feedback {
             self.finish(rtc, &stats, false, now);
         }
         self.check_completion(rtc, &stats, counts, now);
-        // Fixed Go sends probe clusters on the video downtracks whose receiver
-        // feedback drives the estimate; the REMB-reporting m-line is the owner's
-        // binding for that choice. Read before the active probe borrow.
+        // Go handleSignalSendProbe walks the video senders independently of
+        // OnREMB's tracking SSRC. Let the executor pick the first eligible
+        // sender for each burst, even when a different track reported REMB.
         let remb_mid = self.remb_mid();
         let inventory = self
             .active
@@ -878,20 +877,28 @@ impl Feedback {
             // Fixed PassThrough writes each requested burst immediately. The
             // explicit executor also enforces a16-packet/1ms owner fairness yield.
             let bytes = requested as u64;
-            tracing::debug!(transport=self.transport.as_deref(), probe_id=active.id,
-                bound=?remb_mid.as_ref().map(|m| m.to_string()), owner_ssrc=?self.remb_ssrc,
-                burst_bytes=bytes, video_mids=?self.video_mids.iter().map(|m| m.to_string())
-                    .collect::<Vec<_>>(), inventory=?inventory.clone().unwrap_or_default(),
-                "remote probe padding binding");
             match rtc.direct_api().request_receiver_probe(
                 bytes,
                 Duration::from_secs(5),
                 now,
-                remb_mid,
+                None,
             ) {
                 Ok(id) => {
                     active.padding_id = Some(id);
-                    active.bound = remb_mid;
+                    active.bound = rtc.direct_api().padding_status()
+                        .filter(|status| status.id == id)
+                        .and_then(|status| status.bound);
+                    let owner_ssrc = active.bound.and_then(|mid| {
+                        let mut senders = stats.iter().filter(|s| s.mid == mid);
+                        let first = senders.next()?;
+                        senders.next().is_none().then_some(first.ssrc)
+                    });
+                    tracing::debug!(transport=self.transport.as_deref(), probe_id=active.id,
+                        bound=?active.bound.map(|m| m.to_string()), ?owner_ssrc,
+                        remb_owner=?remb_mid.map(|m| m.to_string()), remb_ssrc=?self.remb_ssrc,
+                        burst_bytes=bytes, video_mids=?self.video_mids.iter().map(|m| m.to_string())
+                            .collect::<Vec<_>>(), inventory=?inventory.unwrap_or_default(),
+                        "remote probe padding binding");
                     active.emitted_logged = None;
                 }
                 Err(str0m::PaddingRequestError::NoSource) if !self.video_mids.is_empty() => {

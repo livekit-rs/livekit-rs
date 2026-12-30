@@ -358,6 +358,23 @@ fn controlled_consumer(native: bool, probe: bool) {
                 if !probing && tick >= 2600 {
                     // The same cluster can now emit on both video senders.
                     let transport = engine.transports.get_mut(&tid).unwrap();
+                    // Discover the first eligible sender without emitting, then
+                    // put REMB on the other track. Tracking feedback must not
+                    // reorder the senders for the real burst below.
+                    let first = {
+                        let mut api = transport.rtc.direct_api();
+                        let id = api.request_receiver_probe(
+                            1, Duration::from_millis(100), now, None,
+                        ).unwrap();
+                        let mid = api.padding_status().unwrap().bound.unwrap();
+                        assert!(api.cancel_padding(id));
+                        let other = if mid == camera_mid { share_mid } else { camera_mid };
+                        let stats = api.remote_feedback_stats();
+                        let reporter = stats.iter().find(|s| s.mid == other).unwrap();
+                        assert!(feedback.accept_remb(&[reporter.ssrc], &stats));
+                        assert_eq!(feedback.remb_mid(), Some(other));
+                        mid
+                    };
                     // Separate the receiver's packet clock from serialization.
                     fn delayed_send() -> Instant {
                         Instant::now() + Duration::from_secs(5)
@@ -385,6 +402,7 @@ fn controlled_consumer(native: bool, probe: bool) {
                     api.set_abs_send_time_clock(None);
                     let burst = transport.rtc.direct_api().padding_status().unwrap();
                     assert_eq!(burst.status, str0m::PaddingStatus::Completed);
+                    assert_eq!(burst.bound, Some(first));
                     assert_eq!(burst.sent_packets, 2);
                     probing = true;
                 } else if probing {
