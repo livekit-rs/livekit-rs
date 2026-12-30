@@ -630,6 +630,9 @@ impl SendSideBwe {
         // even while an allocator probe is active. Still track its TWCC.
         // StreamAllocator.AddTrack stamps only video downtracks.
         let eligible = !packet.is_audio && !packet.is_dropped_slot();
+        // DownTrack.retransmitPacket marks history replay as IsProbe only.
+        // Keep the wire RTX flag out of classStat's higher-priority NACK bucket.
+        let is_rtx = packet.is_rtx && !packet.is_probe_rtx;
         let is_probe = (packet.is_padding || packet.is_probe_rtx) && eligible;
         let stamp = if !eligible {
             PROBE_CLUSTER_ID_INVALID
@@ -638,7 +641,7 @@ impl SendSideBwe {
         };
         let completed = self.observer.record(
             i64::try_from(packet.pacer_bytes()).unwrap_or(i64::MAX),
-            packet.is_rtx,
+            is_rtx,
             stamp,
             is_probe,
             packet.at,
@@ -680,7 +683,7 @@ impl SendSideBwe {
             self.detector.packet_tracker_mut().record_packet_send(
                 packet.at,
                 packet.pacer_bytes(),
-                packet.is_rtx,
+                is_rtx,
                 stamp,
                 is_probe,
                 sequence,
@@ -1164,6 +1167,29 @@ mod tests {
         };
         assert_eq!(SendSideBwe::new(&config, now).pacer(), fallback);
         assert_eq!(owner(now).pacer(), PacerDecision::NoQueue);
+    }
+
+    #[test]
+    fn probe_replay_is_probe_traffic_and_nack_repair_is_rtx() {
+        let now = Instant::now();
+        let mut bwe = owner(now);
+        bwe.start_probe_cluster(
+            goal(2_000_000, 5_000, PolicyDuration::from_millis(100)),
+            now,
+        );
+        for (seq, replay) in [(40, true), (41, false)] {
+            let SendSideFeedback::Sent(mut packet) = sent(now, 500, seq, 812) else {
+                unreachable!()
+            };
+            packet.is_rtx = true;
+            packet.is_probe_rtx = replay;
+            bwe.record_sent(packet).unwrap();
+            let tracker = bwe.detector.packet_tracker_mut();
+            let info = tracker.packet_info_existing(seq).unwrap();
+            assert_eq!((info.is_probe, info.is_rtx), (replay, !replay));
+        }
+        let result = bwe.observer.pci.result;
+        assert_eq!((result.bytes_probe, result.bytes_non_probe_rtx), (812, 812));
     }
 
     #[test]
