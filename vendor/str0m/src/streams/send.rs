@@ -1312,6 +1312,7 @@ impl StreamTx {
 
         let header_len = header.write_to(buf, exts);
         assert!(header_len % 4 == 0, "RTP header must be multiple of 4");
+        header.has_extension = buf[0] & 0x10 != 0;
         header.header_len = header_len;
 
         let mut body_out = &mut buf[header_len..];

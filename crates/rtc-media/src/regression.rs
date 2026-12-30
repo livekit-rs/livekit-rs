@@ -13362,6 +13362,11 @@ fn run_quality_and_padding(
                     assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), lost_down_ssrc.unwrap());
                 }
                 let auth_tag = subscriber.receive_srtp_auth_tag_len().unwrap();
+                if primary_padding && (1700..1709).contains(&tick) {
+                    // No negotiated timing value is emitted for this sender.
+                    assert_eq!(bytes[0] & 0x10, 0);
+                    assert_eq!(bytes.len() - auth_tag, 12 + 255);
+                }
                 if tick >= 1750 {
                     let mut header = 12 + 4 * usize::from(bytes[0] & 0x0f);
                     if bytes[0] & 0x10 != 0 {

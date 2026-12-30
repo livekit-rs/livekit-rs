@@ -58,12 +58,14 @@ impl RtpHeader {
         }
 
         let ext_start = 12 + csrc_len;
-        let exts_form = exts.form(&self.ext_vals);
-        buf[ext_start..ext_start + 2].copy_from_slice(&exts_form.serialize());
-
+        let (form, mut ext_len) = exts.write_packet(&mut buf[ext_start + 4..], &self.ext_vals);
+        if ext_len == 0 {
+            buf[0] &= !0x10;
+            return ext_start;
+        }
+        buf[0] |= 0x10;
+        buf[ext_start..ext_start + 2].copy_from_slice(&form.serialize());
         let ext_buf = &mut buf[ext_start + 4..];
-        let mut ext_len = exts.write_to(ext_buf, &self.ext_vals, exts_form);
-
         let pad = 4 - ext_len % 4;
         if pad < 4 {
             ext_len += pad;
@@ -498,6 +500,32 @@ mod test {
         assert_eq!(&buf1, p1);
         assert_eq!(&buf2, p2);
         assert_eq!(&buf3, p3);
+    }
+
+    #[test]
+    fn test_write_rtp_headers_only_include_emitted_extensions() {
+        let mut exts = ExtensionMap::empty();
+        exts.set(1, Extension::AudioLevel);
+        exts.set(3, Extension::TransportSequenceNumber);
+        exts.set(16, Extension::RtpMid);
+        let mut buf = [0u8; 128];
+        let mut header = RtpHeader::default();
+        header.csrc_count = 1;
+        header.csrc[0] = 42;
+        assert_eq!(header.write_to(&mut buf, &exts), 16);
+        assert_eq!(buf[0] & 0x10, 0);
+        assert_eq!(&buf[12..16], &42u32.to_be_bytes());
+
+        header.ext_vals.audio_level = Some(-42);
+        header.ext_vals.voice_activity = Some(false);
+        header.ext_vals.transport_cc = Some(0x1234);
+        assert_eq!(header.write_to(&mut buf, &exts), 28);
+        assert_eq!(&buf[16..28], &[0xbe, 0xde, 0, 2, 0x10, 42, 0x31, 0x12, 0x34, 0, 0, 0]);
+
+        header.ext_vals.mid = Some("v".into());
+        assert_eq!(header.write_to(&mut buf, &exts), 32);
+        assert_eq!(&buf[16..20], &[0x10, 0, 0, 3]);
+        assert_eq!(&buf[27..30], &[16, 1, b'v']);
     }
 
     #[test]

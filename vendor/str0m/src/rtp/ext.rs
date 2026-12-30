@@ -547,6 +547,29 @@ impl ExtensionMap {
         }
     }
 
+    /// Serialize each extension once. If only the negotiated ID range
+    /// required two-byte headers, compact packets that omitted those IDs.
+    pub(crate) fn write_packet(&self, buf: &mut [u8], ev: &ExtensionValues) -> (ExtensionsForm, usize) {
+        let form = self.form(ev);
+        let (len, needs_wide) = self.write_to(buf, ev, form);
+        if form == ExtensionsForm::OneByte || needs_wide || len == 0 {
+            return (form, len);
+        }
+
+        // The writer emits contiguous entries in ID order without padding.
+        let (mut read, mut write) = (0, 0);
+        while read < len {
+            let id = buf[read];
+            let size = buf[read + 1] as usize;
+            debug_assert!((1..=16).contains(&size));
+            buf[write] = (id << 4) | (size as u8 - 1);
+            buf.copy_within(read + 2..read + 2 + size, write + 1);
+            read += 2 + size;
+            write += 1 + size;
+        }
+        (ExtensionsForm::OneByte, write)
+    }
+
     pub(crate) fn form(&self, ev: &ExtensionValues) -> ExtensionsForm {
         if self
             .iter()
@@ -563,7 +586,8 @@ impl ExtensionMap {
         ext_buf: &mut [u8],
         ev: &ExtensionValues,
         form: ExtensionsForm,
-    ) -> usize {
+    ) -> (usize, bool) {
+        let mut needs_wide = false;
         let orig_len = ext_buf.len();
         let mut b = ext_buf;
 
@@ -580,7 +604,10 @@ impl ExtensionMap {
                     }
                     ExtensionsForm::TwoByte => {
                         if let Some(n) = v.ext.write_to(&mut b[2..], ev) {
-                            b[0] = (idx + 1) as u8;
+                            let id = (idx + 1) as u8;
+                            needs_wide |= id > MAX_ID_ONE_BYTE_FORM || n > 16
+                                || v.ext.requires_two_byte_form(ev);
+                            b[0] = id;
                             b[1] = n as u8;
                             b = &mut b[2 + n..];
                         }
@@ -589,7 +616,7 @@ impl ExtensionMap {
             }
         }
 
-        orig_len - b.len()
+        (orig_len - b.len(), needs_wide)
     }
 
     pub(crate) fn remap_with_type(&mut self, remote_exts: &[(u8, &Extension)], audio: bool) {
