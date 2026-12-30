@@ -101,16 +101,24 @@ struct Vp8Counter {
 }
 
 impl Vp8Counter {
-    fn translate(&mut self, value: Option<u16>, mask: u16, restart: bool) -> u16 {
+    fn start_source(&mut self, value: Option<u16>) {
         // Missing fields count as zero for offsets, but stay absent on the wire.
         let raw = value.unwrap_or_default();
         if let Some(last) = self.last {
-            if restart && self.used {
+            if self.used {
                 self.offset = raw.wrapping_sub(last + 1);
             }
         } else {
             self.used = value.is_some();
+            self.last = Some(raw);
         }
+    }
+
+    fn translate(&mut self, value: Option<u16>, mask: u16, restart: bool) -> u16 {
+        if restart || self.last.is_none() {
+            self.start_source(value);
+        }
+        let raw = value.unwrap_or_default();
         let id = raw.wrapping_sub(self.offset) & mask;
         self.last = Some(id);
         id
@@ -1273,6 +1281,13 @@ impl DownTrack {
             let &(_, offset) = history.missing.iter().rev().find(|(n, _)| *n == id)?;
             (id as u16).wrapping_sub(offset) & 0x7fff
         } else {
+            // Go applies SetLast/UpdateOffsets before temporal filtering.
+            // Even a discarded first picture establishes all source offsets.
+            if restart {
+                ids.picture.start_source(header.picture_id());
+                ids.base.start_source(header.tl0_pic_idx().map(u16::from));
+                ids.key.start_source(header.key_idx().map(u16::from));
+            }
             history.last = Some(id);
             history.wide = wide;
             if gap && !restart {
@@ -1295,7 +1310,7 @@ impl DownTrack {
                 }
             }
             if !admitted && !vp8_gap_exempt(&mut self.vp8_exempt, id, gap && !restart) {
-                if has_picture && id != last {
+                if has_picture && (restart || id != last) {
                     if history.dropped.len() == 20 {
                         history.dropped.pop_front();
                     }
@@ -1305,13 +1320,13 @@ impl DownTrack {
                 return None;
             }
             ids.picture
-                .translate(has_picture.then_some(id as u16), 0x7fff, restart)
+                .translate(has_picture.then_some(id as u16), 0x7fff, false)
         };
         let translate = |counter: &mut Vp8Counter, value: Option<u8>, mask: u8| {
             if late {
                 value.unwrap_or_default().wrapping_sub(counter.offset as u8) & mask
             } else {
-                counter.translate(value.map(u16::from), mask.into(), restart) as u8
+                counter.translate(value.map(u16::from), mask.into(), false) as u8
             }
         };
         let base = translate(&mut ids.base, header.tl0_pic_idx(), 0xff);
@@ -2136,6 +2151,30 @@ mod tests {
                     packets.vp8_dd_payload(&bytes, &header, None, true, false, false),
                     Some(wire(expected))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn vp8_dd_switch_rebases_before_filtering_the_first_picture() {
+        let send = |down: &mut DownTrack, id, base, tk: u8, gap, late| {
+            let bytes = std::sync::Arc::<[u8]>::from([0x90, 0xf0, id, base, tk, 0]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
+            down.vp8_dd_payload(&bytes, &header, None, tk >> 6 == 0, gap, late)
+        };
+        for gap in [false, true] {
+            let mut down = video(Instant::now());
+            down.start_vp8_dd(1);
+            send(&mut down, 10, 254, 30, false, false).unwrap();
+            down.start_vp8_dd(2);
+            for _ in 0..2 {
+                assert!(send(&mut down, 70, 8, 0x85, false, false).is_none());
+            }
+            let next = 71 + u8::from(gap);
+            let output = send(&mut down, next, 9, 6, gap, false).unwrap();
+            assert_eq!(&output[2..5], &[next - 60, 0, 0]);
+            if gap {
+                assert!(send(&mut down, 70, 8, 0x85, false, true).is_none());
             }
         }
     }
