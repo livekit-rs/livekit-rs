@@ -67,9 +67,9 @@ impl RtxCache {
             last: seq,
             skipped,
         });
-        // Distinct bursts are separated by at least one non-padding slot.
-        // Keep a preceding range so its offset still covers the oldest media.
-        if self.padding.len() > self.capacity().max(1).saturating_add(1) {
+        // Go newSequencer keeps ceil(size/2) closed media ranges plus
+        // the open tail. Each distinct padding burst closes one range.
+        if self.padding.len() > self.capacity().div_ceil(2).max(1) {
             self.retired_through = self.padding.pop_front().map(|run| run.last);
         }
     }
@@ -135,7 +135,11 @@ impl RtxCache {
             .iter()
             .rev()
             .filter(|seq_no| !seq_no.is_max())
-            .find(|seq_no| self.packet_by_seq_no.contains(***seq_no))?;
+            .find(|seq_no| {
+                self.packet_by_seq_no.get(***seq_no).is_some_and(|packet| {
+                    self.retired_through.is_none_or(|end| *packet.seq_no > end)
+                })
+            })?;
 
         self.packet_by_seq_no.get_mut(**seq_no)
     }
@@ -185,23 +189,33 @@ mod test {
     #[test]
     fn sparse_padding_offsets_retire_without_aliasing_media_or_surviving_reset() {
         let now = Instant::now();
-        let mut cache = RtxCache::new(2, Duration::MAX);
-        for seq in (100u64..=130).step_by(3) {
-            cache.cache_sent_packet(packet(now, seq, seq), now);
-            cache.exclude_primary_padding(seq + 1);
-            cache.exclude_primary_padding(seq + 2);
+        // Go newSequencer + RangeMap.ExcludeRange, two padding packets
+        // after each media packet. Odd capacities round up.
+        for (size, oldest) in [(2, 130), (3, 127), (4, 127), (5, 124), (500, 100)] {
+            let mut cache = RtxCache::new(size, Duration::MAX);
+            for seq in (100u64..=130).step_by(3) {
+                let mut media = packet(now, seq, seq);
+                if seq == 130 {
+                    media.payload = vec![0; 50].into();
+                }
+                cache.cache_sent_packet(media, now);
+                cache.exclude_primary_padding(seq + 1);
+                cache.exclude_primary_padding(seq + 2);
+            }
+            for seq in 100u64..=132 {
+                assert_eq!(
+                    cache.get_cached_packet_by_seq_no(seq.into()).is_some(),
+                    seq >= oldest && (seq - 100) % 3 == 0,
+                    "capacity {size}, wire sequence {seq}"
+                );
+            }
+            // A size-based probe cannot revive a retired mapping.
+            assert_eq!(cache.get_cached_packet_smaller_than(25).is_some(), oldest <= 127);
+            cache.clear();
+            cache.cache_sent_packet(packet(now, 1, 1), now);
+            assert_eq!(cache.media_position(1), Some(1));
+            assert_eq!(cache.last_cached_seq_no(), Some(1.into()));
         }
-        assert!(cache.padding.len() <= 3);
-        for seq in 100u64..=132 {
-            assert_eq!(
-                cache.get_cached_packet_by_seq_no(seq.into()).is_some(),
-                matches!(seq, 127 | 130)
-            );
-        }
-        cache.clear();
-        cache.cache_sent_packet(packet(now, 1, 1), now);
-        assert_eq!(cache.media_position(1), Some(1));
-        assert_eq!(cache.last_cached_seq_no(), Some(1.into()));
     }
 
     #[test]
