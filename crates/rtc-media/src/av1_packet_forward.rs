@@ -253,8 +253,10 @@ impl MediaEngine {
                 );
             }
             let before_active_dd = up.active_dd_layers();
-            let before_packet = before_active_dd
-                .or_else(|| up.unrecognized_vp9_layer_mode().then(|| up.available(now)));
+            let independent = up.independent_dd_trackers();
+            let before_packet = before_active_dd.or_else(|| {
+                (independent || up.unrecognized_vp9_layer_mode()).then(|| up.available(now))
+            });
             up.on_av1_packet(
                 &parsed,
                 packet.time,
@@ -266,7 +268,16 @@ impl MediaEngine {
                 limits.apply(self, ui, now, false);
                 return;
             }
-            let dd_layers_changed = before_active_dd != up.active_dd_layers();
+            if independent {
+                let layer = usize::from(parsed.spatial());
+                if up.frame_tracking_eligible() {
+                    up.observe_layer_frame(layer, packet.header.marker, packet.header.timestamp, now);
+                } else if layer < 3 {
+                    up.observe_packet_delta(layer, 1, now);
+                }
+            }
+            let dd_layers_changed = before_active_dd != up.active_dd_layers()
+                || (independent && before_packet != Some(up.available(now)));
             let available = up.available(now);
             let configured_layers = up.configured_layers();
             let mut want_pli = [false; 3];

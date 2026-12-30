@@ -952,6 +952,17 @@ impl UpTrack {
         rid.is_none() && !self.spec.codecs.iter().find(|codec|codec.mime_type.eq_ignore_ascii_case(&self.mime)).is_some_and(|codec|matches!(codec.layer_mode,rtc_core::model::VideoLayerMode::OneSpatialLayerPerStream|rtc_core::model::VideoLayerMode::OneSpatialLayerPerStreamIncompleteRtcpSr))
     }
 
+    // AddDependencyDescriptorTrackers needs interval 0. Without it, Go
+    // still calls AddTracker separately for each packet's spatial layer.
+    pub(crate) fn independent_dd_trackers(&self) -> bool {
+        self.bitrate_intervals.is_some_and(|intervals| intervals[0].is_none())
+            && self.av1_packets.is_active()
+            && matches!(
+                self.declared_layer_mode(&self.mime),
+                Some(rtc_core::model::VideoLayerMode::MultipleSpatialLayersPerStream)
+            )
+    }
+
     pub(crate) fn on_av1_packet(
         &mut self,
         packet: &crate::av1::PacketParsed,
@@ -973,6 +984,7 @@ impl UpTrack {
                 )
             });
         let per_spatial_packet = self.unrecognized_vp9_layer_mode()
+            || self.independent_dd_trackers()
             || (self.ordinary_av1_base && packet.spatial() == 0);
         let start_dd_bitrate = !stream_spatial
             && !per_spatial_packet
@@ -1199,7 +1211,7 @@ impl UpTrack {
             return self.frame_trackers[spatial as usize]
                 .is_some_and(|tracker| tracker.is_active(now));
         }
-        if self.packet_tracked && !self.svc {
+        if self.packet_tracked && (!self.svc || self.independent_dd_trackers()) {
             return self.trackers[spatial as usize].is_active(now);
         }
         self.stats[spatial as usize]
@@ -1240,6 +1252,15 @@ impl UpTrack {
 
     pub(crate) fn frame_tracker_spatial(&self, data: &str0m::media::MediaPacket) -> Option<usize> {
         if !self.frame_tracking_eligible() || data.packet.payload.is_empty() {
+            return None;
+        }
+        // Sparse DD tracking observes the parsed layer after descriptor validation.
+        if self.bitrate_intervals.is_some_and(|intervals| intervals[0].is_none())
+            && matches!(self.declared_layer_mode(&self.mime),
+                Some(rtc_core::model::VideoLayerMode::MultipleSpatialLayersPerStream))
+            && data.packet.header.ext_vals.user_values.get::<crate::av1::RawDescriptor>().is_some()
+            && !self.dd_source.uses_vp9_payload()
+        {
             return None;
         }
         if data.params.spec().codec == str0m::format::Codec::Vp9 {
@@ -1321,6 +1342,10 @@ impl UpTrack {
         if delta == 0 || self.muted {
             return;
         }
+        self.observe_packet_delta(i, delta, now);
+    }
+
+    pub(crate) fn observe_packet_delta(&mut self, i: usize, delta: u64, now: Instant) {
         self.packet_tracked = true;
         let Some(rtc_core::config::StreamTrackerSpec::Packet(config)) = self.tracker_spec(i) else {
             return; // no tracker configured for this layer: never available
@@ -1521,6 +1546,9 @@ impl UpTrack {
             // worker, then AddTracker still requires an entry for each layer.
             return Some(intervals.map(|layer| layer.and(intervals[0])));
         }
+        if self.independent_dd_trackers() {
+            return self.bitrate_intervals;
+        }
         // Before the first descriptor, AV1 uses the ordinary layer tracker.
         // Missing DD does not disable its parser as it does for VP9.
         if self.mime.eq_ignore_ascii_case("video/av1") && self.dd_source.engaged() {
@@ -1622,7 +1650,7 @@ impl UpTrack {
         }
         if self.frame_tracking_eligible() {
             self.frame_trackers.iter().flatten().filter_map(|t| t.deadline()).min()
-        } else if self.packet_tracked && self.packet_tracking_eligible() {
+        } else if self.packet_tracked && (self.packet_tracking_eligible() || self.independent_dd_trackers()) {
             self.trackers.iter().filter_map(|t| t.deadline()).min()
         } else {
             None
@@ -1638,7 +1666,7 @@ impl UpTrack {
             for tracker in self.frame_trackers.iter_mut().flatten() {
                 changed |= tracker.check_activity(now);
             }
-        } else if self.packet_tracked && self.packet_tracking_eligible() {
+        } else if self.packet_tracked && (self.packet_tracking_eligible() || self.independent_dd_trackers()) {
             for tracker in &mut self.trackers {
                 changed |= tracker.check_activity(now);
             }
@@ -1751,7 +1779,7 @@ impl UpTrack {
     ) -> [[u64; 4]; 3] {
         // DD reports already apply the decode target mask. Without a tracker
         // the completed bitrate window is the only source of measured rates.
-        if (self.packet_tracked && self.packet_tracking_eligible()) || self.frame_tracking_eligible() {
+        if (self.packet_tracked && (self.packet_tracking_eligible() || self.independent_dd_trackers())) || self.frame_tracking_eligible() {
             for (row, active) in rates.iter_mut().zip(available) {
                 if !active {
                     *row = [0; 4];
@@ -1760,7 +1788,7 @@ impl UpTrack {
         }
         // StreamTrackerManager.getLayeredBitrateLocked adds dependencies
         // after masking. Descend so S2 sees the original S1, not S0 twice.
-        if self.vp9_spatial_packets() {
+        if self.vp9_spatial_packets() || self.independent_dd_trackers() {
             for spatial in (1..rates.len()).rev() {
                 let (lower, current) = rates.split_at_mut(spatial);
                 for (temporal, rate) in current[0].iter_mut().enumerate() {

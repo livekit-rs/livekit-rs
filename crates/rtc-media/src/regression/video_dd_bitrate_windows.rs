@@ -11,6 +11,7 @@ use str0m::{Candidate, Input, Output};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ReportProfile {
     Spatial,
+    SparseAv1,
     OneEncoding,
     Vp8Dd,
     Vp8PictureDd,
@@ -47,6 +48,7 @@ fn report_after(
         | ReportProfile::UnassembledVp8 | ReportProfile::AssembledVp8);
     let selected = match profile {
         ReportProfile::H26x { codec, .. } => codec,
+        ReportProfile::SparseAv1 => Codec::Av1,
         _ if missing_av1 => Codec::Av1,
         _ if vp8 => Codec::Vp8,
         _ => Codec::Vp9,
@@ -129,7 +131,7 @@ fn report_after(
         .clear_codecs()
         .set_rtp_mode(true)
         .enable_vp8(vp8)
-        .enable_av1(missing_av1)
+        .enable_av1(selected == Codec::Av1)
         .enable_vp9(selected == Codec::Vp9);
     let builder = if h26x {
         crate::codecs::configure_codecs(
@@ -358,7 +360,9 @@ fn report_after(
                 }
                 let mut ext = str0m::rtp::ExtensionValues::default();
                 ext.user_values.set(crate::av1::RawDescriptor(raw.into()));
-                let mut payload = if profile == ReportProfile::Vp8PictureDd {
+                let mut payload = if profile == ReportProfile::SparseAv1 {
+                    vec![0x28, 1, 8, 0x18, 0]
+                } else if profile == ReportProfile::Vp8PictureDd {
                     vec![0x90, 0xf0, 0x81, 2, 9, 0x21, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
@@ -689,20 +693,19 @@ fn actual_dd_bitrate_windows() {
 }
 
 #[test]
-fn cleared_aggregate_dd_report_map_keeps_real_video_without_reporting() {
-    for intervals in [[None; 3], [None, Some(Duration::from_millis(50)), None]] {
-        let now = Instant::now();
-        let mut engine = engine(now);
-        engine.cfg.video.bitrate_report.screenshare = intervals;
-        assert_eq!(
-            report_after(
-                engine,
-                TrackSource::ScreenShare,
-                now,
-                ReportProfile::Spatial
-            ),
-            [None; 3]
-        );
+fn absent_base_interval_keeps_independently_configured_upper_layer() {
+    for profile in [ReportProfile::Spatial, ReportProfile::SparseAv1] {
+        for upper in [None, Some(Duration::from_millis(50))] {
+            let now = Instant::now();
+            let mut engine = engine(now);
+            engine.cfg.video.bitrate_report.screenshare = [None, upper, None];
+            // S1 starts on the second packet, 15 ms after the first S0 packet.
+            assert_eq!(
+                report_after(engine, TrackSource::ScreenShare, now, profile),
+                [None, upper.map(|interval| interval + Duration::from_millis(15)), None],
+                "{profile:?}"
+            );
+        }
     }
 }
 
