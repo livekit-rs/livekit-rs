@@ -224,8 +224,8 @@ pub(super) fn inject_reports(engine: &mut MediaEngine, tid: TransportId, mid: Mi
     assert_ne!(reports[0].sender_info.ssrc, reports[1].sender_info.ssrc);
     let up = engine.ups.get_mut(engine.up_by_mid[&(tid, mid)]).unwrap();
     assert!(up.one_dd.get_report(0).is_none() && up.one_dd.get_report(2).is_none());
-    for (layer, report) in [0, 2].into_iter().zip(reports) {
-        up.one_dd.report(layer, report.sender_info);
+    for report in reports {
+        engine.handle_event(tid, str0m::Event::SenderFeedback(report), now);
     }
 }
 

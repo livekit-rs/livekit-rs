@@ -476,21 +476,15 @@ impl MediaEngine {
                     None
                 } else {
                     let reference = down.one_dd.reference.unwrap_or(spatial);
-                    if reference == spatial {
-                        Some(packet.header.timestamp)
-                    } else {
-                        let (Some(reference), Some(target)) = (
-                            up.one_dd.get_report(reference),
-                            up.one_dd.get_report(spatial),
-                        ) else {
-                            continue;
-                        };
-                        Some(reference_timestamp(
-                            packet.header.timestamp,
-                            reference,
-                            target,
-                        ))
-                    }
+                    let Some(timestamp) = down.map_layer_timestamp(
+                        &up.one_dd,
+                        packet.header.timestamp,
+                        reference,
+                        spatial,
+                    ) else {
+                        continue;
+                    };
+                    Some(timestamp)
                 };
                 if resumed {
                     down.resume_packet_clock(packet.time, mapped, packet.timestamp);

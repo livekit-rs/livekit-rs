@@ -892,6 +892,31 @@ impl DownTrack {
         self.resync = false;
     }
 
+    // The upstream cache can outlive a subscription or receiver restart.
+    // Go maps across layers only after this forwarder received both SRs.
+    pub(crate) fn map_layer_timestamp(
+        &self,
+        sources: &crate::one_dd_forward::Sources,
+        input: u32,
+        reference: i32,
+        target: i32,
+    ) -> Option<u32> {
+        if reference == target {
+            return Some(input);
+        }
+        let report = |layer: i32| {
+            if !*self.reference_reports.get(layer as usize)? {
+                return None;
+            }
+            sources.get_report(layer)
+        };
+        Some(crate::one_dd_forward::reference_timestamp(
+            input,
+            report(reference)?,
+            report(target)?,
+        ))
+    }
+
     /// Validate the clock before frame selection mutates the active RID and picture IDs.
     /// Preserve the sender clock on resume unless it stalled across the pause.
     pub(crate) fn simulcast_switch_clock(
@@ -909,14 +934,11 @@ impl DownTrack {
         }
         let mapped = if up.one_dd_incomplete_sr() {
             None
-        } else if reference as i32 == spatial {
-            Some(input.numer() as u32)
         } else {
-            Some(crate::one_dd_forward::reference_timestamp(
-                input.numer() as u32,
-                up.one_dd.get_report(reference as i32).ok_or(())?,
-                up.one_dd.get_report(spatial).ok_or(())?,
-            ))
+            let timestamp = self
+                .map_layer_timestamp(&up.one_dd, input.numer() as u32, reference as i32, spatial)
+                .ok_or(())?;
+            Some(timestamp)
         };
         if self.current < 0 {
             return Ok(self.resume_offset(input, mapped, last, arrival));
@@ -2891,6 +2913,36 @@ mod tests {
             pli_interval(Some(Duration::from_millis(10))),
             Duration::from_millis(200)
         );
+    }
+
+    #[test]
+    fn layer_switch_cannot_reuse_reports_from_before_subscription_or_restart() {
+        let mut sources = crate::one_dd_forward::Sources::default();
+        for (layer, ticks) in [(0, 30_000), (2, 90_000)] {
+            let ssrc = layer as u32 + 1;
+            let report = str0m::rtp::rtcp::SenderInfo {
+                ssrc: ssrc.into(),
+                ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(10),
+                rtp_time: MediaTime::new(ticks, Frequency::NINETY_KHZ),
+                sender_packet_count: 1,
+                sender_octet_count: 100,
+            };
+            sources.observe_frame_source(layer, ssrc, Some(report));
+        }
+        let mut d = video(Instant::now());
+        let mapped = |d: &DownTrack| d.map_layer_timestamp(&sources, 93_000, 0, 2);
+        assert_eq!(d.map_layer_timestamp(&sources, 123, 0, 0), Some(123));
+        assert_eq!(mapped(&d), None);
+        d.observe_reference_report(0);
+        assert_eq!(mapped(&d), None);
+        d.observe_reference_report(2);
+        d.stop_forwarding();
+        assert_eq!(mapped(&d), Some(33_000));
+        d.restart_receiver();
+        d.observe_reference_report(2);
+        assert_eq!(mapped(&d), None);
+        d.observe_reference_report(0);
+        assert_eq!(mapped(&d), Some(33_000));
     }
 
     #[test]
