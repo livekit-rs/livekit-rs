@@ -241,7 +241,7 @@ impl Streams {
         media: &mut Media,
         payload: PayloadParams,
         is_main: bool,
-    ) {
+    ) -> Option<Ssrc> {
         // This is the point of the function.
         let rid = midrid
             .rid()
@@ -250,10 +250,10 @@ impl Streams {
         // Check if the mid/rid combo is not expected
         if !media.rids_rx().contains(rid) {
             trace!("Mid does not expect rid: {} {}", midrid.mid(), rid);
-            return;
+            return None;
         }
 
-        self.map_dynamic_finish(midrid, ssrc, is_main, media, payload);
+        self.map_dynamic_finish(midrid, ssrc, is_main, media, payload)
     }
 
     pub(crate) fn map_dynamic_by_pt(
@@ -263,16 +263,16 @@ impl Streams {
         media: &mut Media,
         payload: PayloadParams,
         is_main: bool,
-    ) {
+    ) -> Option<Ssrc> {
         if media.rids_rx().is_specific() {
             trace!(
                 "Media expects rid and RTP packet has only mid: {:?}",
                 media.rids_rx()
             );
-            return;
+            return None;
         }
 
-        self.map_dynamic_finish(midrid, ssrc, is_main, media, payload);
+        self.map_dynamic_finish(midrid, ssrc, is_main, media, payload)
     }
 
     fn map_dynamic_finish(
@@ -282,7 +282,7 @@ impl Streams {
         is_main: bool,
         media: &mut Media,
         payload: PayloadParams,
-    ) {
+    ) -> Option<Ssrc> {
         // A retained stream on the same MID may belong to an earlier SDP.
         // Select a negotiated primary once, for both lookup and replacement.
         let mut candidates = self.streams_rx.values().filter(|s| {
@@ -291,26 +291,27 @@ impl Streams {
         let maybe_stream = candidates.next();
         let (ssrc_main, rtx) = if is_main {
             if !media.accepts_receive_source(*ssrc, midrid.rid()) {
-                return;
+                return None;
             }
             (ssrc, maybe_stream.and_then(|s| s.rtx()))
         } else {
             let Some(stream) = maybe_stream else {
-                return;
+                return None;
             };
             // Without an explicit FID pair, never guess between primaries.
             if candidates.next().is_some() {
-                return;
+                return None;
             }
             (stream.ssrc(), Some(ssrc))
         };
 
+        let mut retired = None;
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
             // Only an explicit binding may restore a repair source retired
             // at a publication boundary, even after its lookup expires.
             if rtx.is_some_and(|id| stream.retired_repair(id)) {
-                return;
+                return None;
             }
 
             // Handle changes in SSRC.
@@ -319,10 +320,11 @@ impl Streams {
                 if !self.change_stream_rx_ssrc(ssrc_from, ssrc_main) {
                     // A delayed packet from the previous SSRC must not reach
                     // expect_stream_rx and recreate a second owner of this RID.
-                    return;
+                    return None;
                 }
 
                 // A replacement SSRC can restart any payload's sequence space.
+                retired = Some(ssrc_from);
                 media.reset_depayloaders_for_rid(midrid.rid());
             }
         }
@@ -335,6 +337,7 @@ impl Streams {
 
         // If stream already exists, this might only "fill in" the RTX.
         self.expect_stream_rx(ssrc_main, rtx, midrid, suppress_nack);
+        retired
     }
 
     pub fn expect_stream_rx(

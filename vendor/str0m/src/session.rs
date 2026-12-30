@@ -972,36 +972,39 @@ impl Session {
             return;
         }
         for stream in self.streams.streams_rx_by_mid(mid) {
-            let old = stream.ssrc();
-            self.feedback_tx.retain_mut(|packet| match packet {
-                Rtcp::ReceiverReport(rr) if rr.reports.iter().any(|r| r.ssrc == old) => {
-                    for report in std::mem::take(&mut rr.reports) {
-                        if report.ssrc != old {
-                            rr.reports.push(report);
-                        }
-                    }
-                    !rr.reports.is_empty()
-                }
-                Rtcp::Pli(pli) => pli.ssrc != old,
-                Rtcp::Nack(nack) => nack.ssrc != old,
-                Rtcp::Fir(fir) => {
-                    for entry in std::mem::take(&mut fir.reports) {
-                        if entry.ssrc != old {
-                            fir.reports.push(entry);
-                        }
-                    }
-                    if fir.media_ssrc == old {
-                        fir.media_ssrc = 0.into();
-                    }
-                    !fir.reports.is_empty()
-                }
-                Rtcp::Remb(remb) if remb.ssrcs.contains(&*old) => {
-                    remb.ssrcs.retain(|ssrc| *ssrc != *old);
-                    !remb.ssrcs.is_empty()
-                }
-                _ => true,
-            });
+            Self::discard_source_feedback(&mut self.feedback_tx, stream.ssrc());
         }
+    }
+
+    fn discard_source_feedback(feedback: &mut VecDeque<Rtcp>, old: Ssrc) {
+        feedback.retain_mut(|packet| match packet {
+            Rtcp::ReceiverReport(rr) if rr.reports.iter().any(|r| r.ssrc == old) => {
+                for report in std::mem::take(&mut rr.reports) {
+                    if report.ssrc != old {
+                        rr.reports.push(report);
+                    }
+                }
+                !rr.reports.is_empty()
+            }
+            Rtcp::Pli(pli) => pli.ssrc != old,
+            Rtcp::Nack(nack) => nack.ssrc != old,
+            Rtcp::Fir(fir) => {
+                for entry in std::mem::take(&mut fir.reports) {
+                    if entry.ssrc != old {
+                        fir.reports.push(entry);
+                    }
+                }
+                if fir.media_ssrc == old {
+                    fir.media_ssrc = 0.into();
+                }
+                !fir.reports.is_empty()
+            }
+            Rtcp::Remb(remb) if remb.ssrcs.contains(&*old) => {
+                remb.ssrcs.retain(|ssrc| *ssrc != *old);
+                !remb.ssrcs.is_empty()
+            }
+            _ => true,
+        });
     }
 
     pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
@@ -1336,14 +1339,14 @@ impl Session {
             return;
         };
 
-        if let Some(rid) = rid {
+        let retired = if let Some(rid) = rid {
             // Case A - use the rid_repair header to identify RTX.
             let is_main = header.ext_vals.rid.is_some();
 
             let midrid = MidRid(mid, Some(rid));
 
             self.streams
-                .map_dynamic_by_rid(header.ssrc, midrid, media, *payload, is_main);
+                .map_dynamic_by_rid(header.ssrc, midrid, media, *payload, is_main)
         } else {
             // Case B - the payload type identifies RTX. RED rides the main SSRC, so a RED
             // PT is also "main".
@@ -1353,7 +1356,10 @@ impl Session {
             let midrid = MidRid(mid, None);
 
             self.streams
-                .map_dynamic_by_pt(header.ssrc, midrid, media, *payload, is_main);
+                .map_dynamic_by_pt(header.ssrc, midrid, media, *payload, is_main)
+        };
+        if let Some(old) = retired {
+            self.retire_receive_source(old);
         }
     }
 
@@ -3108,14 +3114,20 @@ impl Session {
         if !self.streams.remove_stream_rx(ssrc) {
             return false;
         }
-        if self.pending_packet.as_ref().is_some_and(|p| p.header.ssrc == ssrc) {
-            self.pending_packet = None;
-        }
+        self.retire_receive_source(ssrc);
         if let Some(source) = source {
             self.pending_media_packets.retain(|packet| packet.source_id != source);
         }
-        self.fec.retire_receiver(ssrc);
         true
+    }
+
+    // A primary can disappear without removing its MID or sibling layers.
+    fn retire_receive_source(&mut self, ssrc: Ssrc) {
+        Self::discard_source_feedback(&mut self.feedback_tx, ssrc);
+        if self.pending_packet.as_ref().is_some_and(|p| p.header.ssrc == ssrc) {
+            self.pending_packet = None;
+        }
+        self.fec.retire_receiver(ssrc);
     }
 
     pub fn remove_media(&mut self, mid: Mid) {
@@ -5750,6 +5762,47 @@ mod tests {
             ("pli", 101, 101), ("pli", 202, 202),
             ("rr", 101, 101), ("rr", 202, 202),
         ]);
+    }
+
+    #[test]
+    fn retired_primary_drops_queued_feedback_without_losing_sibling_requests() {
+        use crate::rtp_::{Fir, FirEntry, Remb};
+        for dynamic in [false, true] {
+            let mut session = Session::new(&RtcConfig::default());
+            let mid = Mid::from("v");
+            let pt = session.codec_config.params().iter()
+                .find(|p| p.spec().codec == crate::format::Codec::Vp8).unwrap().pt();
+            add_twcc_video(&mut session, pt, ExtensionMap::empty());
+            session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+            session.streams.expect_stream_rx(
+                202.into(), None, MidRid(mid, Some("f".into())), false,
+            );
+            let mut reports = ReportList::new();
+            for id in [101u32, 202] {
+                session.send_pli_feedback(id.into(), id.into());
+                reports.push(FirEntry { ssrc: id.into(), seq_no: 7 });
+            }
+            session.feedback_tx.push_back(Rtcp::Fir(Fir {
+                sender_ssrc: 999.into(), media_ssrc: 101.into(), reports,
+            }));
+            session.feedback_tx.push_back(Rtcp::Remb(Remb {
+                sender_ssrc: 999.into(), ssrc: 0.into(), bitrate: 500_000.0, ssrcs: vec![101, 202],
+            }));
+            if dynamic {
+                let mut header = RtpHeader { ssrc: 103.into(), payload_type: pt, ..Default::default() };
+                header.ext_vals.mid = Some(mid);
+                session.map_dynamic(&header);
+                assert!(session.streams.has_stream_rx(103.into()));
+            } else {
+                assert!(session.remove_stream_rx(101.into()));
+            }
+            assert!(!session.streams.has_stream_rx(101.into()));
+            assert_eq!(session.feedback_tx.len(), 3);
+            assert!(matches!(&session.feedback_tx[0], Rtcp::Pli(p) if *p.ssrc == 202));
+            assert!(matches!(&session.feedback_tx[1], Rtcp::Fir(f)
+                if *f.media_ssrc == 0 && f.reports.len() == 1 && *f.reports[0].ssrc == 202));
+            assert!(matches!(&session.feedback_tx[2], Rtcp::Remb(r) if r.ssrcs == [202]));
+        }
     }
 
     #[test]
