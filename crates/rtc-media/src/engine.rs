@@ -1707,7 +1707,7 @@ impl MediaEngine {
                     }
                     for di in &u.subscribers {
                         if let Some(down) = self.downs.get_mut(*di) {
-                            down.observe_reference_report(layer);
+                            down.record_reference_source(layer, *f.sender_info.ssrc);
                             if let Some(t) = down.transport.and_then(|id| self.transports.get_mut(&id))
                                 && let Some(mid) = down.mid
                                 && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)

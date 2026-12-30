@@ -283,7 +283,7 @@ pub(crate) struct DownTrack {
     pub target: i32,
     pub current: i32,
     reference_spatial: Option<usize>,
-    reference_reports: [bool; 3],
+    reference_ssrcs: [Option<u32>; 3],
     vp8_ids: Vp8Counters,
     // Input picture IDs are extended by the depacketizer and scoped to one source.
     vp8_source_ssrc: Option<u32>,
@@ -409,7 +409,7 @@ impl DownTrack {
             target: INVALID_SPATIAL,
             current: INVALID_SPATIAL,
             reference_spatial: None,
-            reference_reports: [false; 3],
+            reference_ssrcs: [None; 3],
             vp8_ids: Vp8Counters::default(),
             vp8_source_ssrc: None,
             vp8_restart_pending: false,
@@ -643,7 +643,7 @@ impl DownTrack {
         }
         let layer = self.max_spatial.max(self.current);
         match self.reference_spatial {
-            Some(reference) if !self.reference_reports[reference] => layer.max(reference as i32),
+            Some(reference) if self.reference_ssrcs[reference].is_none() => layer.max(reference as i32),
             _ => layer,
         }
     }
@@ -654,13 +654,15 @@ impl DownTrack {
         }
     }
 
-    pub(crate) fn observe_reference_report(&mut self, spatial: i32) {
-        if let Some(report) = usize::try_from(spatial)
-            .ok()
-            .and_then(|layer| self.reference_reports.get_mut(layer))
-        {
-            *report = true;
+    pub(crate) fn record_reference_source(&mut self, spatial: i32, ssrc: u32) {
+        if let Some(source) = self.reference_ssrcs.get_mut(spatial as usize) {
+            *source = Some(ssrc);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_reference_report(&mut self, spatial: i32) {
+        self.record_reference_source(spatial, 1);
     }
 
     pub(crate) fn restart_receiver(&mut self) {
@@ -668,14 +670,14 @@ impl DownTrack {
         self.target = INVALID_SPATIAL;
         self.reference_spatial = None;
         self.reference_offset = None;
-        self.reference_reports = [false; 3];
+        self.reference_ssrcs = [None; 3];
         self.last_pt = None;
         self.one_dd.restart_receiver();
     }
 
     #[cfg(test)]
     pub(crate) fn reference_state(&self) -> (Option<usize>, [bool; 3]) {
-        (self.reference_spatial, self.reference_reports)
+        (self.reference_spatial, self.reference_ssrcs.map(|ssrc| ssrc.is_some()))
     }
 
     #[cfg(test)]
@@ -905,10 +907,10 @@ impl DownTrack {
             return Some(input);
         }
         let report = |layer: i32| {
-            if !*self.reference_reports.get(layer as usize)? {
-                return None;
-            }
-            sources.get_report(layer)
+            // A frame snapshot can populate the shared cache for a replacement
+            // SSRC before this subscriber receives that source's RTCP event.
+            let ssrc = self.reference_ssrcs.get(layer as usize).copied().flatten()?;
+            sources.get_report(layer).filter(|sr| *sr.ssrc == ssrc)
         };
         Some(crate::one_dd_forward::reference_timestamp(
             input,
@@ -2933,16 +2935,24 @@ mod tests {
         let mapped = |d: &DownTrack| d.map_layer_timestamp(&sources, 93_000, 0, 2);
         assert_eq!(d.map_layer_timestamp(&sources, 123, 0, 0), Some(123));
         assert_eq!(mapped(&d), None);
-        d.observe_reference_report(0);
+        d.record_reference_source(0, 1);
         assert_eq!(mapped(&d), None);
-        d.observe_reference_report(2);
+        d.record_reference_source(2, 3);
         d.stop_forwarding();
         assert_eq!(mapped(&d), Some(33_000));
         d.restart_receiver();
-        d.observe_reference_report(2);
+        d.record_reference_source(2, 3);
         assert_eq!(mapped(&d), None);
-        d.observe_reference_report(0);
+        d.record_reference_source(0, 1);
         assert_eq!(mapped(&d), Some(33_000));
+
+        let mut replacement = sources.get_report(2).unwrap();
+        replacement.ssrc = 7.into();
+        replacement.rtp_time = MediaTime::new(92_000, Frequency::NINETY_KHZ);
+        sources.observe_frame_source(2, 7, Some(replacement));
+        assert_eq!(d.map_layer_timestamp(&sources, 93_000, 0, 2), None);
+        d.record_reference_source(2, 7);
+        assert_eq!(d.map_layer_timestamp(&sources, 93_000, 0, 2), Some(31_000));
     }
 
     #[test]
