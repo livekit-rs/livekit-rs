@@ -1,5 +1,5 @@
 //! Known-field automatic-recording policy projection. Proto stays at the adapter
-//! boundary. Not yet installed in public RoomConfig/presets/JWT/runtime hooks.
+//! boundary for room creation, token joins and publication-triggered launches.
 use lk_protocol::livekit as pb;
 use pb::{auto_track_egress, encoded_file_output, segmented_file_output};
 use regex::Regex;
@@ -695,14 +695,14 @@ where
     result
 }
 
-pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
+fn room_request(v: &core::AutomaticRecording) -> Option<pb::StartEgressRequest> {
     use prost::Message;
-    // Carrier bytes are only ever written by `room_egress_in`, so an undecodable blob means a
-    // caller outside this projection supplied it; that reads as no v2 leg rather than a panic.
-    let room_egress = v
-        .room_egress_wire
-        .as_deref()
-        .and_then(|raw| pb::StartEgressRequest::decode(raw).ok());
+    // An undecodable carrier outside this projection reads as an absent v2 leg.
+    pb::StartEgressRequest::decode(v.room_egress_wire.as_deref()?).ok()
+}
+
+pub fn room_egress_out(v: &core::AutomaticRecording) -> pb::RoomEgress {
+    let room_egress = room_request(v);
     pb::RoomEgress {
         room: v.room.as_ref().map(composite_out),
         participant: v.participant.as_ref().map(participant_out),
@@ -1086,37 +1086,70 @@ fn redact_identifier(identifier: &str) -> String {
     format!("{{{prefix}...{suffix}}}")
 }
 
-/// `pkg/service/roomallocator.go:99` for a config that already lives in the engine's core model.
-/// The token join and the WHIP create carry the recording config as `AutomaticRecording` (its v2 room
-/// leg is wire bytes), so the clause set is read through the same projection the durable record
-/// uses: every field `validate_room_egress` inspects — alternative presence, output counts,
-/// `capture_data` and the file type — survives `room_egress_in`/`room_egress_out` unchanged.
-pub fn validate_recording_shape(cfg: &core::AutomaticRecording) -> Result<(), String> {
-    // The allocator only checks v2 legs and their conflicts with v1.
-    // Avoid copying storage credentials and output lists for v1-only joins.
-    if cfg.room_egress_wire.is_none()
-        && cfg.participant_config.is_none()
-        && cfg.track_config.is_none()
-    {
-        return Ok(());
-    }
-    validate_room_egress(&room_egress_out(cfg))
+// The allocator inspects presence and output shape only. Keep the two entry
+// points on the same ordered checks without cloning upload keys or webhooks.
+struct ParticipantShape {
+    outputs: usize,
+    capture_data: bool,
+    single_mcap: bool,
 }
 
-/// `pkg/service/roomallocator.go:99` before the room is stored. Each case is a distinct message,
-/// so the rejection text is part of the parity, and the v2 shape checks come after the
-/// mutual-exclusion ones.
+struct EgressShape<'a> {
+    room: bool,
+    participant: bool,
+    tracks: bool,
+    room_egress: Option<&'a pb::StartEgressRequest>,
+    participant_egress: Option<ParticipantShape>,
+    track_outputs: Option<usize>,
+}
+
+pub fn validate_recording_shape(cfg: &core::AutomaticRecording) -> Result<(), String> {
+    let room = room_request(cfg);
+    validate_shape(EgressShape {
+        room: cfg.room.is_some(),
+        participant: cfg.participant.is_some(),
+        tracks: cfg.tracks.is_some(),
+        room_egress: room.as_ref(),
+        participant_egress: cfg.participant_config.as_ref().map(|p| ParticipantShape {
+            outputs: p.outputs.len(),
+            capture_data: p.capture_data,
+            single_mcap: matches!(p.outputs.as_slice(),
+                [core::ConfigOutput { kind: core::ConfigOutputKind::File(f), .. }]
+                    if f.file_type == pb::EncodedFileType::Mcap as i32),
+        }),
+        track_outputs: cfg.track_config.as_ref().map(|t| t.outputs.len()),
+    })
+}
+
 pub fn validate_room_egress(cfg: &pb::RoomEgress) -> Result<(), String> {
-    if cfg.room.is_some() && cfg.room_egress.is_some() {
+    validate_shape(EgressShape {
+        room: cfg.room.is_some(),
+        participant: cfg.participant.is_some(),
+        tracks: cfg.tracks.is_some(),
+        room_egress: cfg.room_egress.as_ref(),
+        participant_egress: cfg.participant_egress.as_ref().map(|p| ParticipantShape {
+            outputs: p.outputs.len(),
+            capture_data: p.capture_data,
+            single_mcap: matches!(p.outputs.as_slice(),
+                [pb::Output { config: Some(pb::output::Config::File(f)), .. }]
+                    if f.file_type == pb::EncodedFileType::Mcap as i32),
+        }),
+        track_outputs: cfg.track_egress.as_ref().map(|t| t.outputs.len()),
+    })
+}
+
+// Go validates all v1/v2 conflicts before inspecting individual outputs.
+fn validate_shape(cfg: EgressShape<'_>) -> Result<(), String> {
+    if cfg.room && cfg.room_egress.is_some() {
         return Err("room and room_egress are mutually exclusive".into());
     }
-    if cfg.participant.is_some() && cfg.participant_egress.is_some() {
+    if cfg.participant && cfg.participant_egress.is_some() {
         return Err("participant and participant_egress are mutually exclusive".into());
     }
-    if cfg.tracks.is_some() && cfg.track_egress.is_some() {
+    if cfg.tracks && cfg.track_outputs.is_some() {
         return Err("tracks and track_egress are mutually exclusive".into());
     }
-    if let Some(re) = &cfg.room_egress {
+    if let Some(re) = cfg.room_egress {
         if re.source.is_none() {
             return Err("room_egress requires a source".into());
         }
@@ -1124,29 +1157,17 @@ pub fn validate_room_egress(cfg: &pb::RoomEgress) -> Result<(), String> {
             return Err("room_egress requires an output".into());
         }
     }
-    if let Some(pe) = &cfg.participant_egress {
-        if pe.outputs.is_empty() {
+    if let Some(pe) = cfg.participant_egress {
+        if pe.outputs == 0 {
             return Err("participant_egress requires an output".into());
         }
-        // Go reads it through the getters: a non-file output has no file type, and the zero
-        // value is not MCAP, so both cases fail this check.
-        let single_mcap = pe.outputs.len() == 1
-            && matches!(
-                pe.outputs[0].config.as_ref().and_then(|c| match c {
-                    pb::output::Config::File(f) => Some(f),
-                    _ => None,
-                }),
-                Some(f) if f.file_type == pb::EncodedFileType::Mcap as i32
-            );
-        if pe.capture_data && !single_mcap {
+        if pe.capture_data && !pe.single_mcap {
             return Err(
                 "participant_egress capture_data requires a single MCAP file output".into(),
             );
         }
     }
-    if let Some(te) = &cfg.track_egress
-        && te.outputs.is_empty()
-    {
+    if cfg.track_outputs == Some(0) {
         return Err("track_egress requires an output".into());
     }
     Ok(())
@@ -1576,8 +1597,9 @@ mod tests {
                 Some("room and room_egress are mutually exclusive"),
             ),
             (
-                "participant pair",
+                "participant pair precedes missing room source",
                 pb::RoomEgress {
+                    room_egress: Some(room(false, vec![])),
                     participant: Some(pb::AutoParticipantEgress::default()),
                     participant_egress: Some(participant(false, vec![mcap()])),
                     ..Default::default()
@@ -1585,8 +1607,9 @@ mod tests {
                 Some("participant and participant_egress are mutually exclusive"),
             ),
             (
-                "tracks pair",
+                "tracks pair precedes missing room source",
                 pb::RoomEgress {
+                    room_egress: Some(room(false, vec![])),
                     tracks: Some(pb::AutoTrackEgress::default()),
                     track_egress: Some(pb::TrackEgressConfig::default()),
                     ..Default::default()
@@ -1660,6 +1683,7 @@ mod tests {
         ];
         for (name, cfg, want) in rows {
             let got = validate_room_egress(&cfg);
+            assert_eq!(validate_recording_shape(&room_egress_in(&cfg)), got, "{name}");
             match want {
                 None => assert_eq!(got, Ok(()), "{name}"),
                 Some(msg) => assert_eq!(got.unwrap_err(), msg, "{name}"),
