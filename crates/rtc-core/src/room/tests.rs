@@ -3676,6 +3676,34 @@ fn subscription_missing_publication_still_expires_once_after_sixty_seconds() {
 }
 
 #[test]
+fn one_shot_receiver_retry_observes_unpublish() {
+    let (mut room, now) = room();
+    room.set_subscribe_pacer(crate::room::subscribe_pace::SubscribePacer::new(&[1.0]));
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let mut join = params("viewer", 17, true);
+    join.auto_subscribe = false;
+    join.capabilities.one_shot = true;
+    let sid = room.join(join, now).unwrap().sid;
+    room.subscribe(&sid, &track, now);
+    let initial = &room.participants[&sid].subscriptions[&track];
+    assert!(!initial.observing_source && initial.pace_delays.is_none());
+    room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, now);
+    let retry = now + Duration::from_secs(3);
+    room.reconcile_missing_subscriptions(retry);
+    let pending = &room.participants[&sid].subscriptions[&track];
+    assert!(pending.requested && pending.observing_source && pending.pace_delays.is_some());
+    room.unpublish_track(&owner.sid, &track, true, TrackClose::Announce, retry);
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(6));
+    assert!(!room.participants[&sid].subscriptions.contains_key(&track));
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(66));
+    assert!(!signals_to(&room.take_effects(), &sid)
+        .iter()
+        .any(|event| matches!(event, SignalEvent::SubscriptionResponse { .. })));
+}
+
+#[test]
 fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers() {
     for one_shot in [true, false] {
         let (mut room, now) = room();

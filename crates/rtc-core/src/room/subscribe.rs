@@ -143,7 +143,7 @@ impl Room {
                 watch.notified_at = None;
             }
         }
-        self.resolve_subscription(sid, track_sid, now);
+        self.try_subscription(sid, track_sid, now, synchronous);
     }
 
     /// Go `Room.IsParticipantExemptFromTrackPermissionsRestrictions`
@@ -158,6 +158,18 @@ impl Room {
         sid: &ParticipantSid,
         track_sid: &TrackSid,
         now: Instant,
+    ) {
+        // Go uses the normal asynchronous path for retries, even when the
+        // initial request went through subscribeSynchronous.
+        self.try_subscription(sid, track_sid, now, false);
+    }
+
+    fn try_subscription(
+        &mut self,
+        sid: &ParticipantSid,
+        track_sid: &TrackSid,
+        now: Instant,
+        synchronous: bool,
     ) {
         if let Some(sub) = self
             .participants
@@ -210,8 +222,8 @@ impl Room {
             return;
         };
         // Go installs the removal observer before checking capacity or publisher permission.
-        if let Some(p) = self.participants.get_mut(sid)
-            && !p.capabilities.one_shot
+        if !synchronous
+            && let Some(p) = self.participants.get_mut(sid)
             && let Some(sub) = p.subscriptions.get_mut(track_sid)
         {
             sub.observing_source = true;
@@ -293,7 +305,7 @@ impl Room {
         {
             // Reserve before media setup, even when it fails. Only a new
             // downtrack emits SubscriptionPrepared and records the sample.
-            sub.pace_delays = if track.kind == TrackKind::Video && !p.capabilities.one_shot {
+            sub.pace_delays = if track.kind == TrackKind::Video && !synchronous {
                 self.subscribe_pacer.as_ref().map(|pacer| pacer.take(now))
             } else {
                 None
