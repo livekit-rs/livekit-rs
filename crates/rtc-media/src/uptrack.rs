@@ -1248,12 +1248,29 @@ impl UpTrack {
             return self.frame_trackers[spatial as usize]
                 .is_some_and(|tracker| tracker.is_active(now));
         }
-        if self.packet_tracked && (!self.svc || self.independent_dd_trackers()) {
+        if self.packet_trackers_active() {
             return self.trackers[spatial as usize].is_active(now);
         }
         self.stats[spatial as usize]
             .last_seen
             .is_some_and(|t| now.saturating_duration_since(t) <= LAYER_AVAILABLE_WINDOW)
+    }
+
+    // Go observes each VP9 payload's SID independently. Polling the shared
+    // SSRC would also credit enhancement packets to the base tracker.
+    fn vp9_packet_tracking(&self) -> bool {
+        self.sdp_rids.is_empty() && self.vp9_spatial_packets() && !self.frame_tracking_eligible()
+    }
+
+    pub(crate) fn observe_vp9_packet_layer(&mut self, spatial: i32, now: Instant) {
+        if !self.muted && (0..=2).contains(&spatial) && self.vp9_packet_tracking() {
+            self.observe_packet_delta(spatial as usize, 1, now);
+        }
+    }
+
+    fn packet_trackers_active(&self) -> bool {
+        self.packet_tracked && (self.packet_tracking_eligible()
+            || self.independent_dd_trackers() || self.vp9_packet_tracking())
     }
 
     /// Simulcast/single-stream video without descriptor-driven tracking, polled
@@ -1279,6 +1296,7 @@ impl UpTrack {
             && !self.svc
             && !self.dd_bitrate_aggregated
             && !self.frame_tracking_eligible()
+            && !self.vp9_packet_tracking()
     }
 
     pub(crate) fn frame_tracking_eligible(&self) -> bool {
@@ -1694,7 +1712,7 @@ impl UpTrack {
         }
         if self.frame_tracking_eligible() {
             self.frame_trackers.iter().flatten().filter_map(|t| t.deadline()).min()
-        } else if self.packet_tracked && (self.packet_tracking_eligible() || self.independent_dd_trackers()) {
+        } else if self.packet_trackers_active() {
             self.trackers.iter().filter_map(|t| t.deadline()).min()
         } else {
             None
@@ -1710,7 +1728,7 @@ impl UpTrack {
             for tracker in self.frame_trackers.iter_mut().flatten() {
                 changed |= tracker.check_activity(now);
             }
-        } else if self.packet_tracked && (self.packet_tracking_eligible() || self.independent_dd_trackers()) {
+        } else if self.packet_trackers_active() {
             for tracker in &mut self.trackers {
                 changed |= tracker.check_activity(now);
             }
@@ -1833,7 +1851,7 @@ impl UpTrack {
     ) -> [[u64; 4]; 3] {
         // DD reports already apply the decode target mask. Without a tracker
         // the completed bitrate window is the only source of measured rates.
-        if (self.packet_tracked && (self.packet_tracking_eligible() || self.independent_dd_trackers())) || self.frame_tracking_eligible() {
+        if self.packet_trackers_active() || self.frame_tracking_eligible() {
             for (row, active) in rates.iter_mut().zip(available) {
                 if !active {
                     *row = [0; 4];

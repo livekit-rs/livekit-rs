@@ -76,6 +76,7 @@ impl MediaEngine {
                 && let Some(up) = self.ups.get_mut(ui)
             {
                 let layer = if data.rid.is_none() && up.vp9_spatial_packets() {
+                    up.observe_vp9_packet_layer(info.spatial, now);
                     info.spatial
                 } else if (data.rid.is_some() || data.packet.payload[0] & 0x20 == 0)
                     && let Some(layer) = up.ordinary_vp9_bitrate_layer(data.rid)

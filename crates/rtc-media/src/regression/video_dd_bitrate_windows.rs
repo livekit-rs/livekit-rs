@@ -640,6 +640,11 @@ fn report_after(
     } else if layered {
         assert!(up.svc && !up.dd_source.engaged());
         assert_eq!(wire_packets.len(), 2);
+        // One authenticated packet per spatial layer on a shared SSRC.
+        // The first 500 ms cycle requires one base and five enhancement packets.
+        let start = first_frame.unwrap();
+        assert_eq!(up.available(start + Duration::from_millis(125)), [true, true, false]);
+        assert_eq!(up.available(start + Duration::from_millis(500)), [true, false, false]);
     } else if one {
         assert!(
             !up.svc && up.one_dd.engaged(0),

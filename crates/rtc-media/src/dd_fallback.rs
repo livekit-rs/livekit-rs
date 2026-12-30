@@ -491,6 +491,7 @@ impl MediaEngine {
                 }
                 if codec == Codec::Vp9 {
                     up.svc = true;
+                    up.observe_vp9_packet_layer(info.spatial, now);
                     // Without DD, BufferBase reads the VP9 scalability structure
                     // on keyframes before the subscriber selects this packet.
                     if let Some(sizes) = info.keyframe_sizes(&mut [(0, 0); 3]) {
