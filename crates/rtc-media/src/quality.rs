@@ -46,6 +46,8 @@ pub(crate) struct SenderFeedback {
     baseline: Option<(Instant, u32, u32, u64)>,
     latest: Option<(Instant, u32, u32, u64)>,
     repairs: u64,
+    repair_loss: i64,
+    repair_span: u64,
 }
 
 impl SenderFeedback {
@@ -53,10 +55,12 @@ impl SenderFeedback {
         &mut self,
         packets: u64,
         report: Option<(Instant, u32, u32, u64)>,
-        delivered_repairs: u64,
+        (attempts, loss, span): (u64, i64, u64),
     ) {
         self.sent |= packets > 0;
-        self.repairs = self.repairs.saturating_add(delivered_repairs);
+        self.repairs += attempts;
+        self.repair_loss += loss;
+        self.repair_span += span;
         let Some(sample @ (at, sequence, _, _)) = report else { return };
         if self.last_report.is_some_and(|last| at <= last)
             || self.latest.is_some_and(|(_, prev, _, _)| sequence.wrapping_sub(prev) > i32::MAX as u32)
@@ -77,7 +81,11 @@ impl SenderFeedback {
         // measured span starts at the first packet, not the first report.
         let previous = self.baseline.unwrap_or((started, 0, 0, 0));
         self.baseline = self.latest;
-        let repairs = std::mem::take(&mut self.repairs);
+        // A later poll can correct an earlier loss without new RTX attempts.
+        let span = std::mem::take(&mut self.repair_span);
+        let lost = std::mem::take(&mut self.repair_loss).max(0) as u64;
+        let attempts = std::mem::take(&mut self.repairs);
+        let repairs = if span <= 65536 { attempts.saturating_sub(lost.min(span)) } else { 0 };
         let marker = self.last_report.unwrap_or(started).max(started);
         // Go RTPStatsSender uses the receiver's sequence span, never the
         // traffic sent during the poll that happened to collect the report.
@@ -89,8 +97,8 @@ impl SenderFeedback {
         {
             // Late arrivals can reduce cumulative loss. Clamp once per scoring
             // window so they also cancel losses from earlier polls.
-            let change = new_loss.wrapping_sub(old_loss) & 0xff_ffff;
-            let lost = if change >= 0x80_0000 { 0 } else { change.min(packets) };
+            let total = |loss: u32| ((loss << 8) as i32 >> 8).max(0) as u32;
+            let lost = total(new_loss).saturating_sub(total(old_loss)).min(packets);
             let net = u64::from(lost).saturating_sub(repairs);
             report_duration = to.saturating_duration_since(from.max(started));
             scorer.add_packet_counts(u64::from(packets), new_pad.saturating_sub(old_pad), net, now);
@@ -377,14 +385,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sender_feedback_applies_late_rtx_corrections_across_polls() {
+        let start = Instant::now();
+        let mut scorer = Scorer::started("video/VP8", start);
+        let mut feedback = SenderFeedback::default();
+        feedback.observe(50, Some((start, 50, 0xff_ffff, 0)), (0, 0, 0));
+        feedback.update(&mut scorer, start);
+        feedback.observe(50, None, (4, 2, 4));
+        let end = start + QUALITY_WINDOW;
+        feedback.observe(50, Some((end, 150, 5, 0)), (0, -2, 0));
+        // Five losses minus four repairs leaves 1% loss.
+        let score = feedback.update(&mut scorer, end);
+        assert!((score - 92.0).abs() < 0.001, "{score}");
+    }
+
+    #[test]
     fn sender_feedback_first_report_after_streaming_counts_initial_loss() {
         let start = Instant::now();
         let mut scorer = Scorer::started("video/VP8", start);
         let mut feedback = SenderFeedback::default();
-        feedback.observe(500, None, 0);
+        feedback.observe(500, None, (0, 0, 0));
         feedback.update(&mut scorer, start);
         let end = start + QUALITY_WINDOW;
-        feedback.observe(500, Some((end, 1000, 45, 0)), 0);
+        feedback.observe(500, Some((end, 1000, 45, 0)), (0, 0, 0));
         let score = feedback.update(&mut scorer, end);
         assert!((score - 64.0).abs() < 0.001, "{score}");
     }
@@ -397,13 +420,13 @@ mod tests {
         let at = |s| start + Duration::from_secs(s);
         for i in 0..=11 {
             let now = at(i * 5);
-            feedback.observe(500, Some((now, (i * 500) as u32, 0, 0)), 0);
+            feedback.observe(500, Some((now, (i * 500) as u32, 0, 0)), (0, 0, 0));
             feedback.update(&mut scorer, now);
         }
         // Ten seconds between reports, even though the polling clock ticks twice.
-        feedback.observe(5, None, 0);
+        feedback.observe(5, None, (0, 0, 0));
         feedback.update(&mut scorer, at(60));
-        feedback.observe(25, Some((at(65), 6000, 10, 460)), 0);
+        feedback.observe(25, Some((at(65), 6000, 10, 460)), (0, 0, 0));
         let score = feedback.update(&mut scorer, at(65));
         assert!((score - 96.8).abs() < 0.001, "{score}");
     }
@@ -415,13 +438,13 @@ mod tests {
             let mut scorer = Scorer::started("video/VP8", start);
             let mut feedback = SenderFeedback::default();
             let base = u32::MAX - 500;
-            feedback.observe(100, Some((start, base, 0, 0)), 0);
+            feedback.observe(100, Some((start, base, 0, 0)), (0, 0, 0));
             feedback.update(&mut scorer, start);
             // Receiver spans 900 then 100, local sends 10 then 990.
             let at = |s| start + Duration::from_secs(s);
-            feedback.observe(10, Some((at(2), base.wrapping_add(900), 45, 0)), 0);
-            feedback.observe(990, None, repairs);
-            feedback.observe(0, Some((at(4), base.wrapping_add(1000), lost, 0)), 0);
+            feedback.observe(10, Some((at(2), base.wrapping_add(900), 45, 0)), (0, 0, 0));
+            feedback.observe(990, None, (repairs, 0, repairs));
+            feedback.observe(0, Some((at(4), base.wrapping_add(1000), lost, 0)), (0, 0, 0));
             let score = feedback.update(&mut scorer, start + QUALITY_WINDOW);
             assert!((score - expected).abs() < 0.001, "{score}");
         }
@@ -435,7 +458,7 @@ mod tests {
         let mut tick = |seconds, packets, sequence, report: Option<u64>| {
             let at = start + Duration::from_secs(seconds);
             let rr = report.map(|s| (start + Duration::from_secs(s), sequence, 0, 0));
-            feedback.observe(packets, rr, 0);
+            feedback.observe(packets, rr, (0, 0, 0));
             feedback.update(&mut scorer, at)
         };
         assert_eq!(tick(5, 0, 0, None), MAX_SCORE);

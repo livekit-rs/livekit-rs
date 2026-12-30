@@ -173,6 +173,9 @@ pub struct MediaEgressStats {
     /// Unique delivered repairs in this stats period. The primary report
     /// covering the same media may arrive in a different period.
     pub delivered_repairs: u64,
+    /// Unique RTX attempts, signed change in cumulative loss, and sequence span.
+    /// Sum across polls before computing delivery for a longer scoring window.
+    pub repair_delta: (u64, i64, u64),
     /// Timestamp when this event was generated
     pub timestamp: Instant,
     /// Stats provided by the remote peer via ReceiverReports

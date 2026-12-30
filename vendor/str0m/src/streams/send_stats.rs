@@ -151,7 +151,8 @@ impl StreamTxStats {
                 nacks: self.nacks,
                 rtt: self.rtt,
                 loss,
-                delivered_repairs: self.repairs.repairs.saturating_sub(self.repairs.repair_loss),
+                repair_delta: (self.repairs.repairs, self.repairs.repair_loss, self.repairs.rtx_span),
+                delivered_repairs: self.repairs.delivered(),
                 repaired_loss: self.repairs.finish(),
                 timestamp: now,
                 remote: self
@@ -219,9 +220,10 @@ pub(crate) struct RepairWindow {
     rtx_reported: bool,
     pending: std::collections::VecDeque<u32>,
     expected: u64,
-    lost: u64,
+    lost: i64,
     repairs: u64,
-    repair_loss: u64,
+    repair_loss: i64,
+    rtx_span: u64,
 }
 
 impl RepairWindow {
@@ -243,32 +245,37 @@ impl RepairWindow {
         let reported = if repair {
             let Some(last) = self.last_sent else { return };
             let low = r.max_seq as u16;
-            if self.rtx_reported && self.rtx.is_some_and(|(prev, _)| prev as u16 == low) {
-                return;
+            if let Some((prev, _)) = self.rtx
+                && self.rtx_reported && prev as u16 == low
+            {
+                // A frozen acknowledgement can still correct cumulative loss.
+                prev
+            } else {
+                let behind = (last as u16).wrapping_sub(low);
+                if behind >= 1 << 15 {
+                    return;
+                }
+                last.wrapping_sub(u32::from(behind))
             }
-            let behind = (last as u16).wrapping_sub(low);
-            if behind >= 1 << 15 {
-                return;
-            }
-            last.wrapping_sub(u32::from(behind))
         } else {
             r.max_seq
         };
+        // Go sign-extends the 24-bit field and floors each counter at zero.
+        let total = ((r.packets_lost << 8) as i32 >> 8).max(0) as u32;
         let cursor = if repair { &mut self.rtx } else { &mut self.primary };
         let Some((seq, lost)) = *cursor else {
-            *cursor = Some((reported, r.packets_lost));
+            *cursor = Some((reported, total));
             return;
         };
         let advance = reported.wrapping_sub(seq);
-        if advance == 0 || advance > i32::MAX as u32 {
+        if advance > i32::MAX as u32 || (repair && !self.rtx_reported && advance == 0) {
             return;
         }
-        *cursor = Some((reported, r.packets_lost));
-        // Cumulative loss is a signed 24-bit counter. Late arrivals can lower it.
-        let change = r.packets_lost.wrapping_sub(lost) & 0xffffff;
-        let delta = if change >= 0x800000 { 0 } else { u64::from(change.min(advance)) };
+        *cursor = Some((reported, total));
+        let delta = i64::from(total) - i64::from(lost);
         if repair {
             self.rtx_reported = true;
+            self.rtx_span += u64::from(advance);
             while self.pending.front().is_some_and(|s| s.wrapping_sub(seq) <= advance) {
                 self.pending.pop_front();
                 self.repairs += 1;
@@ -280,15 +287,22 @@ impl RepairWindow {
         }
     }
 
+    fn delivered(&self) -> u64 {
+        let lost = (self.repair_loss.max(0) as u64).min(self.rtx_span);
+        self.repairs.saturating_sub(lost)
+    }
+
     fn finish(&mut self) -> Option<f32> {
+        let recovered = self.delivered();
         let expected = std::mem::take(&mut self.expected);
         let lost = std::mem::take(&mut self.lost);
         let repairs = std::mem::take(&mut self.repairs);
-        let repair_loss = std::mem::take(&mut self.repair_loss);
+        self.repair_loss = 0;
+        self.rtx_span = 0;
         if expected == 0 || repairs == 0 {
             return None;
         }
-        let recovered = repairs.saturating_sub(repair_loss);
+        let lost = (lost.max(0) as u64).min(expected);
         Some(lost.saturating_sub(recovered) as f32 / expected as f32)
     }
 }
@@ -306,6 +320,21 @@ mod tests {
             jitter: 0,
             last_sr_time: 0,
             last_sr_delay: 0,
+        }
+    }
+
+    #[test]
+    fn late_repairs_correct_cumulative_loss_even_without_advancing_sequence() {
+        for last in [103, 104] {
+            let mut w = RepairWindow::default();
+            w.report(rr(10, 0), false);
+            w.report(rr(110, 5), false);
+            for i in 100..=last {
+                w.sent(i, true);
+            }
+            w.report(rr(103, 2), true);
+            w.report(rr(last, 0), true);
+            assert_eq!(w.finish(), Some((104 - last) as f32 / 100.0));
         }
     }
 
