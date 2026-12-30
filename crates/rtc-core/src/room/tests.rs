@@ -4487,6 +4487,34 @@ fn data_track_update_scope_preserves_request_order_and_unrelated_waiters() {
     assert_eq!(routes[&updates[0].track_sid].handle, Some(1));
     assert_eq!(routes[&updates[1].track_sid].handle, Some(2));
     assert!(routes.contains_key(&missing));
+    // Publication and publisher permission notifications target only the
+    // relevant track IDs. A different participant's grant is local to them.
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::PublishDataTrack(data_publish(5, "third")),
+        later,
+    );
+    assert!(room.participants[&sub.sid].data_subscriptions.contains_key(&missing));
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::SubscriptionPermission(SubscriptionPermission {
+            all_participants: true,
+            track_permissions: vec![],
+        }),
+        later,
+    );
+    assert!(room.participants[&sub.sid].data_subscriptions.contains_key(&missing));
+    let info = &room.participants[&publisher.sid].info;
+    let identity = info.identity.clone();
+    let mut permission = info.permission.clone();
+    permission.can_subscribe = false;
+    room.api_update_participant(
+        &identity, "", "", &Default::default(), Some(permission), later,
+    )
+    .unwrap();
+    assert!(room.participants[&sub.sid].data_subscriptions.contains_key(&missing));
     room.reconcile_missing_subscriptions(later);
     assert!(!room.participants[&sub.sid].data_subscriptions.contains_key(&missing));
 }
@@ -4780,7 +4808,7 @@ fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe
     let held = &room.participants[&subscriber.sid].data_subscriptions[&info.sid];
     assert_eq!(held.handle, None);
     assert_eq!(held.target_fps, None);
-    room.reconcile_data_subscriptions(now);
+    room.reconcile_data_subscriptions(&subscriber.sid, now);
     room.take_effects();
     room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet);
     assert!(room.take_effects().is_empty());
@@ -5108,7 +5136,7 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .handle
             .is_none()
     );
-    room.reconcile_data_subscriptions(now);
+    room.reconcile_data_subscriptions(&subscriber.sid, now);
     assert_eq!(permissions(&room.take_effects()), [false]);
     room.data_received(
         &publisher.sid,
@@ -5132,7 +5160,7 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .unwrap()
             > first
     );
-    room.reconcile_data_subscriptions(now);
+    room.reconcile_data_subscriptions(&subscriber.sid, now);
     assert_eq!(permissions(&room.take_effects()), [true]);
     room.remove_participant(&publisher.sid, DisconnectReason::ClientInitiated, true, now);
     assert!(

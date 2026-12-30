@@ -645,7 +645,10 @@ impl Room {
                 }
             }
         }
-        self.reconcile_data_subscriptions(now);
+        if let Some(p) = self.participants.get(publisher) {
+            let tracks: Vec<_> = p.info.data_tracks.iter().map(|t| t.sid.clone()).collect();
+            self.reconcile_published_data(publisher, &tracks, now);
+        }
     }
 
     /// Re-evaluate everything a participant can no longer subscribe to.

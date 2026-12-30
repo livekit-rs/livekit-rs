@@ -135,7 +135,7 @@ impl Room {
                 p.auto_subscribe_data(info.sid.clone(), now);
             }
         }
-        self.reconcile_data_subscriptions(now);
+        self.reconcile_published_data(sid, std::slice::from_ref(&info.sid), now);
     }
 
     fn valid_data_encoding(&self, encoding: Option<&DataTrackEncoding>) -> bool {
@@ -274,12 +274,16 @@ impl Room {
             .filter(|(publisher, _)| *publisher != sid)
             .flat_map(|(_, p)| p.info.data_tracks.iter().map(|t| t.sid.clone()))
             .collect();
+        let mut candidates = Vec::new();
         if let Some(p) = self.participants.get_mut(sid) {
             for track in tracks {
-                p.auto_subscribe_data(track, now);
+                p.auto_subscribe_data(track.clone(), now);
+                if p.data_subscriptions.contains_key(&track) {
+                    candidates.push((sid.clone(), track));
+                }
             }
         }
-        self.reconcile_data_subscriptions(now);
+        self.reconcile_data_routes(candidates, None, now);
     }
 
     pub(super) fn update_data_subscriptions(
@@ -343,34 +347,51 @@ impl Room {
             }
             self.signal(sid, SignalEvent::DataTrackSubscriberHandles(handles));
         }
-        self.reconcile_data_routes(requested, now);
+        self.reconcile_data_routes(requested, None, now);
     }
 
-    pub(super) fn reconcile_data_subscriptions(&mut self, now: Instant) {
-        let candidates: Vec<_> = self
-            .participants
+    pub(super) fn reconcile_data_subscriptions(&mut self, sid: &ParticipantSid, now: Instant) {
+        let Some(p) = self.participants.get(sid) else {
+            return;
+        };
+        let candidates = p
+            .data_subscriptions
             .iter()
-            .flat_map(|(subscriber, p)| {
-                p.data_subscriptions
-                    .iter()
-                    .filter(|(_, sub)| sub.keep_until.is_none())
-                    .map(|(track, _)| (subscriber.clone(), track.clone()))
-                    .collect::<Vec<_>>()
-            })
+            .filter(|(_, sub)| sub.keep_until.is_none())
+            .map(|(track, _)| (sid.clone(), track.clone()))
             .collect();
-        self.reconcile_data_routes(candidates, now);
-        self.refresh_data_demand(now);
+        self.reconcile_data_routes(candidates, None, now);
+    }
+
+    // Go notifies observers by track ID. The publisher is already known, so
+    // these events need neither a room-wide retry nor a publisher lookup.
+    pub(super) fn reconcile_published_data(
+        &mut self,
+        publisher: &ParticipantSid,
+        tracks: &[TrackSid],
+        now: Instant,
+    ) {
+        let mut candidates = Vec::new();
+        for track in tracks {
+            for (sid, p) in &self.participants {
+                if p.data_subscriptions.get(track).is_some_and(|s| s.keep_until.is_none()) {
+                    candidates.push((sid.clone(), track.clone()));
+                }
+            }
+        }
+        self.reconcile_data_routes(candidates, Some(publisher), now);
     }
 
     fn reconcile_data_routes(
         &mut self,
         candidates: Vec<(ParticipantSid, TrackSid)>,
+        source: Option<&ParticipantSid>,
         now: Instant,
     ) {
         for (subscriber, track) in candidates {
             // Resolve the track before considering the recorder exemption. A
             // pending subscription has no downtrack and must not consume a handle.
-            let publisher = self.data_publisher(&track);
+            let publisher = source.cloned().or_else(|| self.data_publisher(&track));
             // A grant change triggers a lookup before the next periodic pass.
             // Only a missing source can expire a desired subscription.
             if publisher.is_none()
