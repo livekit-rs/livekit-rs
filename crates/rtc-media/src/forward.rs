@@ -1215,6 +1215,15 @@ impl MediaEngine {
             // loss is repaired by NACK and subscriber PLI/FIR forwarding, plus the
             // down track layer-lock requester (downtrack.go:978, :2079).
             let mut want_pli = [false; 3];
+            let values = &data.ext_vals.user_values;
+            let vp8_input = values.get::<str0m::media::Vp8Forwarding>().map(|hint| {
+                crate::downtrack::Vp8FrameInput {
+                    hint: *hint,
+                    bounds: values.get::<str0m::media::Vp8Fragments>()
+                        .and_then(str0m::media::Vp8Fragments::forwarding_bounds),
+                    wire: values.get::<str0m::media::Vp8WirePicture>().copied(),
+                }
+            });
             let mut vp9_flags = [0u8; 3];
             let mut vp9_up_components = [false; 3];
             let mut vp9_picture = (0u16, 0u8);
@@ -1305,6 +1314,7 @@ impl MediaEngine {
                                     frame,
                                     data.ext_vals.user_values.get::<str0m::media::Vp8Fragments>()
                                         .map(str0m::media::Vp8Fragments::picture_bounds),
+                                    vp8_input,
                                     observed_ssrc.map(|(primary, _)| primary),
                                     source_gap,
                                     limit,
@@ -1525,18 +1535,9 @@ impl MediaEngine {
                     writer
                 };
                 // Translate before out_time consumes the source-switch flag.
-                let vp8 = data
-                    .ext_vals
-                    .user_values
-                    .get::<str0m::media::Vp8Forwarding>()
-                    .map(|hint| {
-                        let bounds = data.ext_vals.user_values
-                            .get::<str0m::media::Vp8Fragments>()
-                            .and_then(str0m::media::Vp8Fragments::forwarding_bounds);
-                        let wire = data.ext_vals.user_values
-                            .get::<str0m::media::Vp8WirePicture>().copied();
-                        d.vp8_frame_forwarding_wire(*hint, bounds, wire)
-                    });
+                let vp8 = vp8_input.map(|input| {
+                    d.vp8_frame_forwarding_wire(input.hint, input.bounds, input.wire)
+                });
                 // Same-layer and multi-spatial single-stream video already
                 // use the reference RTP clock (Go getRefLayerRTPTimestamp).
                 if resumed && is_video && (data.rid.is_none() || up.svc)

@@ -165,7 +165,43 @@ struct Vp8PictureHistory {
     last_wrap: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Vp8FrameInput {
+    pub hint: str0m::media::Vp8Forwarding,
+    pub bounds: Option<(u8, u8, u16)>,
+    pub wire: Option<str0m::media::Vp8WirePicture>,
+}
+
 impl Vp8PictureHistory {
+    // Without an initial I bit, Go keeps one subscriber unwrap history
+    // across SSRC switches. Each receiver has its own unrelated epoch.
+    fn observe_frame(
+        &mut self,
+        picture: Option<u16>,
+        first: u8,
+        last: u8,
+        wire: Option<str0m::media::Vp8WirePicture>,
+    ) -> Option<u16> {
+        let mut observe = |raw: u16, wide| {
+            let extended = self.extend(u64::from(raw));
+            self.last = Some(extended);
+            self.wide = wide;
+            extended as u16 & 0x7fff
+        };
+        if first & 0x80 == 0 && picture.is_some() {
+            observe(0, false);
+        }
+        let output = picture.map(|id| {
+            let str0m::media::Vp8WirePicture(raw, wide) =
+                wire.unwrap_or(str0m::media::Vp8WirePicture(id, id > 127));
+            observe(raw, wide)
+        });
+        if last & 0x80 == 0 || picture.is_none() {
+            observe(0, false);
+        }
+        output
+    }
+
     // The previous picture's M bit sets the wrap width. A late packet
     // from before that wrap must look up the previous extended ID.
     fn extend(&mut self, raw: u64) -> u64 {
@@ -1222,7 +1258,7 @@ impl DownTrack {
         target: u8,
         now: Instant,
     ) -> Forward {
-        self.on_vp8_frame_with_bounds(spatial, frame, None, ssrc, source_gap, target, now)
+        self.on_vp8_frame_with_bounds(spatial, frame, None, None, ssrc, source_gap, target, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1231,6 +1267,7 @@ impl DownTrack {
         spatial: i32,
         frame: str0m::format::Vp8CodecExtra,
         bounds: Option<[u64; 2]>,
+        input: Option<Vp8FrameInput>,
         ssrc: Option<u32>,
         source_gap: bool,
         target: u8,
@@ -1290,6 +1327,14 @@ impl DownTrack {
         let previous = self.vp8_previous_picture.replace(tail);
         if selected || vp8_gap_exempt(&mut self.vp8_exempt, id, source_gap) {
             return verdict;
+        }
+        // VP8.UpdateAndGet advances the unwrap state before temporal filtering.
+        // A rejected picture can set the width for the next admitted picture.
+        if !self.vp8_ids.picture.used && self.vp8_ids.picture.last.is_some()
+            && let Some(input) = input
+        {
+            let (first, last, _) = input.bounds.unwrap_or((0xf0, 0xf0, 0));
+            self.vp8_frame_wrap.observe_frame(input.hint.picture_id, first, last, input.wire);
         }
         if frame.picture_id.is_some() && previous != Some(id) {
             self.vp8_ids.picture.offset = self.vp8_ids.picture.offset.wrapping_add(1);
@@ -1473,29 +1518,10 @@ impl DownTrack {
         if ids.picture.last.is_none() {
             ids.temporal = hint.temporal.is_some() && first & 0x20 != 0;
         }
-        // Without an initial I bit, Go keeps one subscriber unwrap history
-        // across SSRC switches. Each receiver has its own unrelated epoch.
         if !ids.picture.used
             && (ids.picture.last.is_some() || first & 0x80 == 0 || hint.picture_id.is_none())
         {
-            let history = &mut self.vp8_frame_wrap;
-            let mut observe = |raw: u16, wide| {
-                let extended = history.extend(u64::from(raw));
-                history.last = Some(extended);
-                history.wide = wide;
-                extended as u16 & 0x7fff
-            };
-            if first & 0x80 == 0 && hint.picture_id.is_some() {
-                observe(0, false);
-            }
-            if let Some(id) = hint.picture_id {
-                let str0m::media::Vp8WirePicture(raw, wide) =
-                    wire.unwrap_or(str0m::media::Vp8WirePicture(id, id > 127));
-                hint.picture_id = Some(observe(raw, wide));
-            }
-            if last & 0x80 == 0 || hint.picture_id.is_none() {
-                observe(0, false);
-            }
+            hint.picture_id = self.vp8_frame_wrap.observe_frame(hint.picture_id, first, last, wire);
         }
         // The merged hint includes counters supplied only by continuations.
         // SetLast/UpdateOffsets see the first packet, while the next source
@@ -2318,6 +2344,53 @@ mod tests {
     }
 
     #[test]
+    fn vp8_filtered_frame_sets_wrap_width_before_the_next_base_picture() {
+        use str0m::media::{Vp8Forwarding, Vp8WirePicture};
+        let now = Instant::now();
+        let numbered = |id| Vp8Forwarding {
+            picture_id: Some(id),
+            ..Default::default()
+        };
+        for (wide, expected) in [(false, 127), (true, 32767)] {
+            let mut down = video(now);
+            down.current = 0;
+            down.target = 0;
+            down.vp8_forwarding(Vp8Forwarding::default());
+            down.resync = false;
+            down.vp8_forwarding(numbered(63));
+            let filtered = str0m::format::Vp8CodecExtra {
+                picture_id: Some(127),
+                tl0_picture_id: None,
+                layer_index: 1,
+                sync: false,
+                discardable: true,
+                is_keyframe: false,
+            };
+            let wire = Some(Vp8WirePicture(127, wide));
+            assert_eq!(
+                down.on_vp8_frame_with_bounds(
+                    0, filtered, None,
+                    Some(Vp8FrameInput { hint: numbered(127), bounds: None, wire }),
+                    Some(10), false, 0, now,
+                ),
+                Forward::Drop
+            );
+            let next = down.vp8_frame_forwarding_wire(
+                numbered(if wide { 0 } else { 128 }),
+                None,
+                Some(Vp8WirePicture(0, false)),
+            );
+            assert_eq!(next.picture_id, Some(expected), "{wire:?}");
+            let after = down.vp8_frame_forwarding_wire(
+                numbered(if wide { 1 } else { 129 }),
+                None,
+                Some(Vp8WirePicture(1, false)),
+            );
+            assert_eq!(after.picture_id, Some(if wide { 0 } else { 128 }));
+        }
+    }
+
+    #[test]
     fn vp8_frame_switch_uses_subscriber_epoch_when_first_id_was_absent() {
         use str0m::media::{Vp8Forwarding, Vp8WirePicture};
         let numbered = |id| Vp8Forwarding {
@@ -2557,7 +2630,7 @@ mod tests {
         };
         let sent = Forward::Send { resumed: false };
         assert_eq!(
-            down.on_vp8_frame_with_bounds(0, frame, Some([128; 2]), Some(10), true, 0, now),
+            down.on_vp8_frame_with_bounds(0, frame, Some([128; 2]), None, Some(10), true, 0, now),
             sent
         );
         frame.picture_id = Some(128);
