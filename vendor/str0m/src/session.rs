@@ -2947,7 +2947,26 @@ impl Session {
         &self.medias
     }
 
+    // Retire queued samples and repairs before an SSRC or MID can be reused.
+    // FecEgress::clear retains the SRTP rollover index for the session.
+    fn retire_fec_sender(&mut self, ssrc: Ssrc) {
+        self.fec_egress.clear(ssrc);
+        self.fec_egress.watch_reports(ssrc, false);
+        self.receiver_report_counters.retain(|report| report.ssrc != ssrc);
+    }
+
+    pub(crate) fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
+        if !self.streams.remove_stream_tx(ssrc) {
+            return false;
+        }
+        self.retire_fec_sender(ssrc);
+        true
+    }
+
     pub fn remove_media(&mut self, mid: Mid) {
+        for (ssrc, _) in self.streams.ssrcs_tx(mid) {
+            self.retire_fec_sender(ssrc);
+        }
         self.pending_media_packets.retain(|packet| packet.mid != mid);
         self.medias.retain(|media| media.mid() != mid);
         self.streams.remove_streams_by_mid(mid);

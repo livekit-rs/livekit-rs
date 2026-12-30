@@ -693,6 +693,7 @@ fn loopback(protect: bool) -> Loopback {
         let moved = decl.media.wrapping_add(1);
         for replacement in [None, Some(moved)] {
             assert!(t.rtc.direct_api().remove_stream_tx(decl.media.into()));
+            assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
             if let Some(ssrc) = replacement {
                 t.rtc.direct_api().declare_stream_tx(ssrc.into(), None, sub_mid, None);
             }
@@ -724,6 +725,15 @@ fn loopback(protect: bool) -> Loopback {
             assert!(t.rtc.fec_send_pair(decl.media.into()).is_some());
             assert_eq!(t.fec_send[&decl.media].state(), state);
         }
+        // Recreating a sender under the same SSRC without an intermediate
+        // bind must restore its repair pair, but not any queued old packets.
+        assert!(t.rtc.direct_api().remove_stream_tx(decl.media.into()));
+        t.rtc.direct_api().declare_stream_tx(decl.media.into(), None, sub_mid, None);
+        assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 0), Some(decl.media));
+        assert!(t.rtc.fec_send_pair(decl.media.into()).is_some());
+        assert_eq!(t.fec_send[&decl.media].state(), state);
+        t.rtc.direct_api().remove_media(sub_mid);
+        assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
     }
     // Unlike a temporary answer downgrade, removing the downtrack ends
     // the lifetime of its loss history and negotiated repair pair.

@@ -1042,7 +1042,14 @@ impl Transport {
         // The repair SSRC and PT can stay fixed while renegotiation changes
         // which extension bytes the encoder must zero before computing parity.
         // Preserve in-flight protection groups only for an identical mapping.
-        if let Some(flow) = self.fec_send.get_mut(&media).filter(|flow| flow.cfg() == &cfg) {
+        // A removed sender loses its repair pair even if the next sender
+        // reuses its SSRC. Never carry a partial group across that boundary.
+        let paired = self.rtc.fec_send_pair(media.into()).is_some();
+        if let Some(flow) = self.fec_send.get_mut(&media)
+            && flow.cfg() == &cfg
+            && (!flow.enabled() || paired)
+        {
+            self.rtc.watch_fec_reports(media.into(), true);
             // Reuse the sequence space, but reconcile settings that may have
             // changed while the sender was absent.
             let changed = flow.set_protection(protection);

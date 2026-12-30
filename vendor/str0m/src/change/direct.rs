@@ -517,7 +517,7 @@ impl<'a> DirectApi<'a> {
     ///
     /// Returns true if stream existed and was removed.
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
-        self.rtc.session.streams.remove_stream_tx(ssrc)
+        self.rtc.session.remove_stream_tx(ssrc)
     }
 
     /// Obtain a send stream to write RTP data directly.
