@@ -108,7 +108,8 @@ fn munge_fec_offer(offer: &str, media_mid: &str, repair_mid: &str) -> (String, u
         out.push_str(&sec[head..]);
         out.push_str(&format!("a=rtpmap:{FEC_PT} flexfec-03/90000\r\n"));
         out.push_str(&format!("a=fmtp:{FEC_PT} repair-window=10000000\r\n"));
-        out.push_str(&format!("a=rtcp-fb:{FEC_PT} transport-cc\r\n"));
+        out.push_str("a=rtcp-fb:* transport-cc\r\n");
+        out.push_str(&format!("a=rtcp-fb:{FEC_PT} nack\r\n"));
         out.push_str(&format!(
             "a=ssrc-group:FEC-FR {media_ssrc} {repair_ssrc}\r\n"
         ));
@@ -240,6 +241,14 @@ fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
             _ => None,
         })
         .expect("the server answers the publisher offer");
+    if gate {
+        let media = mid_media.to_string();
+        let sections = split_sections(&answer).1;
+        let section = sections.iter().find(|s| section_mid(s) == Some(media.as_str())).unwrap();
+        let prefix = format!("a=rtcp-fb:{FEC_PT} ");
+        let feedback: Vec<_> = section.lines().filter_map(|l| l.strip_prefix(&prefix)).collect();
+        assert_eq!(feedback, ["transport-cc"]);
+    }
     client
         .sdp_api()
         .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())

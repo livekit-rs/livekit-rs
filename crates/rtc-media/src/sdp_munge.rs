@@ -1602,7 +1602,7 @@ const FLEXFEC03_PARAMS: [(&str, &str); 1] = [("repair-window", "10000000")];
 pub(crate) struct FlexFecOffer {
     pt: String,
     fmtp: Option<String>,
-    fb: Vec<String>,
+    transport_cc_count: usize,
 }
 
 /// One `a=rtpmap` body as `(encoding name, clock rate, channel count)`.
@@ -1670,15 +1670,31 @@ fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string);
-        let fb = lines
-            .iter()
-            .filter_map(|l| l.strip_prefix(&format!("a=rtcp-fb:{pt} ")))
-            .map(str::to_string)
-            .collect();
+        // FlexFEC03CodecParameters only registers transport-cc. Pion
+        // preserves explicit duplicates but adds wildcard feedback only
+        // when the payload has no matching explicit entry.
+        let mut transport_cc_count = 0usize;
+        let mut wildcard = false;
+        for line in &lines {
+            let Some((target, feedback)) = line
+                .strip_prefix("a=rtcp-fb:")
+                .and_then(|value| value.split_once(' '))
+            else {
+                continue;
+            };
+            if feedback != "transport-cc" {
+                continue;
+            }
+            if target == pt {
+                transport_cc_count += 1;
+            } else if target == "*" {
+                wildcard = true;
+            }
+        }
         out.push(FlexFecOffer {
             pt: pt.to_string(),
             fmtp,
-            fb,
+            transport_cc_count: transport_cc_count.max(usize::from(wildcard)),
         });
     }
     out
@@ -1783,8 +1799,8 @@ pub(crate) fn negotiate_flexfec(section: &str, offer: &str) -> Option<String> {
                     out.push_str(&format!("a=fmtp:{} {}", a.pt, fmtp));
                     out.push_str(nl);
                 }
-                for fb in &a.fb {
-                    out.push_str(&format!("a=rtcp-fb:{} {}", a.pt, fb));
+                for _ in 0..a.transport_cc_count {
+                    out.push_str(&format!("a=rtcp-fb:{} transport-cc", a.pt));
                     out.push_str(nl);
                 }
             }
@@ -2125,7 +2141,27 @@ mod flexfec_answer_tests {
     }
 
     #[test]
-    fn fmtp_and_feedback_are_echoed_verbatim_or_omitted() {
+    fn repair_feedback_intersects_the_registered_codec_and_expands_wildcards() {
+        for (feedback, count) in [
+            ("* transport-cc", 1),
+            ("53 nack", 0),
+            ("53 goog-remb", 0),
+            ("96 transport-cc", 0),
+            ("53 transport-cc", 1),
+            ("53 transport-cc\r\na=rtcp-fb:* transport-cc", 1),
+            ("53 transport-cc\r\na=rtcp-fb:53 transport-cc", 2),
+        ] {
+            let offer = video_offer(&format!(
+                "a=rtpmap:53 flexfec-03/90000\r\na=rtcp-fb:{feedback}\r\n"
+            ));
+            let out = negotiate_flexfec(&answer(), &offer).unwrap();
+            let actual: Vec<_> = out.lines().filter(|l| l.starts_with("a=rtcp-fb:53 ")).collect();
+            assert_eq!(actual, vec!["a=rtcp-fb:53 transport-cc"; count], "{feedback}");
+        }
+    }
+
+    #[test]
+    fn fmtp_is_preserved_and_absent_feedback_is_omitted() {
         // Measured `flexfec-nofmtp`: no parameters of its own means no a=fmtp line at all,
         // and the registry's transport-cc feedback is never injected.
         let out = negotiate_flexfec(&answer(), &video_offer("a=rtpmap:53 flexfec-03/90000\r\n"))
