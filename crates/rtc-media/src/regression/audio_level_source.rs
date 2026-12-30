@@ -122,13 +122,15 @@ fn source_audio_rtp_first_sample_has_zero_age_and_short_windows_emit_unclipped_l
             third
         };
         let previous = observed(&mut engine, last_at);
-        // Neither duplicate nor backwards timestamps may spend the same audio
-        // duration twice or update its freshness.
+        // Equal timestamps refresh arrival without double-counting duration.
+        // Processing delay and a later reordered frame must not extend it.
         let timestamp = if interval_ms == 10 { 48_960 } else { 49_920 };
-        engine.on_media_data(tid, make_frame(4, timestamp, last_at), last_at);
-        engine.on_media_data(tid, make_frame(5, 48_000, last_at), last_at);
-        assert_eq!(observed(&mut engine, last_at), previous);
-        let stale = last_at + Duration::from_millis(2 * interval_ms);
+        let arrival = last_at + Duration::from_millis(1);
+        let processed = last_at + Duration::from_millis(2 * interval_ms);
+        engine.on_media_data(tid, make_frame(4, timestamp, arrival), processed);
+        engine.on_media_data(tid, make_frame(5, 48_000, processed), processed);
+        assert_eq!(observed(&mut engine, processed), previous);
+        let stale = arrival + Duration::from_millis(2 * interval_ms);
         assert_eq!(observed(&mut engine, stale), (0.0, false));
         engine.handle_command(MediaCommand::CloseTransport(tid), stale);
         assert!(engine.transports.is_empty());

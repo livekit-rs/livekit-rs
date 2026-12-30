@@ -7421,7 +7421,22 @@ fn audio_interval_controls_real_engine_levels_and_timer_without_minimum_clamp() 
             Duration::ZERO,
             now,
         );
+        let sid = track.sid.clone();
+        let backup = crate::uptrack::UpTrack::new(
+            track.spec.clone(),
+            track.publisher.clone(),
+            tid,
+            Mid::from("1"),
+            TrackKind::Audio,
+            "audio/red".into(),
+            vec![],
+            &engine.audio_params,
+            Duration::ZERO,
+            now,
+        );
+        let backup_ui = engine.ups.insert(backup);
         let ui = engine.ups.insert(track);
+        engine.up_by_sid.insert(sid.clone(), ui);
         engine
             .ups
             .get_mut(ui)
@@ -7429,7 +7444,7 @@ fn audio_interval_controls_real_engine_levels_and_timer_without_minimum_clamp() 
             .audio_level
             .as_mut()
             .unwrap()
-            .observe(20, interval_ms.max(1) * 1000, now);
+            .observe(20, interval_ms.max(1), now);
         // Isolate this timer from independent transport/quality/tick deadlines.
         let future = now + Duration::from_secs(10);
         engine.transports.get_mut(&tid).unwrap().next_timeout = future;
@@ -7464,6 +7479,13 @@ fn audio_interval_controls_real_engine_levels_and_timer_without_minimum_clamp() 
             );
             engine.handle_timeout(deadline);
             assert!(engine.events.iter().any(|event| matches!(event, MediaEvent::AudioLevels(levels) if levels.len() == 1 && levels[0].active)));
+            // Selecting a silent backup must immediately hide the old level.
+            engine.up_by_sid.insert(sid, backup_ui);
+            engine.events.clear();
+            engine.emit_audio_levels(deadline);
+            assert!(engine.events.iter().any(|event| matches!(event,
+                MediaEvent::AudioLevels(levels) if levels.len() == 1 && !levels[0].active
+            )));
             assert_eq!(
                 engine.next_level_at,
                 deadline + Duration::from_millis(interval_ms)

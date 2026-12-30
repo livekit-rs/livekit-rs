@@ -1198,7 +1198,9 @@ impl MediaEngine {
                 );
             }
             if !is_video {
-                up.on_audio_level(data.ext_vals.audio_level, data.time, now);
+                // Go timestamps RFC 6464 observations at ingress. Waiting in
+                // the depacketizer must not renew stale speech.
+                up.on_audio_level(data.ext_vals.audio_level, data.time, data.network_time);
             }
             let keyframe = is_video
                 && av1
@@ -3767,7 +3769,12 @@ impl MediaEngine {
 
     pub(crate) fn emit_audio_levels(&mut self, now: Instant) {
         let mut out: Vec<CoreAudioLevel> = Vec::new();
-        for (_, u) in self.ups.iter_mut() {
+        for (ui, u) in self.ups.iter_mut() {
+            // MediaTrackReceiver.GetAudioLevel reads only ActiveReceiver.
+            // Aggregate across microphones, not alternate codecs of one track.
+            if self.up_by_sid.get(&u.sid) != Some(&ui) {
+                continue;
+            }
             let Some(al) = u.audio_level.as_mut() else {
                 continue;
             };
