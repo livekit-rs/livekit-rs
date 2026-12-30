@@ -1018,6 +1018,7 @@ impl DownTrack {
     /// Stop forwarding (mute/pause/disable); the next frame needs a resync.
     pub(crate) fn stop_forwarding(&mut self) {
         self.one_dd.resync();
+        self.vp8_rebased = false;
         self.start_layers = [false; 3];
         self.overshoot_locked = false;
         self.current = INVALID_SPATIAL;
@@ -1062,13 +1063,22 @@ impl DownTrack {
                 self.seq_source = Some((key, end));
                 true
             }
-            _ if forwarded => {
+            // Go updates the RTP munger before temporal filtering. A
+            // rejected first picture on the new SSRC still establishes
+            // its sequence space, without consuming an outgoing slot.
+            _ if forwarded || (self.seq_source.is_none() && self.vp8_rebased) => {
                 self.seq_source = Some((key, end));
                 self.pending_seq_gap = 0;
                 false
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn vp8_source_gap(&self, rid: Option<str0m::media::Rid>, pt: Pt, start: u64) -> bool {
+        self.seq_source.is_some_and(|(source, last)| {
+            source == (rid, pt) && (2..=32768).contains(&start.saturating_sub(last))
+        })
     }
 
     fn descriptor_temporal(&self, up: &UpTrack) -> Option<u8> {
@@ -1309,7 +1319,9 @@ impl DownTrack {
             self.seq_source = None;
             self.pending_seq_gap = 0;
         }
-        let source_gap = source_gap && !self.resync;
+        // The RTP clock waits for a forwarded frame. Once the codec
+        // switched, loss on that same source already exempts a picture.
+        let source_gap = source_gap && (!self.resync || self.vp8_rebased);
         if self.current != before {
             self.one_dd.temporal = frame.layer_index;
         }
@@ -2480,7 +2492,13 @@ mod tests {
     }
 
     #[test]
-    fn vp8_ssrc_restart_filters_before_the_first_base_frame() {
+    fn vp8_ssrc_restart_preserves_loss_after_filtered_pictures() {
+        for last_tid in [0, 2] {
+            check_vp8_restart_gap(last_tid);
+        }
+    }
+
+    fn check_vp8_restart_gap(last_tid: u8) {
         use str0m::media::Vp8Forwarding;
         let now = Instant::now();
         let mut down = video(now);
@@ -2496,7 +2514,8 @@ mod tests {
         };
         down.vp8_forwarding(hint(10, 254, 30, 0));
         down.resync = false;
-        for (id, tid) in [(70, 2), (71, 1), (73, 0)] {
+        let pt = Pt::new_with_value(96);
+        for (id, tid) in [(70, 2), (71, 1), (73, last_tid)] {
             let frame = str0m::format::Vp8CodecExtra {
                 picture_id: Some(id),
                 tl0_picture_id: None,
@@ -2505,15 +2524,18 @@ mod tests {
                 discardable: tid != 0,
                 is_keyframe: false,
             };
-            let input = if tid == 0 { hint(73, 9, 6, tid) } else { hint(id as u16, 8, 5, tid) };
+            let input = if id == 73 { hint(73, 9, 6, tid) } else { hint(id as u16, 8, 5, tid) };
             let verdict = down.on_vp8_frame_with_bounds(
                 0, frame, None, Some(Vp8FrameInput { hint: input, bounds: None, wire: None }),
-                Some(2), id == 73, 0, now,
+                Some(2), down.vp8_source_gap(None, pt, id), 0, now,
             );
-            if tid != 0 {
+            down.observe_source_seq(None, pt, id, id, verdict != Forward::Drop, false);
+            if id != 73 {
                 assert_eq!(verdict, Forward::Drop);
             } else {
+                // Loss after the switch exempts even a high temporal layer.
                 assert_ne!(verdict, Forward::Drop);
+                assert_eq!(down.pending_seq_gap, 1);
                 let out = down.vp8_forwarding(input);
                 // Two rejected pictures collapse, the missing picture 72 does not.
                 assert_eq!((out.picture_id, out.tl0, out.key_index), (Some(12), Some(0), Some(0)));

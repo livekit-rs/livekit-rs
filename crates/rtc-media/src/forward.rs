@@ -1305,10 +1305,7 @@ impl MediaEngine {
                                 data.codec_extra
                             {
                                 let limit = d.forwarded_temporal_limit(up);
-                                let source_gap = d.seq_source.is_some_and(|(source, last)| {
-                                    let delta = (**data.seq_range.start()).saturating_sub(last);
-                                    source == (data.rid, data.pt) && (2..=32768).contains(&delta)
-                                });
+                                let source_gap = d.vp8_source_gap(data.rid, data.pt, **data.seq_range.start());
                                 d.on_vp8_frame_with_bounds(
                                     spatial,
                                     frame,
