@@ -123,6 +123,8 @@ pub(crate) struct Subscription {
     /// Unresolved explicit intent clock, preserved across resolver retries.
     pub desired_since: Option<Instant>,
     pub prepared: bool,
+    /// Synchronous setup skips Go's markSubscribedTo at downtrack creation.
+    pub synchronous_setup: bool,
     pub pace_delays: Option<Vec<Duration>>,
     /// Media layer created the down track.
     pub requested: bool,

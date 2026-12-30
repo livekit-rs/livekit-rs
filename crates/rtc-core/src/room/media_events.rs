@@ -118,9 +118,13 @@ impl Room {
                 subscriber,
                 track_sid,
             } => {
+                let first_publisher = self.track_owner.get(&track_sid).filter(|publisher| {
+                    !self.subscribes_to_participant(&subscriber, publisher)
+                }).cloned();
                 if let Some(sub) = self
                     .participants
                     .get_mut(&subscriber)
+                    .filter(|p| p.info.permission.can_subscribe)
                     .and_then(|p| p.subscriptions.get_mut(&track_sid))
                     && sub.requested
                 {
@@ -131,6 +135,9 @@ impl Room {
                         (&self.subscribe_pacer, sub.pace_delays.take())
                     {
                         pacer.record(delays);
+                    }
+                    if !sub.synchronous_setup && let Some(publisher) = first_publisher {
+                        self.subscribe_probe(&subscriber, &publisher);
                     }
                 }
             }

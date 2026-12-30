@@ -328,6 +328,7 @@ impl Room {
             } else {
                 None
             };
+            sub.synchronous_setup = synchronous;
             sub.requested = true;
             sub.desired_since.get_or_insert(now);
         }

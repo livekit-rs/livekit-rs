@@ -536,13 +536,8 @@ impl Room {
         }
     }
 
-    /// `subscriber` holds a bound down track or a data handle for a track of `publisher`.
-    ///
-    /// Go reads the `subscribedTo` map that `markSubscribedTo` fills when a down track is created
-    /// and `unmarkSubscribedTo` empties when it closes (`subscriptionmanager.go:426-439`), so an
-    /// intent that never bound -- a requested track whose bind failed, or one left requested after
-    /// a permission revocation -- neither scopes a speaker list nor a quality fan-out. Media and
-    /// data share the one map (`:1056, 1290`).
+    /// Go marks asynchronous media at AddSubscriber success, before RTP binding.
+    /// A pending request alone does not count. Data handles share the publisher set.
     pub(super) fn subscribes_to_participant(
         &self,
         subscriber: &ParticipantSid,
@@ -553,7 +548,10 @@ impl Room {
         };
         s.subscriptions
             .iter()
-            .any(|(track, sub)| sub.bound && self.track_owner.get(track) == Some(publisher))
+            .any(|(track, sub)| {
+                (sub.bound || (sub.prepared && !sub.synchronous_setup))
+                    && self.track_owner.get(track) == Some(publisher)
+            })
             || s.data_subscriptions.iter().any(|(track, sub)| {
                 sub.handle.is_some() && self.data_publisher(track).as_ref() == Some(publisher)
             })
@@ -567,7 +565,7 @@ impl Room {
             .map(|(sid, _)| sid.clone())
     }
 
-    /// Go's second quality producer: the first time a participant becomes bound to a publisher, the
+    /// Go's second quality producer: the first time a participant subscribes to a publisher, the
     /// room probes that publisher and sends the subscriber a single-entry frame
     /// (`room.go:1369-1392`, reached from `markSubscribedTo`, which only fires when the publisher's
     /// entry in `subscribedTo` is newly created -- `subscriptionmanager.go:1361-1377`).

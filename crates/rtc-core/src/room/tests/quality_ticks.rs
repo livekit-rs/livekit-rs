@@ -576,3 +576,41 @@ fn a_data_handle_is_a_first_subscription_to_its_publisher() {
     assert_eq!(room.lifecycle_counters().quality.rating_count, base + 1);
     assert!(quality_frames(&effects, &watcher.sid).is_empty());
 }
+
+#[test]
+fn async_subscription_probes_once_before_binding() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 1, true);
+    let subscriber = activate(&mut room, viewer("viewer"), now);
+    let track = &tracks[0];
+    room.take_effects();
+    room.handle_request(
+        &subscriber.sid,
+        subscriber.generation,
+        SessionRequest::Subscription {
+            track_sids: vec![track.clone()],
+            subscribe: true,
+        },
+        now,
+    );
+    room.handle_media_event(
+        MediaEvent::SubscriptionPrepared {
+            subscriber: subscriber.sid.clone(),
+            track_sid: track.clone(),
+        },
+        now,
+    );
+    assert_eq!(
+        ratings_of(&room.take_effects(), &subscriber.sid, &publisher.sid),
+        vec![ConnectionQuality::Excellent],
+    );
+    room.handle_media_event(
+        MediaEvent::SubscriptionBound {
+            subscriber: subscriber.sid.clone(),
+            track_sid: track.clone(),
+            mid: "down".into(),
+        },
+        now,
+    );
+    assert!(ratings_of(&room.take_effects(), &subscriber.sid, &publisher.sid).is_empty());
+}
