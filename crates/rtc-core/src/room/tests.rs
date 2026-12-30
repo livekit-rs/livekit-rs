@@ -8666,6 +8666,20 @@ fn check_backup_codec_announcement(
     backup_first: Option<bool>,
     media_before_update: bool,
 ) {
+    check_codec_binding(announced_mime, backup_first, media_before_update, "backup-cid");
+}
+
+#[test]
+fn browser_assigned_backup_id_before_primary_uses_declared_codec_priority() {
+    check_codec_binding("video/VP8", Some(true), true, "browser-backup");
+}
+
+fn check_codec_binding(
+    announced_mime: &str,
+    backup_first: Option<bool>,
+    media_before_update: bool,
+    backup_id: &str,
+) {
     let now = Instant::now();
     let mut policy = test_policy();
     policy.enabled_codecs.push(CodecSpec {
@@ -8728,7 +8742,7 @@ fn check_backup_codec_announcement(
     if let Some(reverse) = backup_first {
         let mut sections = [
             ("0", "browser-primary", "video/vp9"),
-            ("1", "backup-cid", "video/vp8"),
+            ("1", backup_id, "video/vp8"),
         ];
         if reverse {
             sections.reverse();

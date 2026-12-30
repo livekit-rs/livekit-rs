@@ -649,11 +649,14 @@ impl Room {
         if !media.mime_type.is_empty() {
             info.mime_type = media.mime_type.clone();
         }
-        let codec_index = info
-            .codecs
-            .iter()
-            .position(|codec| {
-                codec.cid == media.msid_track_id || codec.sdp_cid == media.msid_track_id
+        // A browser-generated stream ID can arrive before the SDP alias.
+        // Match the declared codec priority before assigning the new alias.
+        let codec_index = track_codec_index(&info, &media.msid_track_id)
+            .or_else(|| {
+                info.codecs.iter().position(|codec| {
+                    !media.mime_type.is_empty()
+                        && codec.mime_type.eq_ignore_ascii_case(&media.mime_type)
+                })
             })
             .unwrap_or(0);
         if codec_index == 0 {
