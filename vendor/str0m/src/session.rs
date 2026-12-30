@@ -976,6 +976,20 @@ impl Session {
         }
     }
 
+    // Reconcile at negotiation time. Waiting for the next RTCP tick lets a
+    // layer withdrawn and restored between polls inherit old requests.
+    pub(crate) fn discard_withdrawn_feedback(&mut self, mid: Mid) {
+        let Some(media) = self.medias.iter().find(|m| m.mid() == mid) else {
+            return;
+        };
+        for stream in self.streams.streams_rx_by_mid(mid) {
+            if !media.accepts_receive_source(*stream.ssrc(), stream.rid()) {
+                stream.discard_receiver_requests();
+                Self::discard_source_feedback(&mut self.feedback_tx, stream.ssrc());
+            }
+        }
+    }
+
     fn discard_source_feedback(feedback: &mut VecDeque<Rtcp>, old: Ssrc) {
         feedback.retain_mut(|packet| match packet {
             Rtcp::ReceiverReport(rr) if rr.reports.iter().any(|r| r.ssrc == old) => {
@@ -5704,6 +5718,78 @@ mod tests {
         assert!(reports(&mut session, 5200).is_empty());
         receive(&mut session, 101, 6, 6200);
         assert_eq!(reports(&mut session, 6200), [101]);
+    }
+
+    #[test]
+    fn publisher_feedback_prunes_withdrawn_ssrc_before_srtcp_even_if_restored() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut rtc = crate::Rtc::new(now);
+        let mid = Mid::from("v");
+        rtc.session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, true));
+        rtc.session.streams.publisher_nack = true;
+        rtc.session.add_media(Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        ));
+        rtc.direct_api().set_depayload_sources(mid, &[101, 102]);
+        for id in [101u32, 102] {
+            let stream = rtc.session.streams.expect_stream_rx(
+                id.into(), None, MidRid(mid, None), false,
+            );
+            stream.ensure_media_register(false);
+            for seq in [100u64, 102] {
+                stream.update_register(
+                    now, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+                );
+            }
+            stream.request_keyframe(KeyframeRequestKind::Pli);
+        }
+        rtc.session.handle_timeout(now).unwrap();
+        assert_eq!(rtc.session.feedback_tx.len(), 2);
+        for id in [101u32, 102] {
+            rtc.session.streams.stream_rx(&id.into()).unwrap().request_remb(Bitrate::bps(100_000));
+        }
+        // Both changes land before the next poll. Checking only at send time
+        // would incorrectly deliver requests from the withdrawn source.
+        rtc.direct_api().set_depayload_sources(mid, &[102]);
+        rtc.direct_api().set_depayload_sources(mid, &[101, 102]);
+        let due = now + Duration::from_millis(25);
+        rtc.session.handle_timeout(due).unwrap();
+        let wire = rtc.session.poll_feedback(due).unwrap();
+        let mut packets = VecDeque::new();
+        Rtcp::read_packet(&peer.unprotect_rtcp(&wire).unwrap(), &mut packets);
+        let mut targets = Vec::new();
+        for packet in packets {
+            match packet {
+                Rtcp::Nack(n) => targets.push(("nack", *n.ssrc)),
+                Rtcp::Pli(p) => targets.push(("pli", *p.ssrc)),
+                Rtcp::Remb(r) => targets.extend(r.ssrcs.into_iter().map(|id| ("remb", id))),
+                _ => {}
+            }
+        }
+        targets.sort_unstable();
+        assert_eq!(targets, [("nack", 102), ("pli", 102), ("remb", 102)]);
+
+        // A jump during withdrawal is not loss. A new gap after resuming is.
+        let restored = rtc.session.streams.stream_rx(&101.into()).unwrap();
+        for seq in [200u64, 202] {
+            restored.update_register(
+                due, &RtpHeader::default(), crate::rtp_::Frequency::NINETY_KHZ, false, seq.into(),
+            );
+        }
+        let next = due + Duration::from_millis(25);
+        rtc.session.handle_timeout(next).unwrap();
+        let mut missing = Vec::new();
+        for packet in &rtc.session.feedback_tx {
+            if let Rtcp::Nack(n) = packet && *n.ssrc == 101 {
+                missing.extend(n.reports.iter().map(|r| (r.pid, r.blp)));
+            }
+        }
+        assert_eq!(missing, [(201, 0)]);
     }
 
     #[test]

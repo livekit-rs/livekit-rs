@@ -1325,6 +1325,15 @@ impl StreamRx {
         if self.publisher_nack.is_some() { self.ssrc } else { local }
     }
 
+    pub(crate) fn discard_receiver_requests(&mut self) {
+        self.pending_request_keyframe = None;
+        self.pending_request_remb = None;
+        self.last_report_arrival = None;
+        if let Some(queue) = &mut self.publisher_nack {
+            queue.clear_gaps();
+        }
+    }
+
     pub(crate) fn flush_receiver_requests(
         &mut self,
         sender_ssrc: Ssrc,
@@ -1664,7 +1673,6 @@ impl StreamRx {
     }
 
     pub(crate) fn reset_buffers(&mut self, max_seq_lookup: impl Fn(Ssrc) -> Option<SeqNo>) {
-        self.last_report_arrival = None;
         if let Some(r) = &mut self.register {
             r.clear(max_seq_lookup(self.ssrc));
         }
@@ -1677,7 +1685,7 @@ impl StreamRx {
         {
             r.clear(max_seq_lookup(old.0));
         }
-        self.pending_request_keyframe = None;
+        self.discard_receiver_requests();
     }
 
     #[must_use]

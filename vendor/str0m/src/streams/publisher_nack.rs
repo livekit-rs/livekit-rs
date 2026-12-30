@@ -83,6 +83,13 @@ impl Queue {
         None
     }
 
+    // A withdrawn layer has no recoverable gaps across its absence.
+    // Keep the measured RTT and XR watermark on the retained transport.
+    pub fn clear_gaps(&mut self) {
+        self.missing.clear();
+        self.highest = None;
+    }
+
     pub fn restart_source(&mut self) {
         // Go recreates the NACK queue, but lastRR belongs to the RTCP
         // reader, which survives a detected restart on the same SSRC.
