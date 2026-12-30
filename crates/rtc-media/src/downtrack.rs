@@ -151,6 +151,7 @@ fn vp8_gap_exempt(history: &mut std::collections::VecDeque<u64>, id: u64, gap: b
 
 #[derive(Default)]
 struct Vp8DdHistory {
+    source_pending: bool,
     last: Option<u64>,
     wide: bool,
     total_wrap: u64,
@@ -1290,7 +1291,16 @@ impl DownTrack {
 
     pub(crate) fn start_vp8_dd(&mut self, ssrc: u32) {
         self.vp8_source_ssrc = Some(ssrc);
-        self.reset_vp8_dd();
+        if self.vp8_ids.picture.used {
+            self.reset_vp8_dd();
+        } else {
+            // Go UpdateOffsets resets the unwrap state only if SetLast
+            // saw PictureID. Loss and filtering caches are source-local.
+            self.vp8_dd.source_pending = true;
+            self.vp8_dd.missing.clear();
+            self.vp8_dd.dropped.clear();
+            self.vp8_exempt.clear();
+        }
     }
 
     fn reset_vp8_dd(&mut self) {
@@ -1315,9 +1325,10 @@ impl DownTrack {
         let raw = u64::from(header.picture_id().unwrap_or_default());
         let history = &mut self.vp8_dd;
         let wide = has_picture && payload[2] & 0x80 != 0;
-        let restart = history.last.is_none();
+        let restart = history.source_pending || history.last.is_none();
         let last = history.last.unwrap_or(raw);
         let id = history.extend(raw);
+        let picture_changed = history.last != Some(id);
         let ids = &mut self.vp8_ids;
         let temporal = payload[0] & 0x80 != 0 && payload[1] & 0x20 != 0;
         // Go SetLast fixes the blank-frame descriptor on the first source.
@@ -1336,6 +1347,7 @@ impl DownTrack {
                 ids.base.start_source(header.tl0_pic_idx().map(u16::from));
                 ids.key.start_source(header.key_idx().map(u16::from));
             }
+            history.source_pending = false;
             history.last = Some(id);
             history.wide = wide;
             if gap && !restart {
@@ -1360,7 +1372,7 @@ impl DownTrack {
                 }
             }
             if !admitted && !vp8_gap_exempt(&mut self.vp8_exempt, id, gap && !restart) {
-                if has_picture && (restart || id != last) {
+                if has_picture && picture_changed {
                     if !history.dropped.contains(&id) {
                         if history.dropped.len() == 20 {
                             history.dropped.pop_front();
@@ -1371,8 +1383,10 @@ impl DownTrack {
                 }
                 return None;
             }
-            ids.picture
-                .translate(has_picture.then_some(id as u16), 0x7fff, false)
+            // An omitted PictureID is zero in the current wrap epoch.
+            // Keep that extended value for the next source or blank frame,
+            // while the original I bit still controls wire presence.
+            ids.picture.translate(Some(id as u16), 0x7fff, false)
         };
         let translate = |counter: &mut Vp8Counter, value: Option<u8>, mask: u8| {
             if late {
@@ -2324,6 +2338,38 @@ mod tests {
             if gap {
                 assert!(send(&mut down, 70, 8, 0x85, false, true).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn vp8_dd_implicit_picture_keeps_wrap_epoch_for_next_source() {
+        let send = |down: &mut DownTrack, bytes: &[u8]| {
+            let header = str0m::rtp::Vp8Descriptor::parse(bytes).unwrap();
+            down.vp8_dd_payload(&bytes.into(), &header, None, true, false, false)
+                .unwrap()
+        };
+        // Go SetLast fixes whether UpdateOffsets will rebase PictureID.
+        // Exercise both orders with and without a seven-bit wrap.
+        for (initial_id, last, expected) in [
+            (true, 63, 1),
+            (true, 127, 129),
+            (false, 63, 9),
+            (false, 127, 137),
+        ] {
+            let mut down = video(Instant::now());
+            down.start_vp8_dd(1);
+            let numbered = [0x90, 0x80, last, 1];
+            if initial_id {
+                send(&mut down, &numbered);
+            }
+            assert_eq!(&*send(&mut down, &[0x10, 1]), &[0x10, 1]);
+            if !initial_id {
+                send(&mut down, &numbered);
+            }
+            down.start_vp8_dd(2);
+            let next = send(&mut down, &[0x90, 0x80, 9, 1]);
+            let header = str0m::rtp::Vp8Descriptor::parse(&next).unwrap();
+            assert_eq!(header.picture_id(), Some(expected));
         }
     }
 
