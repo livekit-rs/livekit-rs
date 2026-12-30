@@ -183,31 +183,30 @@ pub(crate) struct OutDescriptor {
 }
 #[derive(Debug)]
 pub(crate) struct Serializer;
+impl Serializer {
+    fn outgoing(values: &ExtensionValues) -> Option<(&[u8], Option<u8>)> {
+        if let Some(raw) = values.user_values.get::<OutPacketDescriptor>() {
+            return Some((&raw.0, None));
+        }
+        let value = values.user_values.get::<OutDescriptor>()?;
+        let position = values.user_values.get::<FramePacketization>()?;
+        let bytes = if position.first { &value.first } else { &value.following };
+        let flags = (u8::from(position.first) << 7) | (u8::from(position.last) << 6);
+        Some((bytes, Some(flags)))
+    }
+}
 impl ExtensionSerializer for Serializer {
     fn write_to(&self, out: &mut [u8], values: &ExtensionValues) -> usize {
-        if let Some(raw) = values.user_values.get::<OutPacketDescriptor>() {
-            if out.len() < raw.0.len() {
-                return 0;
-            }
-            out[..raw.0.len()].copy_from_slice(&raw.0);
-            return raw.0.len();
-        }
-        let Some(value) = values.user_values.get::<OutDescriptor>() else {
+        let Some((bytes, flags)) = Self::outgoing(values) else {
             return 0;
         };
-        let Some(position) = values.user_values.get::<FramePacketization>() else {
-            return 0;
-        };
-        let bytes = if position.first {
-            &value.first
-        } else {
-            &value.following
-        };
-        if out.len() < bytes.len() {
+        if bytes.is_empty() || out.len() < bytes.len() {
             return 0;
         }
         out[..bytes.len()].copy_from_slice(bytes);
-        out[0] = (out[0] & 63) | (u8::from(position.first) << 7) | (u8::from(position.last) << 6);
+        if let Some(flags) = flags {
+            out[0] = (out[0] & 63) | flags;
+        }
         bytes.len()
     }
     fn parse_value(&self, input: &[u8], values: &mut ExtensionValues) -> bool {
@@ -222,8 +221,10 @@ impl ExtensionSerializer for Serializer {
     fn is_audio(&self) -> bool {
         false
     }
-    fn requires_two_byte_form(&self, _: &ExtensionValues) -> bool {
-        true
+    fn requires_two_byte_form(&self, values: &ExtensionValues) -> bool {
+        // Pion selects the extension profile per packet. Negotiating DD
+        // alone must not enlarge AST-only padding or short continuations.
+        Self::outgoing(values).is_some_and(|(bytes, _)| bytes.len() > 16)
     }
 }
 
@@ -918,6 +919,24 @@ mod tests {
             "keyframe resets reference history"
         );
     }
+    #[test]
+    fn descriptor_profile_tracks_the_bytes_on_each_packet() {
+        let mut values = ExtensionValues::default();
+        assert!(!Serializer.requires_two_byte_form(&values));
+        values.user_values.set(OutDescriptor {
+            first: vec![0; 17].into(),
+            following: vec![0; 3].into(),
+        });
+        for first in [true, false] {
+            values.user_values.set(FramePacketization { first, last: !first });
+            assert_eq!(Serializer.requires_two_byte_form(&values), first);
+        }
+        for len in [16, 17, 255] {
+            values.user_values.set(OutPacketDescriptor(vec![0; len].into()));
+            assert_eq!(Serializer.requires_two_byte_form(&values), len > 16);
+        }
+    }
+
     #[test]
     fn output_descriptor_flags_follow_actual_packetization_and_structure_only_first_packet() {
         let (picture, data) = picture(10, true, None);

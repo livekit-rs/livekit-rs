@@ -12633,6 +12633,22 @@ fn three_layer_srtp_quality_and_padding(
     source_restart: bool,
     primary_padding: bool,
 ) {
+    run_quality_and_padding(codec, independent_padding, reference_sr, source_restart, primary_padding, true);
+}
+
+#[test]
+fn receiver_estimate_padding_uses_compact_send_time_with_dd_negotiated() {
+    run_quality_and_padding(str0m::format::Codec::Vp8, true, false, false, false, false);
+}
+
+fn run_quality_and_padding(
+    codec: str0m::format::Codec,
+    independent_padding: bool,
+    reference_sr: bool,
+    source_restart: bool,
+    primary_padding: bool,
+    interceptor: bool,
+) {
     use crate::net::Datagram;
     use rtc_core::media_api::{DownTrackSpec, MediaCommand, PublishedTrackSpec};
     use rtc_core::model::{TrackKind, TrackSettings, TrackSource, VideoLayer, VideoQuality};
@@ -12681,7 +12697,7 @@ fn three_layer_srtp_quality_and_padding(
             .cfg
             .rtc
             .congestion_control
-            .use_send_side_bwe_interceptor = true;
+            .use_send_side_bwe_interceptor = interceptor;
     }
     if independent_padding {
         // Fixed mediaengine only registers VP8 repair when video/rtx is enabled.
@@ -12802,6 +12818,7 @@ fn three_layer_srtp_quality_and_padding(
         start,
     );
     let mut subscriber = Rtc::builder()
+        .set_extension(13, str0m::rtp::Extension::with_serializer(crate::av1::URI, crate::av1::Serializer))
         .set_crypto_provider(rtc_crypto::provider().into())
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         .enable_raw_packets(true)
@@ -13098,6 +13115,13 @@ fn three_layer_srtp_quality_and_padding(
                 .unwrap()
                 .flush_receiver_restart_history();
         }
+        // Direct requests bypass the allocator, which normally wakes the
+        // transport. Do not depend on an unrelated feedback timer to send.
+        if independent_padding && matches!(tick, 1700 | 1710 | 1721 | 1750 | 1770)
+            && !engine.dirty.contains(&sub_tid)
+        {
+            engine.dirty.push(sub_tid);
+        }
         if independent_padding && !primary_padding && tick == 1799 {
             let rtc = &mut engine.transports.get_mut(&sub_tid).unwrap().rtc;
             let burst = rtc.direct_api().padding_status().unwrap();
@@ -13345,6 +13369,9 @@ fn three_layer_srtp_quality_and_padding(
                         header += 4 + 4 * usize::from(words);
                     }
                     assert_eq!(bytes.len() - auth_tag - header, 255);
+                    // Negotiating DD must not inflate a timing-only padding packet.
+                    assert_eq!(&bytes[12..14], &[0xbe, 0xde]);
+                    assert_eq!(header, 20);
                 }
                 wire_padding.0 += (bytes.len() - auth_tag) as u64;
                 wire_padding.1 += 1;
