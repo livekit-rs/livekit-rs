@@ -279,10 +279,37 @@ pub(crate) struct Participant {
     pub fallback: crate::transport_fallback::TransportFallback,
     pub candidate_protocol: crate::transport_fallback::IcePreference,
     pub media_rtt: super::media_rtt::MediaRtt,
+    pub track_scores: HashMap<crate::media_api::QualityTrack, (ConnectionQuality, f32)>,
     pub last_probe: Option<QualityProbe>,
 }
 
 impl Participant {
+    /// GetConnectionQuality selects the worst rating, then the lowest MOS
+    /// within that rating. LOST is worse than POOR despite its wire number.
+    pub(super) fn current_quality(&self) -> QualityProbe {
+        use ConnectionQuality::*;
+        let rank = |rating| match rating {
+            Lost => 0,
+            Poor => 1,
+            Good => 2,
+            Excellent => 3,
+        };
+        let mut raw = Excellent;
+        let mut score = QualityStats::MAX_MOS;
+        for &(rating, mos) in self.track_scores.values() {
+            if rank(rating) < rank(raw) || (rating == raw && mos < score) {
+                raw = rating;
+                score = mos;
+            }
+        }
+        let quality = if raw == Lost && !self.capabilities.connection_quality_lost {
+            Poor
+        } else {
+            raw
+        };
+        QualityProbe { raw, quality, score }
+    }
+
     /// Go limits.MaxSubscriptionEntries includes settings-only and unresolved entries.
     pub(super) fn can_create_subscription(&self, track: &TrackSid) -> bool {
         const MAX_SUBSCRIPTION_ENTRIES: usize = 4096;

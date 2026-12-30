@@ -3712,10 +3712,18 @@ impl MediaEngine {
     }
 
     pub(crate) fn emit_quality(&mut self, now: Instant) {
-        let mut per: Vec<(ParticipantSid, f64)> = Vec::new();
-        let mut merge = |p: &ParticipantSid, s: f64| match per.iter_mut().find(|(q, _)| q == p) {
-            Some(e) => e.1 = e.1.min(s),
-            None => per.push((p.clone(), s)),
+        use rtc_core::media_api::QualityTrack;
+
+        // Keep the direction and SID so the room can exclude a retired
+        // track from a subscription probe between two scoring windows.
+        let mut samples = Vec::new();
+        let mut record = |participant: &ParticipantSid, track, score| {
+            samples.push(QualitySample {
+                participant: participant.clone(),
+                track,
+                quality: quality::quality_of(score),
+                score: quality::mos(score),
+            });
         };
         let Self {
             ups,
@@ -3728,27 +3736,20 @@ impl MediaEngine {
                 continue;
             }
             let s = u.scorer.update(now);
-            merge(&u.publisher, s);
+            record(&u.publisher, QualityTrack::Published(u.sid.clone()), s);
         }
         for (_, d) in downs.iter_mut() {
             if !d.negotiated {
                 continue;
             }
             let s = d.scorer.update(now);
-            merge(&d.spec.subscriber, s);
+            record(
+                &d.spec.subscriber,
+                QualityTrack::Subscribed(d.spec.track_sid.clone()),
+                s,
+            );
         }
-        // Go's worker probes every ACTIVE participant on every tick, including one whose
-        // published and subscribed sets are both empty (`room.go:1800-1807`), so an empty
-        // `per` is a tick with no scores rather than a skipped tick. The room fills in the
-        // fold's starting pair for the participants it has no score for.
-        let samples = per
-            .into_iter()
-            .map(|(participant, score)| QualitySample {
-                participant,
-                quality: quality::quality_of(score),
-                score: quality::mos(score),
-            })
-            .collect();
+        // An empty window still probes all active participants.
         self.events.push(MediaEvent::Quality(samples));
     }
 

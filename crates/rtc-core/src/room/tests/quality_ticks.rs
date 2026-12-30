@@ -8,7 +8,7 @@
 //! told `excellent` by Go but never received a quality frame here.
 
 use super::*;
-use crate::media_api::QualitySample;
+use crate::media_api::{QualitySample, QualityTrack};
 
 /// The media layer's tick for a room where nobody has a scored track yet: Go's worker still probes.
 fn probe(room: &mut Room, samples: Vec<QualitySample>, now: Instant) -> Vec<Effect> {
@@ -143,12 +143,11 @@ fn only_active_participants_are_probed() {
 #[test]
 fn the_recorded_rating_is_raw_lost_while_the_pushed_one_is_downgraded() {
     let (mut room, now) = room();
-    let mut legacy = params("legacy", 9, true);
-    legacy.capabilities.connection_quality_lost = false;
-    let carol = activate(&mut room, legacy, now);
+    let (carol, tracks) = microphone_publisher(&mut room, now, "legacy", 1, false);
     let effects = probe(
         &mut room,
         vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
             participant: carol.sid.clone(),
             quality: ConnectionQuality::Lost,
             score: 1.0,
@@ -369,6 +368,7 @@ fn the_first_bound_subscription_probes_the_publisher_once() {
     probe(
         &mut room,
         vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
             participant: publisher.sid.clone(),
             quality: ConnectionQuality::Poor,
             score: 1.0,
@@ -413,6 +413,7 @@ fn a_legacy_subscriber_still_gets_the_subscribe_probe_but_not_the_ticks() {
     probe(
         &mut room,
         vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
             participant: publisher.sid.clone(),
             quality: ConnectionQuality::Poor,
             score: 3.25,
@@ -442,6 +443,7 @@ fn a_legacy_publishers_lost_rating_reaches_its_subscribers_as_poor() {
     let effects = probe(
         &mut room,
         vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
             participant: publisher.sid.clone(),
             quality: ConnectionQuality::Lost,
             score: 2.4,
@@ -497,6 +499,7 @@ fn an_unbound_request_scopes_no_quality_entry() {
 
     let sample = || {
         vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
             participant: publisher.sid.clone(),
             quality: ConnectionQuality::Poor,
             score: 1.0,
@@ -525,6 +528,7 @@ fn an_unbound_request_scopes_no_quality_entry() {
     let effects = probe(
         &mut room,
         vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
             participant: publisher.sid.clone(),
             quality: ConnectionQuality::Good,
             score: 3.25,
@@ -696,6 +700,7 @@ fn fanout_order_uses_raw_audio_levels_and_puts_own_quality_first() {
     }
     room.take_effects();
     let effects = probe(&mut room, vec![QualitySample {
+        track: QualityTrack::Published(tracks[0].clone()),
         participant: publisher.sid.clone(),
         quality: ConnectionQuality::Poor,
         score: 2.0,
@@ -745,4 +750,68 @@ fn last_microphone_removal_clears_speech_even_without_another_audio_tick() {
     ));
     room.handle_audio_levels(vec![sample()]);
     assert!(!room.speakers.contains_key(&publisher.sid));
+}
+
+#[test]
+fn subscription_quality_excludes_retired_tracks_before_the_next_tick() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 2, true);
+    let viewer = activate(&mut room, viewer("observer"), now);
+    probe(
+        &mut room,
+        vec![QualitySample {
+            track: QualityTrack::Published(tracks[0].clone()),
+            participant: publisher.sid.clone(),
+            quality: ConnectionQuality::Poor,
+            score: 1.5,
+        }, QualitySample {
+            track: QualityTrack::Published(tracks[1].clone()),
+            participant: publisher.sid.clone(),
+            quality: ConnectionQuality::Good,
+            score: 3.25,
+        }],
+        now,
+    );
+    room.unpublish_track(&publisher.sid, &tracks[0], false, TrackClose::Announce, now);
+    room.take_effects();
+    bind(&mut room, &viewer, &tracks[1], now);
+    assert_eq!(
+        ratings_of(&room.take_effects(), &viewer.sid, &publisher.sid),
+        vec![ConnectionQuality::Good],
+    );
+    room.unpublish_track(&publisher.sid, &tracks[1], false, TrackClose::Announce, now);
+    room.take_effects();
+    room.subscribe_probe(&viewer.sid, &publisher.sid);
+    assert_eq!(
+        quality_frames(&room.take_effects(), &viewer.sid)[0][0].score,
+        QualityStats::MAX_MOS,
+    );
+}
+
+#[test]
+fn quality_keeps_the_uplink_when_a_self_subscription_closes() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 1, true);
+    let track = &tracks[0];
+    bind(&mut room, &publisher, track, now);
+    room.take_effects();
+    let sample = |track, quality, score| QualitySample {
+        participant: publisher.sid.clone(),
+        track,
+        quality,
+        score,
+    };
+    probe(
+        &mut room,
+        vec![
+            sample(QualityTrack::Subscribed(track.clone()), ConnectionQuality::Lost, 1.0),
+            sample(QualityTrack::Published(track.clone()), ConnectionQuality::Good, 3.25),
+        ],
+        now,
+    );
+    let quality = |r: &Room| r.participants[&publisher.sid].current_quality().raw;
+    assert_eq!(quality(&room), ConnectionQuality::Lost);
+    room.unsubscribe(&publisher.sid, track, now);
+    room.subscription_removed(&publisher.sid, track, now);
+    assert_eq!(quality(&room), ConnectionQuality::Good);
 }

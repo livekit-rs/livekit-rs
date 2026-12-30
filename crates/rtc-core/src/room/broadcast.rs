@@ -3,9 +3,8 @@
 
 use std::time::Instant;
 
-use super::participant::QualityProbe;
 use super::*;
-use crate::media_api::{AudioLevel, QualitySample};
+use crate::media_api::{AudioLevel, QualitySample, QualityTrack};
 
 /// `AudioLevelQuantization`.
 const LEVEL_QUANTIZATION: f32 = 8.0;
@@ -440,66 +439,32 @@ impl Room {
     pub(super) fn handle_quality(&mut self, samples: Vec<QualitySample>) {
         let mut any_changed = false;
         let mut current = HashMap::with_capacity(self.participants.len());
-        let mut recorded: Vec<(ConnectionQuality, f32)> = Vec::new();
-        for s in samples {
-            let Some(p) = self.participants.get_mut(&s.participant) else {
+        for p in self.participants.values_mut() {
+            p.track_scores.clear();
+        }
+        for sample in samples {
+            let Some(p) = self.participants.get_mut(&sample.participant) else {
                 continue;
             };
+            let live = match &sample.track {
+                QualityTrack::Published(id) => p.published(id).is_some(),
+                QualityTrack::Subscribed(id) => p.subscriptions.get(id)
+                    .is_some_and(|sub| sub.bound || sub.prepared || sub.closing),
+            };
+            if live {
+                p.track_scores.insert(sample.track, (sample.quality, sample.score));
+            }
+        }
+        for (sid, p) in &mut self.participants {
             if !p.is_active() {
+                p.last_probe = None;
                 continue;
             }
-            // The LOST downgrade belongs to the participant being probed, not to whoever receives
-            // the frame: `GetConnectionQuality` applies it from that participant's own protocol
-            // version (`participant.go:2060`) and the worker fans the one value out to everyone
-            // (`room.go:1810-1812, 1849-1855`).
-            let quality =
-                if p.capabilities.connection_quality_lost || s.quality != ConnectionQuality::Lost {
-                    s.quality
-                } else {
-                    ConnectionQuality::Poor
-                };
-            if p.last_probe.is_none_or(|last| last.quality != quality) {
-                any_changed = true;
-            }
-            p.last_probe = Some(QualityProbe {
-                raw: s.quality,
-                quality,
-                score: s.score,
-            });
-            current.insert(s.participant, (quality, s.score));
-            recorded.push((s.quality, s.score));
-        }
-        // Go's probe folds a participant with no tracks to its starting pair, so such a
-        // participant is still observed on every tick and still appears in the pushed update
-        // (`participant.go:2033-2034`, `room.go:1800-1807`, `room.go:1825-1830`).
-        let trackless: Vec<ParticipantSid> = self
-            .participants
-            .iter()
-            .filter(|(sid, p)| p.is_active() && !current.contains_key(*sid))
-            .map(|(sid, _)| sid.clone())
-            .collect();
-        for sid in trackless {
-            let quality = ConnectionQuality::Excellent;
-            let p = self.participants.get_mut(&sid).unwrap();
-            if p.last_probe.is_none_or(|last| last.quality != quality) {
-                any_changed = true;
-            }
-            p.last_probe = Some(QualityProbe {
-                raw: quality,
-                quality,
-                score: crate::model::QualityStats::MAX_MOS,
-            });
-            current.insert(sid, (quality, crate::model::QualityStats::MAX_MOS));
-            recorded.push((quality, crate::model::QualityStats::MAX_MOS));
-        }
-        // Go books `livekit_quality_{rating,score}` inside the probe itself
-        // (`participant.go:2058`), so a change-free tick still records. The booked rating is the
-        // raw fold: the LOST downgrade happens two lines after the record call (`:2060`), so it
-        // never reaches the histogram. `recorded` only ever holds participants that were ACTIVE
-        // when the samples were folded in.
-        let stats = &mut self.lifecycle.quality;
-        for (raw, score) in recorded {
-            stats.observe(raw, score);
+            let probe = p.current_quality();
+            any_changed |= p.last_probe.is_none_or(|last| last.quality != probe.quality);
+            p.last_probe = Some(probe);
+            current.insert(sid.clone(), (probe.quality, probe.score));
+            self.lifecycle.quality.observe(probe.raw, probe.score);
         }
         if !any_changed {
             return;
@@ -564,6 +529,7 @@ impl Room {
 
     pub(super) fn unmark_route(&mut self, subscriber: &ParticipantSid, track: &TrackSid) {
         let Some(p) = self.participants.get_mut(subscriber) else { return };
+        p.track_scores.remove(&QualityTrack::Subscribed(track.clone()));
         let Some(publisher) = p.subscribed_routes.remove(track) else { return };
         if p.ready && !p.subscribed_routes.values().any(|id| id == &publisher) {
             // Go forces the final clear through even though normal speaker
@@ -598,9 +564,7 @@ impl Room {
     /// count difference the paired browser leg measured (Go 5 versus Rust 4 ratings for one
     /// publisher plus one subscriber held open past two ticks).
     ///
-    /// The media layer scores a participant only on its 5 s tick, so this reports the last probe
-    /// rather than a fresh read of the publisher's tracks; a publisher that has not been ticked yet
-    /// falls back to Go's seed pair of `EXCELLENT`/`MaxMOS`.
+    /// Fold live tracks without advancing the periodic change detector.
     pub(super) fn subscribe_probe(
         &mut self,
         subscriber: &ParticipantSid,
@@ -612,11 +576,7 @@ impl Room {
         if !p.is_active() {
             return;
         }
-        let probe = p.last_probe.unwrap_or(QualityProbe {
-            raw: ConnectionQuality::Excellent,
-            quality: ConnectionQuality::Excellent,
-            score: crate::model::QualityStats::MAX_MOS,
-        });
+        let probe = p.current_quality();
         // Room.onSubscribeStatusChanged sends active speech before quality.
         // SendSpeakerUpdate checks readiness even for legacy subscribers.
         if let Some(&level) = self.speakers.get(publisher)

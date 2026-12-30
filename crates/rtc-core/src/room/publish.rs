@@ -1277,6 +1277,7 @@ impl Room {
                 return;
             };
             let track = p.info.tracks.remove(pos);
+            p.track_scores.remove(&crate::media_api::QualityTrack::Published(track_sid.clone()));
             // Source keeps publisher identity sticky after normal unpublish.
             // SetPermission is the explicit path that may recompute it false.
             p.track_subscribed_sent.remove(track_sid);

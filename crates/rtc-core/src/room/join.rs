@@ -225,6 +225,7 @@ impl Room {
             ),
             candidate_protocol: params.candidate_protocol,
             media_rtt: super::media_rtt::MediaRtt::new(now),
+            track_scores: HashMap::new(),
             last_probe: None,
         };
 

@@ -323,8 +323,16 @@ pub struct AudioLevel {
     pub active: bool,
 }
 
+/// The same track may be published and explicitly subscribed by the same peer.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum QualityTrack {
+    Published(TrackSid),
+    Subscribed(TrackSid),
+}
+
 #[derive(Clone, Debug)]
 pub struct QualitySample {
+    pub track: QualityTrack,
     pub participant: ParticipantSid,
     pub quality: ConnectionQuality,
     /// MOS 1.0..=4.5.
