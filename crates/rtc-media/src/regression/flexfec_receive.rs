@@ -161,6 +161,10 @@ struct Outcome {
 }
 
 fn recovery_case(gate: bool, fill: Fill) -> Outcome {
+    run_recovery(gate, fill, false)
+}
+
+fn run_recovery(gate: bool, fill: Fill, request_report: bool) -> Outcome {
     let start = Instant::now();
     let mut engine = engine(start);
     engine.cfg.enabled_codecs.push(CodecSpec {
@@ -305,6 +309,15 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
                 }
             }
             sent = true;
+        }
+        // Go checks the one-second RR deadline on packet arrival. Start the
+        // next frame after recovery so both legs take a non-empty snapshot.
+        if request_report && tick == 300 {
+            assert!(repair_sent || late_delivered);
+            let seq = SeqNo::from(u64::from(FIRST_SEQ) + MEDIA_COUNT as u64);
+            client.direct_api().stream_tx_by_mid(mid_media, None).unwrap().write_rtp(
+                RtpWrite::new(pt, seq, MEDIA_TS + 270_000, now, payloads[0].clone()),
+            );
         }
         loop {
             match client.poll_output().unwrap() {
@@ -495,8 +508,8 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     );
     assert_eq!(
         media_wire.len(),
-        MEDIA_COUNT,
-        "the publisher must report every media packet it protected"
+        MEDIA_COUNT + usize::from(request_report),
+        "the publisher must report every media packet it sent"
     );
     Outcome {
         repairs_fed: t.fec_stats.fec_packets_received,
@@ -626,8 +639,8 @@ fn the_publishers_reception_report_keeps_the_recovered_packet_lost() {
     // sequence number arriving late on the media stream clears the loss (`:441-456`). Both legs
     // below negotiate flexfec-03, lose packet 11 and get it back, so the arrival kind is the only
     // difference and the publisher-side report is the observable.
-    let repaired = recovery_case(true, Fill::Repair);
-    let late = recovery_case(true, Fill::LateMedia);
+    let repaired = run_recovery(true, Fill::Repair, true);
+    let late = run_recovery(true, Fill::LateMedia, true);
 
     assert!(
         repaired.rr_seen >= 1 && late.rr_seen >= 1,

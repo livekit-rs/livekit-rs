@@ -1014,6 +1014,15 @@ fn check_primary_reoffer(bound: bool) {
         assert_eq!(up.bitrate_observation().generation, generation);
     }
     let new = peer.direct_api().new_ssrc();
+    {
+        // The old receiver can outlive its negotiated source. Do not send
+        // feedback to it while waiting for the replacement to be declared.
+        let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+        api.set_depayload_sources(mid, &[*new]);
+        assert!(api.stream_rx(&old).is_some());
+        assert!(api.stream_rx_by_mid(mid, None).is_none());
+        api.set_depayload_sources(mid, &[*old]);
+    }
     peer.direct_api()
         .reset_stream_tx(mid, None, new, None)
         .unwrap();
@@ -1024,6 +1033,8 @@ fn check_primary_reoffer(bound: bool) {
     assert_eq!(info.msid_track_id, "same-cid");
     assert_eq!(info.primary_ssrcs.as_deref(), Some(&[*new][..]));
     assert!(!engine.transports[&tid].publication_rtp.contains_key(&mid));
+    let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+    assert_eq!(api.stream_rx_by_mid(mid, None).unwrap().ssrc(), new);
     if let Some((ui, di, generation)) = receiver {
         let up = engine.ups.get_mut(ui).unwrap();
         let down = engine.downs.get(di).unwrap();

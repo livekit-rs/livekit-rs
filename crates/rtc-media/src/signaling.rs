@@ -821,10 +821,14 @@ impl MediaEngine {
                             && t.released_track_cids.contains(&old.msid_track_id)
                             && !self.up_by_mid.contains_key(&(tid, s.mid))
                     });
-                    if t.remote_mids.insert(s.mid) || replaces_cancelled {
-                        let mime_type = preferred_mime
-                            .unwrap_or_else(|| mime_of_media(&t.rtc, m))
-                            .to_string();
+                    let added_mime = (t.remote_mids.insert(s.mid) || replaces_cancelled)
+                        .then(|| preferred_mime.unwrap_or_else(|| mime_of_media(&t.rtc, m)).to_string());
+                    // Resolve the SDP receiver against this offer's sources.
+                    t.rtc.direct_api().set_depayload_sources(
+                        s.mid,
+                        info.primary_ssrcs.as_deref().unwrap_or_default(),
+                    );
+                    if let Some(mime_type) = added_mime {
                         let receiver_ssrc = if s.sdp_registration {
                             t.rtc
                                 .direct_api()
@@ -885,10 +889,6 @@ impl MediaEngine {
                             });
                         }
                     }
-                    t.rtc.direct_api().set_depayload_sources(
-                        s.mid,
-                        info.primary_ssrcs.as_deref().unwrap_or_default(),
-                    );
                     t.remote_info.insert(s.mid, info);
                 } else {
                     t.publisher_codec_preferences.entry(s.mid).or_insert(None);

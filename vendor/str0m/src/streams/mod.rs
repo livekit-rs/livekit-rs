@@ -789,15 +789,15 @@ impl Streams {
     pub(crate) fn stream_rx_by_midrid(
         &mut self,
         midrid: MidRid,
-        reset_cached_nack_flag: bool,
+        media: &Media,
     ) -> Option<&mut StreamRx> {
-        if reset_cached_nack_flag {
-            // Invalidate nack_active since it's possible to manipulate the
-            // nack setting on the returned StreamRx.
-            self.any_nack_active = None;
-        }
-
-        self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))
+        // The caller may change the returned stream's NACK setting.
+        self.any_nack_active = None;
+        // Retained receivers remain addressable by SSRC for transport state,
+        // but only the current publication can serve MID-based requests.
+        self.streams_rx.values_mut().find(|s| {
+            s.is_midrid(midrid) && media.accepts_receive_source(*s.ssrc(), s.rid())
+        })
     }
 
     pub(crate) fn has_publisher_xr(&self, mid: Mid) -> bool {
