@@ -455,6 +455,77 @@ impl IceDescriptions {
     }
 }
 
+// Go validates the fragment before inspecting the stored description. A bad
+// fragment is a client error, while missing remote credentials are Pion errors.
+fn parse_trickle(remote: &Document, text: &str) -> Result<Fragment, Failure> {
+    let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
+    let mid = remote
+        .bundle_mid()
+        .ok_or_else(|| Failure::Internal(super::fragment::Error::MissingBundle.to_string()))?;
+    if fragment.media.mid != mid {
+        return Err(Failure::MidMismatch);
+    }
+    let (u, p) = fragment
+        .credentials()
+        .map_err(|_| Failure::InvalidFragment)?;
+    let (ru, rp) = remote.effective_ice_credentials().map_err(|err| {
+        let message = match err {
+            super::fragment::Error::MissingUfrag => "SetRemoteDescription called with no ice-ufrag",
+            super::fragment::Error::MissingPwd => "SetRemoteDescription called with no ice-pwd",
+            other => return Failure::Internal(other.to_string()),
+        };
+        Failure::Internal(message.into())
+    })?;
+    if (!u.is_empty() && u != ru) || (!p.is_empty() && p != rp) {
+        return Err(Failure::CredentialMismatch);
+    }
+    Ok(fragment)
+}
+
+#[cfg(test)]
+mod trickle_validation {
+    use super::*;
+
+    #[test]
+    fn remote_errors_preserve_pion_messages_and_fragment_precedence() {
+        let valid = "m=audio 9 RTP/AVP 0\na=mid:0\na=ice-ufrag:u\na=ice-pwd:p\n";
+        let group = "a=group:BUNDLE 0\n";
+        let media = "m=audio 9 RTP/AVP 0\na=mid:0\n";
+        for (session, message) in [
+            ("", "could not get bundle mid"),
+            (group, "SetRemoteDescription called with no ice-ufrag"),
+            (
+                "a=group:BUNDLE 0\na=ice-ufrag:u\n",
+                "SetRemoteDescription called with no ice-pwd",
+            ),
+        ] {
+            let remote = Document::from_validated(&format!("{session}{media}"));
+            assert!(matches!(
+                parse_trickle(&remote, ""),
+                Err(Failure::InvalidFragment)
+            ));
+            assert!(
+                matches!(parse_trickle(&remote, valid), Err(Failure::Internal(s)) if s == message)
+            );
+        }
+        let remote = Document::from_validated(&format!("{group}{media}"));
+        assert!(matches!(
+            parse_trickle(&remote, media),
+            Err(Failure::InvalidFragment)
+        ));
+        assert!(matches!(
+            parse_trickle(&remote, &media.replace("mid:0", "mid:1")),
+            Err(Failure::MidMismatch)
+        ));
+        let remote = Document::from_validated(&format!("{group}{valid}"));
+        assert!(matches!(
+            parse_trickle(&remote, &valid.replace("pwd:p", "pwd:q")),
+            Err(Failure::CredentialMismatch)
+        ));
+        assert!(parse_trickle(&remote, valid).is_ok());
+    }
+}
+
 impl Owner {
     async fn wait_and_finalize(
         &mut self,
@@ -555,22 +626,7 @@ impl Owner {
                 got: tag.to_owned(),
             });
         }
-        let fragment = Fragment::parse(text).map_err(|_| Failure::InvalidFragment)?;
-        let mid = self.ice.remote.bundle_mid().ok_or_else(|| {
-            Failure::Internal("remote SDP: MissingBundle".into())
-        })?;
-        if fragment.media.mid != mid {
-            return Err(Failure::MidMismatch);
-        }
-        let (u, p) = fragment
-            .credentials()
-            .map_err(|_| Failure::InvalidFragment)?;
-        let (ru, rp) = self.ice.remote
-            .effective_ice_credentials()
-            .map_err(|e| Failure::Internal(format!("remote ICE: {e:?}")))?;
-        if (!u.is_empty() && u != ru) || (!p.is_empty() && p != rp) {
-            return Err(Failure::CredentialMismatch);
-        }
+        let fragment = parse_trickle(&self.ice.remote, text)?;
         for candidate in fragment.media.candidates {
             let request = SessionRequest::Trickle {
                 candidate: CandidateInit {
