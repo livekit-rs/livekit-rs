@@ -1588,10 +1588,8 @@ a=rtcp-fb:* nack\na=rtpmap:96 VP8/90000\n"
 // FlexFEC-03 answer negotiation (SPEC-0079 U1d)
 // ---------------------------------------------------------------------------
 
-/// `protoCodecs.FlexFEC03CodecParameters` (protocol `codecs/codecs.go:177-187`), the only
-/// repair codec Go registers for a publisher (`pkg/rtc/mediaengine.go:140-147`). pion writes
-/// the answer's `a=rtpmap` from this entry, not from the offer, while the payload type stays
-/// the offerer's (measured: Chrome's 53 answers as `53`, not the registry's 115).
+/// Local offer mapping from protoCodecs.FlexFEC03CodecParameters.
+/// Answers use the remote codec's negotiated name, rate and channels.
 const FLEXFEC03_RTPMAP: &str = "flexfec-03/90000";
 
 /// `SDPFmtpLine` of the same registry entry. Go never parses or enforces `repair-window`
@@ -1601,6 +1599,7 @@ const FLEXFEC03_PARAMS: [(&str, &str); 1] = [("repair-window", "10000000")];
 /// An offered repair codec that survives the match, with the attribute text Go echoes.
 pub(crate) struct FlexFecOffer {
     pt: String,
+    mapping: String,
     fmtp: Option<String>,
     transport_cc_count: usize,
 }
@@ -1621,16 +1620,46 @@ fn rtpmap_body(line: &str) -> Option<(&str, &str, u32, u32)> {
 /// `strings.EqualFold`). Measured against Go v1.14.1: a missing `repair-window` and an extra
 /// `apt=98` both match, `repair-window=1000` does not.
 fn flexfec_params_conflict(params: &str) -> bool {
-    split_params(params).any(|(k, v)| {
-        FLEXFEC03_PARAMS
-            .iter()
-            .any(|(key, want)| k.eq_ignore_ascii_case(key) && !v.eq_ignore_ascii_case(want))
+    // Pion lowercases keys and overwrites earlier entries in the same line.
+    FLEXFEC03_PARAMS.iter().any(|(key, want)| {
+        split_params(params)
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .last()
+            .is_some_and(|(_, value)| !value.eq_ignore_ascii_case(want))
     })
 }
 
-/// The video payload types an offer maps to flexfec-03 and the registry would accept, in
-/// m-line order. Clock-rate and channel equality follow pion's "zero matches anything"
-/// `ClockRateEqual`/`ChannelsEqual`; an unparsable rate is not a zero.
+fn flexfec_mapping(encoding: &str) -> Option<String> {
+    if encoding.contains(' ') {
+        return None;
+    }
+    let mut fields = encoding.split('/');
+    let name = fields.next()?;
+    if !name.eq_ignore_ascii_case("flexfec-03") {
+        return None;
+    }
+    // Pion defaults an omitted or zero clock for comparison only.
+    // A malformed rate fails SDP codec parsing before that comparison.
+    let rate = fields.next().unwrap_or("0");
+    if !rate.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let clock = rate.parse::<u32>().ok()?;
+    if !matches!(clock, 0 | 90000) {
+        return None;
+    }
+    // codecsFromMediaDescription ignores invalid uint16 channel counts.
+    let channels = fields.next()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    match channels {
+        0 => Some(format!("{name}/{clock}")),
+        1 => Some(format!("{name}/{clock}/1")),
+        _ => None,
+    }
+}
+
 fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
     let lines: Vec<&str> = section
         .lines()
@@ -1646,30 +1675,22 @@ fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
         if !matches!(pt.parse::<u8>(), Ok(1..=127)) {
             continue;
         }
-        let mapped = lines.iter().any(|l| {
-            rtpmap_body(l).is_some_and(|(cand, name, clock, channels)| {
-                cand == pt
-                    && name.eq_ignore_ascii_case("flexfec-03")
-                    && (clock == 0 || clock == 90000)
-                    && channels == 0
-            })
-        });
-        if !mapped {
+        let prefix = format!("a=rtpmap:{pt} ");
+        let Some(mapping) = lines.iter()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .and_then(flexfec_mapping)
+        else {
             continue;
-        }
-        let conflicting = lines.iter().any(|l| {
-            l.strip_prefix(&format!("a=fmtp:{pt} "))
-                .is_some_and(|p| !p.trim().is_empty() && flexfec_params_conflict(p))
-        });
-        if conflicting {
-            continue;
-        }
-        let fmtp = lines
-            .iter()
-            .find_map(|l| l.strip_prefix(&format!("a=fmtp:{pt} ")))
+        };
+        // Pion keeps the first nonempty fmtp line for a payload.
+        let prefix = format!("a=fmtp:{pt} ");
+        let fmtp = lines.iter()
+            .filter_map(|l| l.strip_prefix(&prefix))
             .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string);
+            .find(|p| !p.is_empty());
+        if fmtp.is_some_and(flexfec_params_conflict) {
+            continue;
+        }
         // FlexFEC03CodecParameters only registers transport-cc. Pion
         // preserves explicit duplicates but adds wildcard feedback only
         // when the payload has no matching explicit entry.
@@ -1693,7 +1714,8 @@ fn offered_flexfec(section: &str) -> Vec<FlexFecOffer> {
         }
         out.push(FlexFecOffer {
             pt: pt.to_string(),
-            fmtp,
+            mapping,
+            fmtp: fmtp.map(str::to_owned),
             transport_cc_count: transport_cc_count.max(usize::from(wildcard)),
         });
     }
@@ -1793,7 +1815,7 @@ pub(crate) fn negotiate_flexfec(section: &str, offer: &str) -> Option<String> {
         out.push_str(if ending.is_empty() { nl } else { ending });
         if i == at - 1 {
             for a in &accepted {
-                out.push_str(&format!("a=rtpmap:{} {}", a.pt, FLEXFEC03_RTPMAP));
+                out.push_str(&format!("a=rtpmap:{} {}", a.pt, a.mapping));
                 out.push_str(nl);
                 if let Some(fmtp) = &a.fmtp {
                     out.push_str(&format!("a=fmtp:{} {}", a.pt, fmtp));
@@ -2190,6 +2212,37 @@ mod flexfec_answer_tests {
         let offer =
             video_offer("a=rtpmap:53 flexfec-03/90000\r\na=fmtp:53 REPAIR-WINDOW=10000000\r\n");
         assert!(negotiate_flexfec(&answer(), &offer).is_some());
+    }
+
+    #[test]
+    fn flexfec_matches_pion_channel_clock_and_window_rules() {
+        for (rate, normalized) in [
+            ("90000/01", "90000/1"),
+            ("90000/0", "90000"),
+            ("90000/65536", "90000"),
+            ("0", "0"),
+        ] {
+            let offer = video_offer(&format!("a=rtpmap:53 FLEXFEC-03/{rate}\r\n"));
+            let out = negotiate_flexfec(&answer(), &offer).unwrap();
+            assert!(out.contains(&format!("a=rtpmap:53 FLEXFEC-03/{normalized}\r\n")));
+            assert_eq!(section_flexfec_pt(&offer), Some(53));
+        }
+        for rate in ["bad", "4294967296", "90000/2"] {
+            let offer = video_offer(&format!("a=rtpmap:53 flexfec-03/{rate}\r\n"));
+            assert_eq!(section_flexfec_pt(&offer), None);
+            assert!(negotiate_flexfec(&answer(), &offer).is_none());
+        }
+        for (params, accepted) in [
+            ("repair-window=1;REPAIR-WINDOW=10000000", true),
+            ("repair-window=10000000;repair-window=1", false),
+            ("repair-window=1\r\na=fmtp:53 repair-window=10000000", false),
+            ("repair-window=10000000\r\na=fmtp:53 repair-window=1", true),
+        ] {
+            let offer = video_offer(&format!(
+                "a=rtpmap:53 flexfec-03/90000\r\na=fmtp:53 {params}\r\n"
+            ));
+            assert_eq!(negotiate_flexfec(&answer(), &offer).is_some(), accepted);
+        }
     }
 
     #[test]

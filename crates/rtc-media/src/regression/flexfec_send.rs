@@ -73,12 +73,13 @@ fn payload_at(raw: &[u8]) -> usize {
 /// str0m has no flexfec-03 codec slot, so it drops the type from its own answer; the payload type
 /// goes back onto the m-line with its `a=rtpmap:` line, which is what
 /// `sdp_munge::video_flexfec_pts` reads out of an applied answer (`pkg/sfu/downtrack_fec.go:38-40`).
-fn answer_accepting_fec(
+fn answer_with_fec_mapping(
     engine: &mut MediaEngine,
     client: &mut Rtc,
     tid: TransportId,
     mid: &Mid,
     pt: u8,
+    rate: &str,
     timing: bool,
     now: Instant,
 ) {
@@ -107,7 +108,7 @@ fn answer_accepting_fec(
                 out.push_str(&pt.to_string());
             }
             out.push_str(&section[head..]);
-            out.push_str(&format!("a=rtpmap:{pt} flexfec-03/90000\r\n"));
+            out.push_str(&format!("a=rtpmap:{pt} flexfec-03/{rate}\r\n"));
             out
         })
     });
@@ -342,12 +343,13 @@ fn loopback(protect: bool) -> Loopback {
         decl.pt, OFFERED_PT,
         "Go offers the type its media engine registered"
     );
-    answer_accepting_fec(
+    answer_with_fec_mapping(
         &mut engine,
         &mut subscriber,
         sub_tid,
         &sub_mid,
         decl.pt,
+        "90000/1",
         true,
         negotiated,
     );
@@ -651,18 +653,22 @@ fn loopback(protect: bool) -> Loopback {
     // Repeat negotiation on the live dual-PC leg. A plain str0m answer
     // omits FlexFEC, then the next answer accepts it again.
     if out.pair_declared {
-        for (seconds, accept, timing) in [
-            (15, true, true),
-            (16, true, false),
-            (17, false, false),
-            (18, true, false),
+        for (seconds, mapping, accept, timing) in [
+            (15, Some("90000"), true, true),
+            (16, Some("90000/1"), true, false),
+            (17, None, false, false),
+            (18, Some("90000"), true, false),
+            (19, Some("90000/2"), false, false),
+            (20, Some("90000/1"), true, false),
         ] {
             let at = negotiated + Duration::from_secs(seconds);
             engine.handle_command(MediaCommand::IceRestart { transport: sub_tid }, at);
             engine.run(at);
             assert_eq!(engine.transports[&sub_tid].fec_send_offers[&sub_mid], decl);
-            if accept {
-                answer_accepting_fec(&mut engine, &mut subscriber, sub_tid, &sub_mid, decl.pt, timing, at);
+            if let Some(rate) = mapping {
+                answer_with_fec_mapping(
+                    &mut engine, &mut subscriber, sub_tid, &sub_mid, decl.pt, rate, timing, at,
+                );
             } else {
                 answer_server_offer(&mut engine, &mut subscriber, sub_tid, at);
             }
