@@ -184,6 +184,9 @@ pub(super) enum AssignmentSource {
 
 #[derive(Default)]
 struct State {
+    // Different name/namespace/deployment tuples can encode the same RPC topic.
+    // Claim it before exposing the group to CheckEnabled or worker selection.
+    topics: HashMap<Vec<String>, (WorkerKey, usize)>,
     // Go AgentHandler.jobToWorker only tracks successful JobRequest RPCs.
     // Simulations remain in Worker.jobs for status updates and token requests.
     termination_routes: HashMap<String, String>,
@@ -269,14 +272,12 @@ impl Registry {
         self.inner
             .lock()
             .unwrap()
-            .workers
+            .topics
             .values()
-            .map(|w| w.registration.key.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .map(|(key, _)| key.clone())
             .collect()
     }
-    pub(super) fn termination_jobs(&self) -> Vec<String> {
+    pub(super) fn termination_jobs(&self) -> HashSet<String> {
         self.inner
             .lock()
             .unwrap()
@@ -339,6 +340,15 @@ impl Registry {
                 "duplicate worker registration".into(),
             ));
         }
+        let topic = super::cluster::job_topics(&registration.key);
+        let (owner, count) = state
+            .topics
+            .entry(topic)
+            .or_insert_with(|| (registration.key.clone(), 0));
+        if owner != &registration.key {
+            return Err(WorkerError::Cluster("handler already exists".into()));
+        }
+        *count += 1;
         state
             .registration_order
             .push(registration.worker_id.clone());
@@ -366,11 +376,17 @@ impl Registry {
         let mut state = self.inner.lock().unwrap();
         state.registration_order.retain(|entry| entry != id);
         state.termination_routes.retain(|_, owner| owner != id);
-        let jobs = state
-            .workers
-            .remove(id)
-            .map(|w| w.jobs.into_keys().collect())
-            .unwrap_or_default();
+        let Some(worker) = state.workers.remove(id) else {
+            return Vec::new();
+        };
+        let topic = super::cluster::job_topics(&worker.registration.key);
+        if let Some((_, count)) = state.topics.get_mut(&topic) {
+            *count -= 1;
+            if *count == 0 {
+                state.topics.remove(&topic);
+            }
+        }
+        let jobs = worker.jobs.into_keys().collect();
         self.changed();
         jobs
     }
@@ -440,6 +456,7 @@ impl Registry {
         let mut state = self.inner.lock().unwrap();
         state.registration_order.clear();
         state.workers.clear();
+        state.topics.clear();
         state.termination_routes.clear();
         self.changed();
     }

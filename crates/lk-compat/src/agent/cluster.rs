@@ -18,7 +18,7 @@ use crate::{
 };
 use lk_protocol::{livekit as pb, rpc};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -61,7 +61,7 @@ pub(super) fn topic(name: &str, namespace: &str, deployment: &str) -> String {
     }
     value
 }
-fn job_topics(key: &WorkerKey) -> Vec<String> {
+pub(super) fn job_topics(key: &WorkerKey) -> Vec<String> {
     vec![
         topic(&key.agent_name, &key.namespace, &key.deployment),
         match key.job_type {
@@ -298,34 +298,28 @@ impl Cluster {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RpcError>> + Send + '_>>
     {
         Box::pin(async move {
+            // Snapshot after taking the lock so an older reconciliation
+            // cannot overwrite a newer registration or restore a retired job.
+            let mut servers = self.servers.lock().await;
             if self.stop.is_cancelled() {
                 return Err(RpcError::new("unavailable", "agent RPC service is closing"));
             }
-            let mut wanted = HashMap::new();
-            for key in self.registry.all_groups() {
-                let route = Key {
+            let wanted: HashSet<_> = self
+                .registry
+                .all_groups()
+                .into_iter()
+                .map(|key| Key {
                     method: "JobRequest",
                     topics: job_topics(&key),
-                };
-                if let Some(old) = wanted.insert(route, key.clone())
-                    && old != key
-                {
-                    return Err(RpcError::new(
-                        "already_exists",
-                        "agent topic collides with another worker group",
-                    ));
-                }
-            }
+                })
+                .collect();
             let jobs = self.registry.termination_jobs();
-            let mut servers = self.servers.lock().await;
             let removed: Vec<_> = servers
                 .keys()
                 .filter(|k| {
-                    k.method == "JobRequest" && !wanted.contains_key(*k)
+                    k.method == "JobRequest" && !wanted.contains(*k)
                         || k.method == "JobTerminate"
-                            && !jobs
-                                .iter()
-                                .any(|id| k.topics.len() == 1 && k.topics.first() == Some(id))
+                            && !matches!(k.topics.as_slice(), [id] if jobs.contains(id))
                 })
                 .cloned()
                 .collect();
@@ -337,7 +331,7 @@ impl Cluster {
                     });
                 }
             }
-            for key in wanted.keys() {
+            for key in &wanted {
                 if servers.contains_key(key) {
                     continue;
                 }

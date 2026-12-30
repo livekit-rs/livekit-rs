@@ -939,3 +939,31 @@ async fn shutdown_with_pending_registry_change_logs_no_reconciliation_error() {
         "graceful shutdown reported a reconciliation failure: {captured}"
     );
 }
+
+#[test]
+fn colliding_topic_never_exposes_a_second_group_or_evicts_its_owner() {
+    let registry = Registry::new(Limits::default());
+    let register = |id: &str, name: &str, ns: &str, kind: i32| {
+        let mut req = request(name, ns, "");
+        req.r#type = kind;
+        let registration = Registration::from_request(id.into(), 1, &req).unwrap();
+        registry.register(registration, mpsc::channel(1).0)
+    };
+    register("first", "help", "desk", 0).unwrap();
+    register("second", "help", "desk", 0).unwrap();
+    assert!(matches!(
+        register("collision", "help_desk", "", 0),
+        Err(WorkerError::Cluster(_))
+    ));
+    assert!(registry.registration("collision").is_none());
+    assert_eq!(registry.all_groups().len(), 1);
+    assert!(registry.groups("help_desk", 0, "").is_empty());
+    register("publisher", "help_desk", "", 1).unwrap();
+    registry.disconnect("first");
+    assert!(register("collision", "help_desk", "", 0).is_err());
+    registry.disconnect("second");
+    register("replacement", "help_desk", "", 0).unwrap();
+    assert_eq!(registry.all_groups().len(), 2);
+    registry.close_all();
+    assert!(registry.all_groups().is_empty());
+}
