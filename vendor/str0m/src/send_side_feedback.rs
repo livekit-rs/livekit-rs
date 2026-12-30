@@ -18,7 +18,7 @@ pub struct SendSidePacket {
     /// Full plain RTP datagram bytes as handed to SRTP: header + payload +
     /// RTP padding.
     pub packet_bytes: usize,
-    /// Additional header bytes for MID/RID binding after pacer accounting.
+    /// Additional header bytes for MID/RID and interceptor TWCC after pacer accounting.
     pub binding_bytes: usize,
     /// Audio is tracked by TWCC but is outside the video allocator probe cluster.
     pub is_audio: bool,
@@ -34,7 +34,7 @@ pub struct SendSidePacket {
     pub transport_sequence: Option<u16>,
 }
 impl SendSidePacket {
-    /// LiveKit pacer size, including padding and transport timing extensions.
+    /// LiveKit pacer size, including padding and pacer-owned timing extensions.
     pub fn pacer_bytes(&self) -> usize {
         self.packet_bytes.saturating_sub(self.binding_bytes)
     }

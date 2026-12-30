@@ -473,6 +473,11 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
             assert!(packet.header.ext_vals.transport_cc.is_some());
             assert_eq!(packet.header.ext_vals.abs_send_time.is_some(), offer_ast);
             let t = engine.transports.get_mut(&tid).unwrap();
+            // Go charges the 12-byte header, six payload bytes and, if
+            // negotiated, the eight-byte AST block before Pion adds TWCC.
+            let stats = t.rtc.direct_api().remote_feedback_stats();
+            let camera = stats.iter().find(|s| s.mid == camera_mid).unwrap();
+            assert_eq!(camera.bytes_primary, if offer_ast { 26 } else { 18 });
             let mut api = t.rtc.direct_api();
             assert!(api.stream_tx_by_mid(camera_mid, None).unwrap().rtx().is_some());
             let at = start + Duration::from_millis(2600);

@@ -1,0 +1,110 @@
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -2350,6 +2350,7 @@
+         let exts = media.remote_extmap();
+         stream.retained_opus_nack = media.retained_opus_nack;
+         stream.send_abs_time = self.send_abs_time;
++        stream.interceptor_twcc = self.interceptor_twcc;
+         stream.abs_send_time_clock = self.abs_send_time_clock;
+ 
+         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
+@@ -2505,7 +2506,7 @@
+         }
+         if independent_padding && let Some(batch) = self.remote_padding.replay.as_mut() {
+             batch.sent_on_source = true;
+-            batch.remaining = batch.remaining.saturating_sub(plain_size as u64);
++            batch.remaining = batch.remaining.saturating_sub(sent.pacer_bytes() as u64);
+         }
+ 
+         // Validation budgets and measures the same actually protected datagram
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -240,6 +240,7 @@
+ 
+     pub(crate) retained_opus_nack: bool,
+     pub(crate) send_abs_time: bool,
++    pub(crate) interceptor_twcc: bool,
+     pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
+ 
+     /// Determines retransmitted bytes ratio value to clear queued resends.
+@@ -514,6 +515,7 @@
+             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
+             retained_opus_nack: false,
+             send_abs_time: true,
++            interceptor_twcc: false,
+             abs_send_time_clock: None,
+             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
+             rtx_budget: None,
+@@ -1080,6 +1082,7 @@
+         let remote_acked_ssrc = self.remote_acked_ssrc;
+         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
+         let send_abs_time = self.send_abs_time;
++        let interceptor_twcc = self.interceptor_twcc;
+         let abs_send_time_clock = self.abs_send_time_clock;
+         let retained_opus_nack = self.retained_opus_nack;
+ 
+@@ -1450,11 +1453,15 @@
+         }
+ 
+         // DownTrack charges MarshalSize before the transport adds
+-        // BUNDLE identifiers. Retain the full header for wire accounting.
++        // BUNDLE identifiers and Pion TWCC. Keep the full header on the wire.
+         let ev = &header.ext_vals;
+-        let charged = if ev.mid.is_some() || ev.rid.is_some() || ev.rid_repair.is_some() {
++        let charged = if ev.mid.is_some()
++            || ev.rid.is_some()
++            || ev.rid_repair.is_some()
++            || (interceptor_twcc && ev.transport_cc.is_some())
++        {
+             let base = 12 + 4 * header.csrc_count;
+-            base + exts.unbound_block_len(&buf[base..header_len], ev)
++            base + exts.pacer_block_len(&buf[base..header_len], ev, interceptor_twcc)
+         } else {
+             header_len
+         };
+--- a/src/rtp/ext.rs
++++ b/src/rtp/ext.rs
+@@ -547,10 +547,10 @@
+         }
+     }
+ 
+-    /// Size of a locally serialized extension block before BUNDLE binding.
++    /// Size of a locally serialized extension block before BUNDLE binding and Pion TWCC.
+     /// Walk the contiguous entries from write_packet, without running custom
+     /// serializers twice. A high binding ID alone may force two-byte headers.
+-    pub(crate) fn unbound_block_len(&self, block: &[u8], ev: &ExtensionValues) -> usize {
++    pub(crate) fn pacer_block_len(&self, block: &[u8], ev: &ExtensionValues, interceptor_twcc: bool) -> usize {
+         if block.is_empty() {
+             return 0;
+         }
+@@ -568,7 +568,9 @@
+             };
+             entries = &entries[1 + usize::from(wide) + len..];
+             let Some(ext) = self.lookup(id) else { continue };
+-            if matches!(ext, Extension::RtpMid | Extension::RtpStreamId | Extension::RepairedRtpStreamId) {
++            if matches!(ext, Extension::RtpMid | Extension::RtpStreamId | Extension::RepairedRtpStreamId)
++                || (interceptor_twcc && matches!(ext, Extension::TransportSequenceNumber))
++            {
+                 continue;
+             }
+             count += 1;
+--- a/src/send_side_feedback.rs
++++ b/src/send_side_feedback.rs
+@@ -18,7 +18,7 @@
+     /// Full plain RTP datagram bytes as handed to SRTP: header + payload +
+     /// RTP padding.
+     pub packet_bytes: usize,
+-    /// Additional header bytes for MID/RID binding after pacer accounting.
++    /// Additional header bytes for MID/RID and interceptor TWCC after pacer accounting.
+     pub binding_bytes: usize,
+     /// Audio is tracked by TWCC but is outside the video allocator probe cluster.
+     pub is_audio: bool,
+@@ -34,7 +34,7 @@
+     pub transport_sequence: Option<u16>,
+ }
+ impl SendSidePacket {
+-    /// LiveKit pacer size, including padding and transport timing extensions.
++    /// LiveKit pacer size, including padding and pacer-owned timing extensions.
+     pub fn pacer_bytes(&self) -> usize {
+         self.packet_bytes.saturating_sub(self.binding_bytes)
+     }

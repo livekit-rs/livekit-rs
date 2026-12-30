@@ -240,6 +240,7 @@ pub struct StreamTx {
 
     pub(crate) retained_opus_nack: bool,
     pub(crate) send_abs_time: bool,
+    pub(crate) interceptor_twcc: bool,
     pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
 
     /// Determines retransmitted bytes ratio value to clear queued resends.
@@ -514,6 +515,7 @@ impl StreamTx {
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             retained_opus_nack: false,
             send_abs_time: true,
+            interceptor_twcc: false,
             abs_send_time_clock: None,
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             rtx_budget: None,
@@ -1080,6 +1082,7 @@ impl StreamTx {
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
         let send_abs_time = self.send_abs_time;
+        let interceptor_twcc = self.interceptor_twcc;
         let abs_send_time_clock = self.abs_send_time_clock;
         let retained_opus_nack = self.retained_opus_nack;
 
@@ -1450,11 +1453,15 @@ impl StreamTx {
         }
 
         // DownTrack charges MarshalSize before the transport adds
-        // BUNDLE identifiers. Retain the full header for wire accounting.
+        // BUNDLE identifiers and Pion TWCC. Keep the full header on the wire.
         let ev = &header.ext_vals;
-        let charged = if ev.mid.is_some() || ev.rid.is_some() || ev.rid_repair.is_some() {
+        let charged = if ev.mid.is_some()
+            || ev.rid.is_some()
+            || ev.rid_repair.is_some()
+            || (interceptor_twcc && ev.transport_cc.is_some())
+        {
             let base = 12 + 4 * header.csrc_count;
-            base + exts.unbound_block_len(&buf[base..header_len], ev)
+            base + exts.pacer_block_len(&buf[base..header_len], ev, interceptor_twcc)
         } else {
             header_len
         };

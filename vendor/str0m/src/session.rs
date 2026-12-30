@@ -2350,6 +2350,7 @@ impl Session {
         let exts = media.remote_extmap();
         stream.retained_opus_nack = media.retained_opus_nack;
         stream.send_abs_time = self.send_abs_time;
+        stream.interceptor_twcc = self.interceptor_twcc;
         stream.abs_send_time_clock = self.abs_send_time_clock;
 
         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
@@ -2505,7 +2506,7 @@ impl Session {
         }
         if independent_padding && let Some(batch) = self.remote_padding.replay.as_mut() {
             batch.sent_on_source = true;
-            batch.remaining = batch.remaining.saturating_sub(plain_size as u64);
+            batch.remaining = batch.remaining.saturating_sub(sent.pacer_bytes() as u64);
         }
 
         // Validation budgets and measures the same actually protected datagram

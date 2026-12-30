@@ -547,10 +547,10 @@ impl ExtensionMap {
         }
     }
 
-    /// Size of a locally serialized extension block before BUNDLE binding.
+    /// Size of a locally serialized extension block before BUNDLE binding and Pion TWCC.
     /// Walk the contiguous entries from write_packet, without running custom
     /// serializers twice. A high binding ID alone may force two-byte headers.
-    pub(crate) fn unbound_block_len(&self, block: &[u8], ev: &ExtensionValues) -> usize {
+    pub(crate) fn pacer_block_len(&self, block: &[u8], ev: &ExtensionValues, interceptor_twcc: bool) -> usize {
         if block.is_empty() {
             return 0;
         }
@@ -568,7 +568,9 @@ impl ExtensionMap {
             };
             entries = &entries[1 + usize::from(wide) + len..];
             let Some(ext) = self.lookup(id) else { continue };
-            if matches!(ext, Extension::RtpMid | Extension::RtpStreamId | Extension::RepairedRtpStreamId) {
+            if matches!(ext, Extension::RtpMid | Extension::RtpStreamId | Extension::RepairedRtpStreamId)
+                || (interceptor_twcc && matches!(ext, Extension::TransportSequenceNumber))
+            {
                 continue;
             }
             count += 1;
