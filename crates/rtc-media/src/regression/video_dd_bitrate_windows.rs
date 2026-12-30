@@ -314,7 +314,12 @@ fn report_after(
                 } else if vp8 {
                     vec![0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1]
                 } else {
-                    vec![0x08, 0x82]
+                    if missing_dd {
+                        // B + V, one SS resolution, 640 x 360, keyframe.
+                        vec![0x0a, 0x10, 2, 128, 1, 104, 0x82]
+                    } else {
+                        vec![0x08, 0x82]
+                    }
                 };
                 start_payload.resize(90, 0);
                 let mut end_payload = match selected {
@@ -509,6 +514,9 @@ fn report_after(
     if two_fragments {
         assert_eq!(up.svc, late_av1 || (missing_dd && !missing_av1));
         assert_eq!(up.dd_source.engaged(), missing_dd);
+        if profile == ReportProfile::MissingDd {
+            assert_eq!(up.media_sizes.available(), &[(640, 360)]);
+        }
         assert!(!up.one_dd.engaged(0));
         assert_eq!(up.av1_packets.is_active(), late_av1);
         assert_eq!(

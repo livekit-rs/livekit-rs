@@ -155,7 +155,8 @@ pub(crate) struct DdPipeline {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Payload {
+struct Payload<'a> {
+    resolutions: &'a [u8],
     spatial: i32,
     temporal: u8,
     key: bool,
@@ -173,7 +174,7 @@ fn byte(data: &[u8], index: &mut usize) -> Option<u8> {
 }
 // VP9 descriptor length validation; selector decisions remain in the
 // existing fixed-Go spatial-first VP9 consumer. Source bytes are never changed.
-fn vp9(data: &[u8]) -> Option<Payload> {
+fn vp9(data: &[u8]) -> Option<Payload<'_>> {
     let flags = *data.first()?;
     let mut i = 1;
     if flags & 0x80 != 0 {
@@ -206,10 +207,13 @@ fn vp9(data: &[u8]) -> Option<Payload> {
             return None;
         }
     }
+    let mut resolutions = &data[..0];
     if flags & 2 != 0 {
         let ss = byte(data, &mut i)?;
         if ss & 0x10 != 0 {
+            let start = i;
             skip(data, &mut i, 4 * (usize::from(ss >> 5) + 1))?;
+            resolutions = &data[start..i];
         }
         if ss & 8 != 0 {
             let n = byte(data, &mut i)?;
@@ -239,6 +243,7 @@ fn vp9(data: &[u8]) -> Option<Payload> {
                 }
         });
     Some(Payload {
+        resolutions,
         spatial,
         temporal,
         key,
@@ -399,6 +404,7 @@ impl MediaEngine {
         }
         let mut info = if blank {
             Payload {
+                resolutions: &[],
                 spatial: 0,
                 temporal: 0,
                 key: false,
@@ -414,6 +420,7 @@ impl MediaEngine {
                     v
                 }
                 Codec::Av1 => Payload {
+                    resolutions: &[],
                     spatial: 0,
                     temporal: 0,
                     key: av1_key(&packet.payload),
@@ -430,6 +437,7 @@ impl MediaEngine {
             v
         });
         let mut admissions = ForwardingAdmissions::new(observation.as_slice());
+        let mut limits = crate::forward::LayerChanges::default();
         let mut changed = false;
         let mut want_pli = [false; 3];
         {
@@ -464,6 +472,25 @@ impl MediaEngine {
                 }
                 if codec == Codec::Vp9 {
                     up.svc = true;
+                    // Without DD, BufferBase reads the VP9 scalability structure
+                    // on keyframes before the subscriber selects this packet.
+                    if info.key && !info.resolutions.is_empty() && info.resolutions.len() <= 12 {
+                        let mut sizes = [(0, 0); 3];
+                        for (size, row) in sizes.iter_mut().zip(info.resolutions.chunks_exact(4)) {
+                            *size = (
+                                u32::from(u16::from_be_bytes([row[0], row[1]])),
+                                u32::from(u16::from_be_bytes([row[2], row[3]])),
+                            );
+                        }
+                        let multiple = crate::video_dimensions::multiple_spatial_layers(
+                            &up.spec.codecs, &up.mime,
+                        );
+                        limits = Self::observe_video_sizes(
+                            up, downs, events, info.spatial, multiple,
+                            &sizes[..info.resolutions.len() / 4],
+                            transports.get(&tid).is_some_and(|t| t.spec.one_shot), now,
+                        );
+                    }
                 } else {
                     up.observe_missing_av1_dd();
                 }
@@ -477,6 +504,7 @@ impl MediaEngine {
                 );
             }
             if up.muted {
+                limits.apply(self, ui, now, false);
                 return;
             }
             let available = up.available(now);
@@ -715,9 +743,7 @@ impl MediaEngine {
             );
         }
         self.record_forwarding_cohort(&admissions, Instant::now(), dequeued);
-        if changed {
-            self.update_dynacast(ui, now);
-        }
+        limits.apply(self, ui, now, changed);
     }
 }
 #[cfg(test)]
