@@ -164,12 +164,17 @@ impl FecSendFlow {
 
     /// Remember that the frame with `timestamp` is a key frame, as the forwarding pass knows it.
     pub(crate) fn note_frame(&mut self, timestamp: u32, key: bool) {
-        if self.key_frames.insert(timestamp, key).is_none() {
-            self.key_order.push_back(timestamp);
-            if self.key_order.len() > MAX_TRACKED_FRAME_TIMESTAMPS {
-                if let Some(oldest) = self.key_order.pop_front() {
-                    self.key_frames.remove(&oldest);
-                }
+        // Match Go Encoder.encode's frameKey latch even if several
+        // fragments are queued before the pacer reads their timestamp.
+        if let Some(known) = self.key_frames.get_mut(&timestamp) {
+            *known |= key;
+            return;
+        }
+        self.key_frames.insert(timestamp, key);
+        self.key_order.push_back(timestamp);
+        if self.key_order.len() > MAX_TRACKED_FRAME_TIMESTAMPS {
+            if let Some(oldest) = self.key_order.pop_front() {
+                self.key_frames.remove(&oldest);
             }
         }
     }
@@ -532,6 +537,22 @@ mod tests {
         assert!(flow.set_protection(want));
         assert!(!flow.set_protection(want), "the same setting is a no-op");
         assert_eq!(flow.protection(), want);
+    }
+
+    #[test]
+    fn queued_keyframe_fragments_keep_the_start_flag_until_the_next_frame() {
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
+        fixed(&mut flow);
+        // Packet forwarding can queue the continuation before the pacer
+        // drains the start packet. Only the start identifies the keyframe.
+        flow.note_frame(1000, true);
+        flow.note_frame(1000, false);
+        flow.note_frame(4000, false);
+        let frame = [media(1, 1000, false, &[1; 400]), media(2, 1000, true, &[2; 400])];
+        let _ = flow.encode(&frame, 0);
+        assert_eq!(flow.encoder.frame(), (1000, true));
+        let _ = flow.encode(&[media(3, 4000, true, &[3; 400])], 33_000_000);
+        assert_eq!(flow.encoder.frame(), (4000, false));
     }
 
     #[test]
