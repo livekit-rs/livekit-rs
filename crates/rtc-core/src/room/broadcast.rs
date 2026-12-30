@@ -30,6 +30,12 @@ impl Room {
         if r.is_disconnected() {
             return;
         }
+        // Hold rows in arrival order across the handshake. Filtering here
+        // would touch the replay cache before these updates can be sent.
+        if !r.ready {
+            r.queued_updates.extend(infos);
+            return;
+        }
         let mut out = Vec::with_capacity(infos.len());
         for info in infos {
             // `:101-114`: an outdated row is dropped, and the read still moves its entry to the front.
@@ -39,16 +45,6 @@ impl Room {
                 continue;
             }
             if &info.sid != recipient && info.permission.hidden {
-                continue;
-            }
-            if !r.ready {
-                let keep = r
-                    .queued_updates
-                    .get(&info.sid)
-                    .is_none_or(|q| q.version <= info.version);
-                if keep {
-                    r.queued_updates.insert(info.sid.clone(), info);
-                }
                 continue;
             }
             r.update_cache.insert(
@@ -72,9 +68,7 @@ impl Room {
         // (`participant_signal.go:257` then `:260-264`, `:270` then `:276-279`).
         self.resend_data_demand(sid);
         let queued: Vec<ParticipantInfo> = match self.participants.get_mut(sid) {
-            Some(p) => std::mem::take(&mut p.queued_updates)
-                .into_values()
-                .collect(),
+            Some(p) => std::mem::take(&mut p.queued_updates),
             None => return,
         };
         if !queued.is_empty() {

@@ -190,7 +190,7 @@ impl Room {
             track_settings: HashMap::new(),
             update_cache: Default::default(),
             ready: false,
-            queued_updates: BTreeMap::new(),
+            queued_updates: Vec::new(),
             generation: SessionGeneration::default(),
             signal_connected: true,
             signal_closed_at: None,

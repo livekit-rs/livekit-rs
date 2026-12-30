@@ -240,7 +240,7 @@ pub(crate) struct Participant {
     /// Join/Reconnect response delivered; other signals may flow.
     pub ready: bool,
     /// ParticipantUpdates generated before `ready`.
-    pub queued_updates: BTreeMap<ParticipantSid, ParticipantInfo>,
+    pub queued_updates: Vec<ParticipantInfo>,
     pub generation: SessionGeneration,
     pub signal_connected: bool,
     pub signal_closed_at: Option<Instant>,

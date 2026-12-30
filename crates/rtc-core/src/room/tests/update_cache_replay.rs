@@ -508,3 +508,38 @@ fn the_publishers_row_a_subscribe_reads_is_a_touching_get() {
         "and the deciding read still moved it to the front"
     );
 }
+
+#[test]
+fn handshake_updates_preserve_identity_replacement_order_and_filter_late_versions() {
+    let (mut room, now) = room();
+    let watcher = room.join(params("observer", 17, true), now).unwrap();
+    room.take_effects();
+    let mut old = room.participants[&watcher.sid].info.clone();
+    old.sid = ParticipantSid("PA_z".into());
+    old.identity = Identity("same".into());
+    old.version = 4;
+    old.state = ParticipantState::Active;
+    let mut gone = old.clone();
+    gone.version = 5;
+    gone.state = ParticipantState::Disconnected;
+    let mut next = old.clone();
+    next.sid = ParticipantSid("PA_a".into());
+    next.version = 1;
+    next.state = ParticipantState::Joined;
+    room.participants.get_mut(&watcher.sid).unwrap().ready = false;
+    for row in [&old, &gone, &old, &next] {
+        room.send_participant_updates(&watcher.sid, vec![row.clone()], now);
+    }
+    assert!(rows_to(&mut room, &watcher.sid).is_empty());
+    assert!(cached(&room, &watcher.sid, &old.sid).is_none());
+    let mut resume = params("observer", 17, true);
+    resume.reconnect = true;
+    resume.participant_sid = Some(watcher.sid.clone());
+    room.join(resume, now).unwrap();
+    let signals = signals_to(&room.take_effects(), &watcher.sid);
+    assert!(matches!(signals.first(), Some(SignalEvent::Reconnect(_))));
+    let SignalEvent::ParticipantUpdate(rows) = &signals[1] else {
+        panic!("held participant updates must follow reconnect");
+    };
+    assert_eq!(rows, &[old, gone, next]);
+}
