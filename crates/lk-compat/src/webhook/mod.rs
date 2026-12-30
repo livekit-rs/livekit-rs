@@ -127,10 +127,6 @@ struct Item {
 struct QueueEntry {
     id: u64,
     tx: mpsc::Sender<Item>,
-    /// Items held by the queue. Both the enqueueing side and the worker mutate it
-    /// under this lock, which is what makes the recorded length the post-push
-    /// depth Go reads from its mutex-guarded deque (`resource_queue.go:85-99`).
-    depth: Arc<Mutex<usize>>,
     worker: JoinHandle<()>,
 }
 
@@ -442,13 +438,14 @@ impl Inner {
         };
         let mut map = urlq.queues.lock().unwrap_or_else(|e| e.into_inner());
         if self.state.load(Ordering::SeqCst) != OPEN {
+            drop(map);
             let item = make_item();
             self.note_drop(&item.url, &item.event, "notifier is closed");
             return Err(WebhookError::Closed);
         }
         // Go timestamps each resourceQueue.Enqueue independently, after
         // destination lookup. Earlier destinations must not age this item.
-        let mut item = Some(make_item());
+        let item = make_item();
         // A closed channel (idle retirement racing the lookup) is replaced once.
         for _ in 0..2 {
             if !map.contains_key(key) {
@@ -462,13 +459,11 @@ impl Inner {
                 };
                 let id = self.next_queue_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = mpsc::channel(self.max_depth);
-                let depth = Arc::new(Mutex::new(0usize));
                 let worker = runtime.spawn(run_worker(
                     self.clone(),
                     urlq.clone(),
                     key.to_string(),
                     id,
-                    depth.clone(),
                     idle_timeout,
                     rx,
                 ));
@@ -477,47 +472,39 @@ impl Inner {
                     QueueEntry {
                         id,
                         tx,
-                        depth,
                         worker,
                     },
                 );
             }
-            let (tx, depth) = {
-                let entry = map.get(key).expect("queue present");
-                (entry.tx.clone(), entry.depth.clone())
-            };
-            let mut held = depth.lock().unwrap_or_else(|e| e.into_inner());
-            // Reserve before the push and release it under the same lock as the
-            // worker's pop, so the recorded length is the depth with this item in it.
-            *held += 1;
-            match tx.try_send(item.take().expect("item present")) {
-                Ok(()) => {
-                    let q_len = *held;
-                    drop(held);
+            let tx = map.get(key).expect("queue present").tx.clone();
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    // The reservation counts this item before the worker can take it.
+                    // A separate counter can lag a receive and exceed max_depth.
+                    let q_len = tx.max_capacity() - tx.capacity();
+                    permit.send(item);
+                    drop(map);
                     self.stats.record_queue_length(q_len);
                     return Ok(());
                 }
-                Err(mpsc::error::TrySendError::Full(i)) => {
-                    *held -= 1;
-                    drop(held);
-                    self.note_drop(&i.url, &i.event, REASON_QUEUE_FULL);
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    // As in Go, invoke the processed hook outside the queue lock.
+                    // It may synchronously notify another resource at this URL.
+                    drop(map);
+                    self.note_drop(&item.url, &item.event, REASON_QUEUE_FULL);
                     self.stats.inc_drop(REASON_QUEUE_FULL);
-                    self.report(&i, analytics::Report::dropped_at_enqueue());
+                    self.report(&item, analytics::Report::dropped_at_enqueue());
                     return Err(WebhookError::QueueFull);
                 }
-                Err(mpsc::error::TrySendError::Closed(i)) => {
-                    *held -= 1;
-                    drop(held);
+                Err(mpsc::error::TrySendError::Closed(())) => {
                     map.remove(key);
-                    item = Some(i);
                 }
             }
         }
-        if let Some(i) = item {
-            self.note_drop(&i.url, &i.event, REASON_QUEUE_CLOSED);
-            self.stats.inc_drop(REASON_QUEUE_CLOSED);
-            self.report(&i, analytics::Report::dropped_at_enqueue());
-        }
+        drop(map);
+        self.note_drop(&item.url, &item.event, REASON_QUEUE_CLOSED);
+        self.stats.inc_drop(REASON_QUEUE_CLOSED);
+        self.report(&item, analytics::Report::dropped_at_enqueue());
         Err(WebhookError::Closed)
     }
 
@@ -625,7 +612,6 @@ async fn run_worker(
     urlq: Arc<UrlQueues>,
     key: String,
     id: u64,
-    depth: Arc<Mutex<usize>>,
     idle_timeout: Duration,
     mut rx: mpsc::Receiver<Item>,
 ) {
@@ -638,12 +624,6 @@ async fn run_worker(
                 None => return,
             },
         };
-        {
-            let mut held = depth
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *held = held.saturating_sub(1);
-        }
         if inner.state.load(Ordering::SeqCst) == DROPPING {
             // Go's `Stop(true)` makes the worker return without processing its
             // backlog, so an abandoned item gets no series either.
@@ -819,6 +799,46 @@ mod tests {
         }).await.unwrap();
         n.stop(true).await;
         assert_eq!(n.dropped_count(), 10_002);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_egress_queue_hook_can_enqueue_another_recording() {
+        use lk_protocol::livekit as pb;
+
+        fn started(id: &str) -> pb::WebhookEvent {
+            pb::WebhookEvent {
+                event: "egress_started".into(),
+                egress_info: Some(pb::EgressInfo {
+                    egress_id: id.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
+
+        struct Hook(std::sync::Weak<Inner>);
+        impl analytics::AnalyticsSink for Hook {
+            fn send_event(&self, _: pb::AnalyticsEvent) {
+                let inner = self.0.upgrade().unwrap();
+                // Fail promptly instead of hanging if the callback runs under the lock.
+                assert!(inner.urls[0].queues.try_lock().is_ok());
+                WebhookNotifier { inner }
+                    .notify_webhook_with_extras(started("EG_b"), &[])
+                    .unwrap();
+            }
+        }
+
+        let mut c = cfg(&["http://127.0.0.1:1/hook"], "key");
+        c.max_depth = 1;
+        let n = WebhookNotifier::new(&c, keys(), false).unwrap();
+        n.attach_analytics(Arc::new(Hook(Arc::downgrade(&n.inner))));
+        n.notify_webhook_with_extras(started("EG_a"), &[]).unwrap();
+        assert!(matches!(
+            n.notify_webhook_with_extras(started("EG_a"), &[]),
+            Err(WebhookError::QueueFull)
+        ));
+        assert_eq!(n.inner.urls[0].queues.lock().unwrap().len(), 2);
+        n.stop(false).await;
     }
 
     #[test]
@@ -1848,7 +1868,6 @@ mod extra_tests {
             QueueEntry {
                 id: 77,
                 tx: tx.clone(),
-                depth: Arc::new(Mutex::new(1)),
                 worker: tokio::spawn(async {}),
             },
         );
