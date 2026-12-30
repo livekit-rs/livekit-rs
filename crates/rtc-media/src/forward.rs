@@ -3735,7 +3735,7 @@ impl MediaEngine {
             if up_by_sid.get(&u.sid) != Some(&ui) {
                 continue;
             }
-            let s = u.scorer.update(now);
+            let s = u.update_ingress_quality(now);
             record(&u.publisher, QualityTrack::Published(u.sid.clone()), s);
         }
         for (_, d) in downs.iter_mut() {
@@ -3757,7 +3757,7 @@ impl MediaEngine {
         &mut self,
         tid: TransportId,
         s: MediaIngressStats,
-        now: Instant,
+        _now: Instant,
     ) {
         let Some(&ui) = self.up_by_mid.get(&(tid, s.mid)) else {
             return;
@@ -3765,8 +3765,7 @@ impl MediaEngine {
         let Some(u) = self.ups.get_mut(ui) else {
             return;
         };
-        let delta = u.ingress_delta(s.rid, s.packets);
-        u.scorer.add_sample(delta, s.loss, now);
+        u.observe_ingress(s.rid, s.primary_expected, s.primary_received);
     }
 
     pub(crate) fn on_egress_stats(&mut self, tid: TransportId, s: MediaEgressStats, _now: Instant) {

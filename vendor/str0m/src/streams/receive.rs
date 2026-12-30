@@ -150,6 +150,8 @@ pub(crate) struct StreamRxStats {
     bytes: u64,
     /// count of packets received, including retransmissions
     packets: u64,
+    primary_expected: u64,
+    primary_received: u64,
     /// count of received packets that carry media payload (not padding-only),
     /// including repaired packets: fixed LiveKit stream trackers observe these
     media_packets: u64,
@@ -1101,8 +1103,15 @@ impl StreamRx {
             self.register.as_mut().unwrap()
         };
 
+        let previous_max = register.max_seq();
         let is_new_packet = register.update(seq_no, now, header.timestamp, clock_rate.get());
         let hole_fill = register.filled_hole();
+        // Keep wire loss independent of RTCP report timing and repair charges.
+        // The outer RTX sequence belongs to a different sequence space.
+        if !is_repair && is_new_packet {
+            self.stats.primary_expected += previous_max.map_or(1, |max| seq_no.saturating_sub(*max));
+            self.stats.primary_received += 1;
+        }
         if !is_repair && let Some(queue) = &mut self.publisher_nack {
             queue.received(*seq_no, now);
         }
@@ -1660,6 +1669,8 @@ impl StreamRxStats {
             rid: midrid.rid(),
             bytes: self.bytes,
             packets: self.packets,
+            primary_expected: self.primary_expected,
+            primary_received: self.primary_received,
             firs: self.firs,
             plis: self.plis,
             nacks: self.nacks,

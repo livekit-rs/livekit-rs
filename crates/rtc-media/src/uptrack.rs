@@ -97,6 +97,29 @@ impl LayerStat {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IngressWindow {
+    rid: Option<Rid>,
+    baseline: (u64, u64),
+    latest: Option<(u64, u64)>,
+}
+
+impl IngressWindow {
+    fn sample(&mut self, scorer: &mut Scorer, now: Instant) {
+        let Some((expected, received)) = self.latest.take() else {
+            return;
+        };
+        let (prev_expected, prev_received) = self.baseline;
+        self.baseline = (expected, received);
+        let span = expected.saturating_sub(prev_expected);
+        // Clamp once per RID per scoring window. Repairs in one layer cannot
+        // offset losses on another (Go RTPStatsBase deltaInfo).
+        let lost = span.saturating_sub(received.saturating_sub(prev_received));
+        let loss = (span > 0).then(|| lost as f32 / span as f32);
+        scorer.add_sample(span, loss, now);
+    }
+}
+
 pub(crate) struct UpTrack {
     pub media_sizes: crate::video_dimensions::VideoDimensions,
     /// Fixed Go StreamTrackerManager packet trackers per simulcast layer
@@ -156,8 +179,8 @@ pub(crate) struct UpTrack {
     last_audio_time: Option<MediaTime>,
     pub dynacast: Option<Dynacast>,
     pub scorer: Scorer,
-    /// Last cumulative ingress packet counter per rid (stats deltas).
-    pub ingress_packets: Vec<(Option<Rid>, u64)>,
+    /// Ingress sequence and reception counters per RID.
+    pub ingress_packets: Vec<IngressWindow>,
     pub stopped_reported: bool,
     pub svc: bool,
     pub av1: crate::av1::Receiver,
@@ -1949,15 +1972,24 @@ impl UpTrack {
         !self.svc && self.layers.len() > 1
     }
 
-    pub(crate) fn ingress_delta(&mut self, rid: Option<Rid>, total: u64) -> u64 {
-        if let Some(e) = self.ingress_packets.iter_mut().find(|(r, _)| *r == rid) {
-            let d = total.saturating_sub(e.1);
-            e.1 = total;
-            d
+    pub(crate) fn observe_ingress(&mut self, rid: Option<Rid>, expected: u64, received: u64) {
+        let latest = Some((expected, received));
+        if let Some(window) = self.ingress_packets.iter_mut().find(|w| w.rid == rid) {
+            window.latest = latest;
         } else {
-            self.ingress_packets.push((rid, total));
-            total
+            self.ingress_packets.push(IngressWindow {
+                rid,
+                latest,
+                ..Default::default()
+            });
         }
+    }
+
+    pub(crate) fn update_ingress_quality(&mut self, now: Instant) -> f64 {
+        for window in &mut self.ingress_packets {
+            window.sample(&mut self.scorer, now);
+        }
+        self.scorer.update(now)
     }
 }
 
@@ -1969,6 +2001,26 @@ mod active_dd_tests;
 mod svc_tests {
     use super::*;
     use str0m::media::Frequency;
+    #[test]
+    fn ingress_quality_counts_sequence_gaps_after_late_repairs_per_layer() {
+        let start = Instant::now();
+        for (received, expected_score) in [(955, 64.0), (1000, 100.0)] {
+            let mut up = track(start);
+            up.scorer = Scorer::started("video/VP8", start);
+            up.observe_ingress(None, 900, 850);
+            up.observe_ingress(None, 1000, received);
+            // A repair from a prior window on another layer must not
+            // erase this layer's remaining gaps.
+            up.ingress_packets.push(IngressWindow {
+                rid: Some(Rid::from("h")),
+                baseline: (100, 50),
+                latest: Some((100, 100)),
+            });
+            let score = up.update_ingress_quality(start + Duration::from_secs(5));
+            assert!((score - expected_score).abs() < 0.001, "{score}");
+        }
+    }
+
     pub(super) fn track(now: Instant) -> UpTrack {
         UpTrack::new(
             PublishedTrackSpec {
@@ -2935,7 +2987,8 @@ mod svc_tests {
         );
         assert_eq!(up.sid, sid);
         let before_transport = up.bitrate_observation().generation;
-        up.ingress_delta(None, 900);
+        up.observe_ingress(None, 900, 880);
+        up.update_ingress_quality(now);
         up.svc = true;
         up.rebind_source(
             TransportId::next(),
@@ -2946,7 +2999,7 @@ mod svc_tests {
             now + Duration::from_millis(2300),
         );
         assert_ne!(up.bitrate_observation().generation, before_transport);
-        assert_eq!(up.ingress_delta(None, 4), 4);
+        assert!(up.ingress_packets.is_empty());
         assert!(!up.svc);
     }
 

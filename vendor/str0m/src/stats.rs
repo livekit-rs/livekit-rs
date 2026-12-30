@@ -201,6 +201,10 @@ pub struct MediaIngressStats {
     pub bytes: u64,
     /// Total number of rtp packets received, including retransmissions.
     pub packets: u64,
+    /// Cumulative primary RTP sequence span, including gaps.
+    pub primary_expected: u64,
+    /// Unique primary packets received, including late arrivals and RTX repairs.
+    pub primary_received: u64,
     /// Number of firs sent.
     pub firs: u64,
     /// Number of plis sent.
@@ -243,6 +247,8 @@ impl MediaIngressStats {
             mid: self.mid,
             rid: self.rid,
             bytes: self.bytes + other.bytes,
+            primary_expected: self.primary_expected + other.primary_expected,
+            primary_received: self.primary_received + other.primary_received,
             packets: self.packets + other.packets,
             firs: self.firs + other.firs,
             plis: self.plis + other.plis,
