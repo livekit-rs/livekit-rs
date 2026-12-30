@@ -27,6 +27,9 @@ pub(crate) struct Admission {
     pending: Option<PendingStructure>,
     pending_clock: Option<PendingClock>,
     pending_mask: Option<(u16, u32)>,
+    mask_sequences: packet_receiver::FrameClock,
+    last_mask: Option<(u64, u32)>,
+    pending_maximum: Option<(usize, usize)>,
     rate_restart: bool,
     structure: Option<Structure>,
     frames: packet_receiver::FrameClock,
@@ -57,6 +60,7 @@ struct PendingClock {
 struct PendingMask {
     offset: i16,
     active: u32,
+    maximum: Option<(usize, usize)>,
 }
 
 impl Admission {
@@ -99,8 +103,11 @@ impl Admission {
             self.changed_at = 0;
             self.attached_at = 0;
             self.pending_mask = None;
+            self.pending_maximum = None;
+            self.last_mask = None;
             self.rate_restart = true;
         }
+        let (extended, _) = self.mask_sequences.advance(sequence, None);
         if invalid_attachment
             || frame < self.changed_at
             || (attached.is_some() && frame < self.attached_at)
@@ -123,13 +130,18 @@ impl Admission {
                 changed_at: self.changed_at,
             });
         }
-        if !supported
-            && let Some(active) = active
-            && self.pending_mask.is_none_or(|previous| {
-                (1..=32768).contains(&sequence.wrapping_sub(previous.0))
-            })
+        if let Some(active) = active
+            && self.last_mask.is_none_or(|(last, _)| extended > last)
         {
-            self.pending_mask = Some((sequence, active));
+            let previous = self.last_mask.replace((extended, active));
+            if !supported {
+                self.pending_mask = Some((sequence, active));
+                if previous.map_or(0, |(_, mask)| mask) != active
+                    && let Some(structure) = self.structure.as_ref()
+                {
+                    merge_rate_limit(&mut self.pending_maximum, structure, active);
+                }
+            }
         }
         if !supported {
             self.record_discard(restarted);
@@ -165,6 +177,7 @@ impl str0m::rtp::VideoAdmission for Admission {
                     header.ext_vals.user_values.set(PendingMask {
                         offset: sequence.wrapping_sub(header.sequence_number) as i16,
                         active,
+                        maximum: self.pending_maximum.take(),
                     });
                 }
                 return supported;
@@ -1460,7 +1473,11 @@ impl RateParser {
         }
         let sequence = i128::from(sequence);
         if let Some(mask) = values.user_values.get::<PendingMask>() {
-            self.update_mask(sequence + i128::from(mask.offset), mask.active);
+            let position = sequence + i128::from(mask.offset);
+            if self.active.is_none_or(|(last, _)| position > last) {
+                self.active = Some((position, mask.active));
+                self.maximum = mask.maximum;
+            }
         }
         let descriptor = descriptor::parse(&raw.0, self.structure.as_ref())?;
         if let Some(structure) = descriptor.attached {
@@ -1494,16 +1511,31 @@ impl RateParser {
         let Some(structure) = self.structure.as_ref() else {
             return;
         };
-        let maximum = self.maximum.insert((0, 0));
-        for template in &structure.templates {
-            if template.indications.iter().enumerate().any(|(target, dti)| {
-                *dti != 0 && mask & (1 << target) != 0
-            }) {
-                maximum.0 = maximum.0.max(usize::from(template.spatial));
-                maximum.1 = maximum.1.max(usize::from(template.temporal));
-            }
+        merge_rate_limit(&mut self.maximum, structure, mask);
+    }
+}
+
+// Go SetMaxLayer validates each axis independently. Fold all transitions
+// before the next admitted sample, even if the mask returns to its old value.
+fn merge_rate_limit(pending: &mut Option<(usize, usize)>, structure: &Structure, mask: u32) {
+    let mut maximum = (0, 0);
+    for template in &structure.templates {
+        if template.indications.iter().enumerate().any(|(target, dti)| {
+            *dti != 0 && mask & (1 << target) != 0
+        }) {
+            maximum.0 = maximum.0.max(usize::from(template.spatial));
+            maximum.1 = maximum.1.max(usize::from(template.temporal));
         }
     }
+    if let Some(previous) = *pending {
+        if maximum.0 > crate::layers::MAX_SPATIAL as usize {
+            maximum.0 = previous.0;
+        }
+        if maximum.1 > crate::layers::MAX_TEMPORAL as usize {
+            maximum.1 = previous.1;
+        }
+    }
+    *pending = Some(maximum);
 }
 
 #[test]
@@ -1629,6 +1661,47 @@ fn dd_rate_recovers_rejected_template_and_orders_pending_masks() {
         assert_eq!(receive(3, &[0xc3, 0, 5, 68]), Some((3, Some((0, 0)))));
         assert_eq!(receive(5, &[0xc3, 0, 6, 68]), Some((3, Some((0, 4)))));
         assert_eq!(receive(6, &[0xc3, 0, 7, 68]), Some((3, None)));
+    }
+}
+
+#[test]
+fn dd_rate_retains_valid_limit_through_a_burst_of_rejected_layers() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for (last_rejected, wrap) in [(false, false), (true, false), (true, true)] {
+        let mut admission = Admission::default();
+        let mut rates = RateParser::default();
+        let mut receive = |step: u16, bytes: &[u8]| {
+            let sequence = if wrap {
+                [65533u64, 65535, 65536, 65537, 65534][usize::from(step - 1)]
+            } else {
+                u64::from(step)
+            };
+            let mut header = str0m::rtp::RtpHeader {
+                sequence_number: sequence as u16,
+                ..Default::default()
+            };
+            header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+            if !admission.admit(Codec::Av1, &mut header, &[1], None) {
+                return None;
+            }
+            rates.parse(&header.ext_vals, sequence).unwrap().maximum
+        };
+        assert_eq!(receive(1, &[0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0]), Some((0, 4)));
+        // Go applies the zero mask immediately, then ignores T4 as a new
+        // temporal ceiling. Returning to the original mask must not lose T0.
+        assert_eq!(receive(2, &[0xc4, 0, 2, 64]), None);
+        let update = if last_rejected {
+            assert_eq!(receive(3, &[0xc4, 0, 3, 68]), None);
+            if wrap {
+                // An older zero mask must not undo the update at sequence 0.
+                assert_eq!(receive(5, &[0xc4, 0, 4, 64]), None);
+            }
+            receive(4, &[0xc3, 0, 5])
+        } else {
+            receive(3, &[0xc3, 0, 3, 68])
+        };
+        assert_eq!(update, Some((0, 0)));
+        assert_eq!(rates.active.unwrap().1, 1);
     }
 }
 
