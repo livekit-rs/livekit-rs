@@ -884,11 +884,12 @@ impl Session {
             || media.video_feedback.iter().any(|f| f.pt == pt && f.transport_cc)
     }
 
-    // Go's unbound repair writer reads the TWCC ID installed on its
-    // primary video buffer, including the primary codec's feedback gate.
-    fn fec_transport_sequence(
+    // Go binds TWCC per receiver. FlexFEC uses the primary buffer, while
+    // RTX has its own binding independent of primary codec feedback.
+    fn publisher_transport_sequence(
         media: Option<&Media>,
         active_pt: Option<Pt>,
+        rtx: bool,
         session_exts: &ExtensionMap,
         header: &RtpHeader,
         buf: &[u8],
@@ -897,9 +898,11 @@ impl Session {
             // Direct API streams do not have an SDP feedback table.
             return header.ext_vals.transport_cc;
         };
-        if !media.video_feedback.iter().any(|f| {
-            f.transport_cc && active_pt.is_none_or(|pt| pt == f.pt)
-        }) {
+        if !rtx
+            && !media.video_feedback.iter().any(|f| {
+                f.transport_cc && active_pt.is_none_or(|pt| pt == f.pt)
+            })
+        {
             return None;
         }
         let map = media.remote_extmap();
@@ -1117,9 +1120,10 @@ impl Session {
         // transport feedback even when the decoder rejects the payload type.
         if self.enable_twcc_feedback
             && let Some(profile) = &mut self.livekit_publisher_twcc
-            && let Some(transport_cc) = Self::fec_transport_sequence(
+            && let Some(transport_cc) = Self::publisher_transport_sequence(
                 self.medias.iter().find(|m| m.mid() == primary.mid()),
                 primary.receive_traffic.active_payload_type(),
+                false,
                 &self.exts,
                 &header,
                 buf,
@@ -1610,10 +1614,26 @@ impl Session {
         }
 
         // Record authenticated wire RTP before logical media de-duplication.
-        if let Some(transport_cc) = header.ext_vals.transport_cc
-            && (ssrc.is_probe() || self.medias.iter().find(|m| m.mid() == mid)
-                .is_some_and(|m| Self::allows_twcc(m, pt)))
-        {
+        let transport_cc = if ssrc.is_probe() {
+            header.ext_vals.transport_cc
+        } else if self.livekit_publisher_twcc.is_some() && packet_params.spec().codec.is_video() {
+            self.medias.iter().find(|m| m.mid() == mid).and_then(|media| {
+                Self::publisher_transport_sequence(
+                    Some(media),
+                    Some(pt),
+                    is_repair,
+                    &self.exts,
+                    &header,
+                    buf,
+                )
+            })
+        } else {
+            header.ext_vals.transport_cc.filter(|_| {
+                self.medias.iter().find(|m| m.mid() == mid)
+                    .is_some_and(|m| Self::allows_twcc(m, pt))
+            })
+        };
+        if let Some(transport_cc) = transport_cc {
             if let Some(profile) = &mut self.livekit_publisher_twcc {
                 let video_twcc = if ssrc.is_probe() {
                     // Pion binds SSRC 0 to an implicit video receiver. The

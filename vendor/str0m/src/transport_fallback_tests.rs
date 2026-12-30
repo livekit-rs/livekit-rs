@@ -733,6 +733,48 @@ fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
 }
 
 #[test]
+fn publisher_twcc_uses_mid_extension_and_independent_rtx_feedback() {
+    let mut leg = RepairLeg::with_publisher(false, true);
+    leg.session.enable_twcc_feedback = true;
+    leg.session.enable_livekit_publisher_twcc();
+    leg.media(100);
+    let mut map = ExtensionMap::empty();
+    map.set(7, Extension::TransportSequenceNumber);
+    let media = &mut leg.session.medias[0];
+    media.set_remote_extmap(map);
+    media.video_feedback.push(crate::media::VideoFeedback {
+        pt: leg.media_pt.into(),
+        nack: true,
+        pli: true,
+        fir: false,
+        remb: false,
+        transport_cc: true,
+    });
+
+    // RTX has its own TWCC binding even without transport-cc on VP8.
+    for (seq, id, rtx, enabled, expected) in [
+        (101u16, 3u8, false, true, false),
+        (102, 7, false, true, true),
+        (103, 7, false, false, false),
+        (104, 3, true, false, false),
+        (105, 7, true, false, true),
+    ] {
+        leg.session.medias[0].video_feedback[0].transport_cc = enabled;
+        let before = leg.session.twcc_rx_register.max_seq();
+        let mut bytes = if rtx {
+            leg.bytes_for(201, leg.rtx_pt, seq, &[0, 99, 0x10, 0, 1])
+        } else {
+            leg.bytes_for(101, leg.media_pt, seq, &[0x10, 0, 1])
+        };
+        bytes[16] = (id << 4) | 1;
+        let header = RtpHeader::parse(&bytes, &leg.exts).unwrap();
+        let wire = leg.tx.protect_rtp(&bytes, &header, u64::from(seq));
+        leg.session.handle_rtp_receive(leg.now, &wire);
+        assert_eq!(leg.session.twcc_rx_register.max_seq() != before, expected, "seq={seq}");
+    }
+}
+
+#[test]
 fn fec_twcc_uses_the_primary_mids_extension_and_codec_feedback() {
     let mut leg = RepairLeg::with_publisher(true, true);
     leg.session.enable_twcc_feedback = true;
