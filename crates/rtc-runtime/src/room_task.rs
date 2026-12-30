@@ -843,7 +843,7 @@ impl RoomTask {
                         };
                         if let Some(recording) = self.recording.as_mut() {
                             recording.registered(
-                                &self.room.info().sid,
+                                self.room.sid(),
                                 handle.identity.clone(),
                                 handle.participant_sid.clone(),
                             );
@@ -1085,7 +1085,7 @@ impl RoomTask {
                 identity,
                 reply,
             } => {
-                let result = if self.room.is_closed() || self.room.info().sid != room_sid {
+                let result = if self.room.is_closed() || self.room.sid() != &room_sid {
                     Err(ApiError::NotFound("room generation changed".into()))
                 } else {
                     let scope = self.room.get_participant(&identity).ok().and_then(|p| {
@@ -1130,7 +1130,7 @@ impl RoomTask {
                 retired_signal_generation,
                 reply,
             } => {
-                let result = if self.room.info().sid != room_sid {
+                let result = if self.room.sid() != &room_sid {
                     Err(ApiError::NotFound("room generation changed".into()))
                 } else if self
                     .room
@@ -1161,7 +1161,7 @@ impl RoomTask {
                 job,
                 reply,
             } => {
-                let result = if self.room.is_closed() || self.room.info().sid != room_sid {
+                let result = if self.room.is_closed() || self.room.sid() != &room_sid {
                     Err(ApiError::NotFound("room generation changed".into()))
                 } else if let Some(position) = self.record_committed_job(*job) {
                     Ok(position)
@@ -1189,7 +1189,7 @@ impl RoomTask {
                 if let Ok(record) = result.as_ref() {
                     self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
                         key: self.room.key().clone(),
-                        room_sid: self.room.info().sid,
+                        room_sid: self.room.sid().clone(),
                         dispatch_id: id.clone(),
                     });
                     // Align with Go (room.go:921): the dispatch leaves the visible
@@ -1214,7 +1214,7 @@ impl RoomTask {
                 dispatch_id,
                 launch_id,
             } => {
-                if self.room.info().sid != room_sid {
+                if self.room.sid() != &room_sid {
                     return;
                 }
                 let drained = match self.agent_inflight.get_mut(&dispatch_id) {
@@ -1261,7 +1261,7 @@ impl RoomTask {
         if let Some(id) = &evicted {
             self.agent_dispatches.remove(id);
             self.emit_agent_work(crate::api::AgentWorkEvent::EvictFinishedDispatch {
-                room_sid: self.room.info().sid,
+                room_sid: self.room.sid().clone(),
                 dispatch_id: id.clone(),
             });
         }
@@ -1546,7 +1546,7 @@ impl RoomTask {
                     } => {
                         if let Some(recording) = self.recording.as_mut() {
                             recording.left(
-                                &self.room.info().sid,
+                                self.room.sid(),
                                 &participant.identity,
                                 &participant.sid,
                                 *reason == rtc_core::model::DisconnectReason::DuplicateIdentity,
@@ -1560,7 +1560,7 @@ impl RoomTask {
                         {
                             self.emit_agent_work(crate::api::AgentWorkEvent::ParticipantLeft {
                                 key: self.room.key().clone(),
-                                room_sid: self.room.info().sid,
+                                room_sid: self.room.sid().clone(),
                                 job_id,
                                 identity: participant.identity.clone(),
                             });
@@ -1593,7 +1593,7 @@ impl RoomTask {
         executor: Arc<crate::automatic_recording::RecordingExecutor>,
     ) {
         self.recording = policy.map(|policy| {
-            rtc_core::auto_egress::RecordingLifecycle::new(self.room.info().sid, policy)
+            rtc_core::auto_egress::RecordingLifecycle::new(self.room.sid().clone(), policy)
         });
         self.recording_executor = Some(executor);
     }
@@ -1663,7 +1663,9 @@ impl RoomTask {
             let emitted = self.emit_agent_work(crate::api::AgentWorkEvent::Launch(Box::new(
                 crate::api::AgentLaunch {
                     key: self.room.key().clone(),
-                    room: self.room.info(),
+                    // Go launchRoomAgents and launchTargetAgents use Room.ToProto()
+                    // while the participant snapshot reflects the current publication.
+                    room: self.room.published_room(),
                     dispatch: dispatch.clone(),
                     participant: participant.clone(),
                     job_type,
@@ -4373,8 +4375,12 @@ mod automatic_recording_owner_tests {
             "duplicate actual owner publication cannot issue another worker attempt"
         );
         let jobs = task.agent_outbox.borrow();
+        let published_room = task.room.published_room();
         let mut publishers = jobs.iter().filter_map(|event| match event {
-            crate::api::AgentWorkEvent::Launch(job) if job.job_type == 1 => job.participant.as_ref(),
+            crate::api::AgentWorkEvent::Launch(job) if job.job_type == 1 => {
+                assert_eq!(job.room, published_room);
+                job.participant.as_ref()
+            }
             _ => None,
         });
         let publisher = publishers.next().expect("first publication launches a publisher job");

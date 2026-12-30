@@ -1587,10 +1587,9 @@ impl Room {
         if self.policy.enable_full_room_in_webhooks {
             return self.published_room();
         }
-        let full = self.info();
         RoomInfo {
-            sid: full.sid,
-            name: full.name,
+            sid: self.info.sid.clone(),
+            name: self.info.name.clone(),
             empty_timeout_s: 0,
             departure_timeout_s: 0,
             max_participants: 0,
