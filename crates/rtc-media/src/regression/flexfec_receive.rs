@@ -125,6 +125,9 @@ enum Fill {
     Repair,
     OverlappingRepairs,
     ReassignedRepair,
+    QueuedBeforeReassign,
+    QueuedBeforeRepeat,
+    QueuedBeforePtChange,
     FreshAfterReassign,
     RestartedMedia,
     ReplacedReceiver,
@@ -321,6 +324,25 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
                         }
                         continue; // The single loss under test.
                     }
+                    if seq == Some(FIRST_SEQ)
+                        && matches!(fill, Fill::QueuedBeforeReassign | Fill::QueuedBeforeRepeat | Fill::QueuedBeforePtChange)
+                    {
+                        // Renegotiate after authentication but before the engine
+                        // consumes the primary packet from the old decoder epoch.
+                        let t = engine.transports.get_mut(&tid).unwrap();
+                        t.rtc.handle_input(Input::Receive(
+                            now,
+                            Receive::new(Protocol::Udp, client_addr, server_addr, wire).unwrap(),
+                        )).unwrap();
+                        if fill == Fill::QueuedBeforeReassign {
+                            reassign(&mut engine);
+                        } else if fill == Fill::QueuedBeforePtChange {
+                            t.rtc.set_fec_pair(repair_ssrc.into(), media_ssrc.into(), (FEC_PT + 1).into());
+                        }
+                        engine.note_fec_pairs(tid, &text, gate);
+                        engine.transports.get_mut(&tid).unwrap().drain_fec(now);
+                        continue;
+                    }
                     engine.handle_datagram(Datagram {
                         transport: tid,
                         proto: Proto::Udp,
@@ -455,6 +477,7 @@ fn recovery_case(gate: bool, fill: Fill) -> Outcome {
     assert!(registered, "the publication must register its RTP");
     match fill {
         Fill::Repair | Fill::OverlappingRepairs | Fill::ReassignedRepair
+        | Fill::QueuedBeforeReassign | Fill::QueuedBeforeRepeat | Fill::QueuedBeforePtChange
         | Fill::FreshAfterReassign | Fill::RestartedMedia | Fill::ReplacedReceiver | Fill::RejectedCodec => {
             assert!(repair_sent, "the publisher must have queued its repair");
         }
@@ -501,11 +524,18 @@ fn fec_rebind_rejects_repairs_when_the_redeclared_codec_is_not_accepted() {
 
 #[test]
 fn fec_rebind_does_not_recover_from_retired_media() {
-    for fill in [Fill::RestartedMedia, Fill::ReplacedReceiver, Fill::ReassignedRepair] {
+    for fill in [
+        Fill::RestartedMedia,
+        Fill::ReplacedReceiver,
+        Fill::ReassignedRepair,
+        Fill::QueuedBeforeReassign,
+        Fill::QueuedBeforePtChange,
+    ] {
         let hit = recovery_case(true, fill);
         assert_eq!(hit.repairs_fed, 1, "{fill:?}");
         assert_eq!(hit.recovered, 0, "{fill:?}");
     }
+    assert_eq!(recovery_case(true, Fill::QueuedBeforeRepeat).recovered, 1);
     let fresh = recovery_case(true, Fill::FreshAfterReassign);
     assert_eq!(fresh.repairs_fed, 1);
     assert_eq!(fresh.recovered, 1);

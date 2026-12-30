@@ -104,19 +104,28 @@ impl FecIngress {
     /// Declare (or re-declare) a repair flow. Re-declaring the same repair SSRC replaces the
     /// pair, matching `fecPair[fec] = base` in Go (`pkg/sfu/buffer/factory.go:243-248`).
     pub fn declare(&mut self, pair: FecPair) {
-        self.protected.insert(pair.media);
-        if let Some(old) = self.pairs.insert(pair.repair, pair)
-            && old.media != pair.media
-            && !self.pairs.values().any(|other| other.media == old.media)
-        {
-            self.protected.remove(&old.media);
+        if self.pairs.get(&pair.repair) == Some(&pair) {
+            return;
         }
+        // A changed payload type also starts a new decoder window. Retire
+        // queued inputs before the same SSRC can be routed to its replacement.
+        self.remove(pair.repair);
+        self.protected.insert(pair.media);
+        self.pairs.insert(pair.repair, pair);
     }
 
     pub(crate) fn remove(&mut self, repair: Ssrc) {
-        if let Some(old) = self.pairs.remove(&repair)
-            && !self.pairs.values().any(|other| other.media == old.media)
-        {
+        let Some(old) = self.pairs.remove(&repair) else {
+            return;
+        };
+        if self.pairs.values().any(|other| other.media == old.media) {
+            // Other repair streams still use this media and its reset markers.
+            // Repair inputs are keyed by media, so check the RTP sender too.
+            self.inputs.retain(|input| !matches!(input,
+                FecInput::Repair { ssrc, wire }
+                    if *ssrc == old.media && crate::fec_egress::wire_ssrc(wire) == Some(repair)
+            ));
+        } else {
             self.protected.remove(&old.media);
             self.inputs.retain(|input| input.ssrc() != old.media);
         }
