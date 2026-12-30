@@ -2139,3 +2139,23 @@ fn audio_frame_cannot_reject_a_pending_video_codec() {
     room.handle_media_event(frame("audio/opus"), now);
     assert!(room.take_effects().is_empty());
 }
+
+#[test]
+fn receiver_without_mid_waits_for_resolved_section() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    let media = audio(&alice.sid, transport, Pending, vec![]);
+    let mut unresolved = media.clone();
+    unresolved.mid.clear();
+    room.take_effects();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(unresolved), now);
+    assert_eq!(room.participants[&alice.sid].pending.len(), 1);
+    assert!(room.take_effects().is_empty());
+    let mid = media.mid.clone();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    let p = &room.participants[&alice.sid];
+    assert!(p.pending.is_empty());
+    assert_eq!(p.deferred_publications.len(), 1);
+    assert_eq!(p.deferred_publications[0].info.mid, mid);
+}

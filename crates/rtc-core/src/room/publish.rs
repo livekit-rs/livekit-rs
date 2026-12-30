@@ -501,6 +501,11 @@ impl Room {
         if p.is_disconnected() || p.publish_transport() != media.transport {
             return;
         }
+        // BindTrack needs a resolved section. Leave the declaration available
+        // for the subsequent notification carrying the receiver's MID.
+        if media.mid.is_empty() {
+            return;
+        }
         // An SDP section may still be waiting for the first RTP codec.
         if !media.mime_type.is_empty() && !media.kind.accepts_media_mime(&media.mime_type) {
             return;
