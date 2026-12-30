@@ -89,7 +89,7 @@ pub(crate) struct DeferredPublication {
     /// The bound info (mid, mime, rids) to publish.
     pub info: TrackInfo,
     /// Video with negotiated RIDs needs a layer snapshot on first RTP.
-    pub requires_rid_snapshot: bool,
+    pub rid_snapshot_mids: HashSet<String>,
     pub sdp_registered: bool,
     /// True when only the first RTP releases it (RID, undeclared SSRC or Go video).
     pub needs_rtp: bool,

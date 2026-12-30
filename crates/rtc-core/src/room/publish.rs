@@ -516,7 +516,7 @@ impl Room {
         let released = p.is_released_cid(cid);
         let owner = p.info.tracks.iter_mut().find_map(|track| {
             let index = track_codec_index(track, cid)?;
-            Some((track, index, true))
+            Some((track, index, None))
         }).or_else(|| {
             // Both m-lines can arrive before DTLS or the first RTP packet.
             // Attach an explicitly declared sibling to the same SID without
@@ -531,12 +531,18 @@ impl Room {
                 {
                     return None;
                 }
-                Some((&mut d.info, index, false))
+                Some((&mut d.info, index, Some(&mut d.rid_snapshot_mids)))
             })
         });
-        if let Some((track, codec_index, visible)) = owner {
+        if let Some((track, codec_index, pending_mids)) = owner {
             if track.kind != media.kind || !p.grants.video.can_publish_source(track.source) {
                 return;
+            }
+            let visible = pending_mids.is_none();
+            if let Some(mids) = pending_mids
+                && media.kind == TrackKind::Video && !media.rids.is_empty()
+            {
+                mids.insert(media.mid.clone());
             }
             let codec = &mut track.codecs[codec_index];
             codec.mid = media.mid.clone();
@@ -702,7 +708,11 @@ impl Room {
                 .push(crate::room::participant::DeferredPublication {
                     pending: original,
                     info,
-                    requires_rid_snapshot: media.kind == TrackKind::Video && !media.rids.is_empty(),
+                    rid_snapshot_mids: if media.kind == TrackKind::Video && !media.rids.is_empty() {
+                        [media.mid].into()
+                    } else {
+                        Default::default()
+                    },
                     sdp_registered,
                     needs_rtp,
                 });

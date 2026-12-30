@@ -243,7 +243,15 @@ impl Room {
                 let receiver_layers = receiver_layers.or_else(|| {
                     p.deferred_publications
                         .iter()
-                        .any(|d| d.info.sid == track_sid && d.needs_rtp && !d.requires_rid_snapshot)
+                        .any(|d| {
+                            if d.info.sid != track_sid || !d.needs_rtp {
+                                return false;
+                            }
+                            let mid = track.codecs.iter()
+                                .find(|c| c.mime_type.eq_ignore_ascii_case(&mime_type) && !c.mid.is_empty())
+                                .map_or(&track.mid, |c| &c.mid);
+                            !d.rid_snapshot_mids.contains(mid)
+                        })
                         .then(Vec::new)
                 });
                 if let Some(layers) = receiver_layers {
@@ -344,18 +352,24 @@ impl Room {
                     && let Some((track, snapshot_required)) = p.info.tracks.iter_mut()
                         .map(|t| (t, None))
                         .chain(p.deferred_publications.iter_mut().map(|d| {
-                            (&mut d.info, Some(&mut d.requires_rid_snapshot))
+                            (&mut d.info, Some(&mut d.rid_snapshot_mids))
                         }))
                         .find(|(t, _)| t.sid == track_sid && t.kind == TrackKind::Video)
                 {
                     // Initial publication derives track layers from SDP. Later
                     // Go UpdateCodecRids only rewrites the selected codec.
-                    if let Some(required) = snapshot_required
-                        && track.mid == mid
+                    if let Some(mids) = snapshot_required
+                        && !mid.is_empty()
+                        && (track.mid == mid || track.codecs.iter().any(|c| c.mid == mid))
                     {
-                        // A re-offer can add or remove simulcast before the first packet.
-                        *required = !rids.is_empty();
-                        super::publish::apply_sdp_rids(&mut track.layers, &rids);
+                        if rids.is_empty() {
+                            mids.remove(&mid);
+                        } else {
+                            mids.insert(mid.clone());
+                        }
+                        if track.mid == mid {
+                            super::publish::apply_sdp_rids(&mut track.layers, &rids);
+                        }
                     }
                     if let Some(codec) = track.codecs.iter_mut().find(|c| c.mid == mid) {
                         super::publish::apply_sdp_rids(&mut codec.layers, &rids);

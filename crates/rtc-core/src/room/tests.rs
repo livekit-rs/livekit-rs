@@ -8800,6 +8800,25 @@ fn check_codec_binding(
             _ => None,
         }).collect();
         assert_eq!(bound, sections.map(|(mid, _, _)| mid));
+        // Removing the primary RID cannot waive the backup's snapshot.
+        let primary_rids = |rids| MediaEvent::PublisherRidsChanged {
+            participant: owner.sid.clone(),
+            transport,
+            track_sid: sid.clone(),
+            mid: "0".into(),
+            rids,
+        };
+        room.handle_media_event(primary_rids(vec![]), now);
+        room.handle_media_event(MediaEvent::PublicationRtpRegistered {
+            participant: owner.sid.clone(),
+            transport,
+            track_sid: sid.clone(),
+            mime_type: "video/VP8".into(),
+            payload_type: 96,
+            receiver_layers: None,
+        }, now);
+        assert!(room.participants[&owner.sid].info.tracks.is_empty());
+        room.handle_media_event(primary_rids(vec!["main".into()]), now);
         room.handle_media_event(MediaEvent::TrackMediaStarted {
             participant: owner.sid.clone(),
             transport,
