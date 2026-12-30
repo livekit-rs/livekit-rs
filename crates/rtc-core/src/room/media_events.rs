@@ -368,7 +368,7 @@ impl Room {
                             mids.insert(mid.clone());
                         }
                         if track.mid == mid {
-                            super::publish::apply_sdp_rids(&mut track.layers, &rids);
+                            super::publish::apply_track_rids(track, 0, Some(&rids));
                         }
                     }
                     if let Some(codec) = track.codecs.iter_mut().find(|c| c.mid == mid) {

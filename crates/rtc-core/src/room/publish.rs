@@ -681,9 +681,9 @@ impl Room {
         // Go seeds pending video with Q/H/F and only the primary section
         // replaces that mapping. A backup may publish before the primary.
         if codec_index != 0 && info.kind == TrackKind::Video {
-            apply_rid_space(&mut info.layers, crate::model::RIDS_QHF);
+            apply_track_rids(&mut info, codec_index, None);
         } else {
-            apply_sdp_rids(&mut info.layers, &media.rids);
+            apply_track_rids(&mut info, codec_index, Some(&media.rids));
         }
         if let Some(first) = info.codecs.get_mut(codec_index) {
             apply_sdp_rids(&mut first.layers, &media.rids);
@@ -1819,21 +1819,38 @@ fn apply_sdp_receiver_ssrc(track: &mut TrackInfo, codec_index: usize, receiver_s
     }
 }
 
-pub(super) fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
-    if layers.is_empty() {
-        return;
-    }
-    let space = crate::model::rid_space_from_sdp(rids);
-    apply_rid_space(layers, space.each_ref().map(String::as_str));
+// Go derives spatial indices from the receiving codec, even when writing
+// the common layer rows. Only an empty codec layout uses the common rows.
+pub(super) fn apply_track_rids(track: &mut TrackInfo, index: usize, rids: Option<&[String]>) {
+    let layout = track.codecs.get(index)
+        .filter(|c| !c.layers.is_empty())
+        .map_or(&track.layers, |c| &c.layers);
+    let present = layer_presence(layout);
+    apply_rid_space(&mut track.layers, present, rids);
 }
 
-fn apply_rid_space(layers: &mut [VideoLayer], space: [&str; 3]) {
+pub(super) fn apply_sdp_rids(layers: &mut [VideoLayer], rids: &[String]) {
+    apply_rid_space(layers, layer_presence(layers), Some(rids));
+}
+
+fn layer_presence(layers: &[VideoLayer]) -> [bool; 3] {
     let mut present = [false; 3];
-    for layer in layers.iter() {
+    for layer in layers {
         if let Some(index) = layer.quality.spatial_index() {
             present[index] = true;
         }
     }
+    present
+}
+
+fn apply_rid_space(layers: &mut [VideoLayer], present: [bool; 3], rids: Option<&[String]>) {
+    if layers.is_empty() {
+        return;
+    }
+    let negotiated = rids.map(crate::model::rid_space_from_sdp);
+    let space = negotiated.as_ref()
+        .map_or(crate::model::RIDS_QHF, |s| s.each_ref().map(String::as_str));
+    let highest = present.iter().filter(|value| **value).count().saturating_sub(1);
     // Codec updates retain request order. Spatial indices count lower
     // qualities actually present, independently of the order of the rows.
     for layer in layers {
@@ -1842,7 +1859,7 @@ fn apply_rid_space(layers: &mut [VideoLayer], space: [&str; 3]) {
             layer.rid.clear();
             continue;
         };
-        let spatial = present[..index].iter().filter(|value| **value).count();
+        let spatial = present[..index].iter().filter(|value| **value).count().min(highest);
         layer.spatial_layer = spatial as i32;
         space[spatial].clone_into(&mut layer.rid);
     }

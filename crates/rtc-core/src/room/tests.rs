@@ -8723,6 +8723,16 @@ fn check_codec_binding(
             layer_mode: Default::default(),
         })
         .collect();
+    // The common declaration has HIGH only, but the browser's VP8
+    // backup can encode both LOW and HIGH.
+    let two_layers = backup_first == Some(true) && backup_id == "browser-backup";
+    if two_layers {
+        let mut low = request.layers[0].clone();
+        low.quality = VideoQuality::Low;
+        low.width = 320;
+        low.height = 180;
+        request.simulcast_codecs[1].layers.push(low);
+    }
     if backup_first.is_some() {
         request.simulcast_codecs[1].cid = "backup-cid".into();
     }
@@ -8777,7 +8787,8 @@ fn check_codec_binding(
                 let track = &room.participants[&owner.sid].deferred_publications[0].info;
                 assert!(track.mid.is_empty());
                 assert_eq!(track.codecs[1].layers[0].rid, "alt");
-                assert_eq!(track.layers[0].rid, "q");
+                assert_eq!(track.layers[0].spatial_layer, i32::from(two_layers));
+                assert_eq!(track.layers[0].rid, if two_layers { "h" } else { "q" });
             }
         }
         if !reverse && backup_id != "backup-cid" {
