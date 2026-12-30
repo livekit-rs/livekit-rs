@@ -4447,6 +4447,51 @@ fn data_track_and_media_share_subscription_budget_and_release_missing_entries() 
 }
 
 #[test]
+fn data_track_update_scope_preserves_request_order_and_unrelated_waiters() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut sp = params("recorder", 17, true);
+    sp.grants.video.recorder = true;
+    sp.auto_subscribe_data_track = false;
+    let sub = room.join(sp, now).unwrap();
+    activate_data_participant(&mut room, &sub.sid, now);
+    for (handle, name) in [(3, "first"), (4, "second")] {
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(handle, name)),
+            now,
+        );
+    }
+    let mut updates: Vec<_> = room.participants[&publisher.sid]
+        .info
+        .data_tracks
+        .iter()
+        .map(|track| DataTrackSubscriptionUpdate {
+            track_sid: track.sid.clone(),
+            subscribe: true,
+            target_fps: None,
+        })
+        .collect();
+    updates.sort_by(|a, b| b.track_sid.cmp(&a.track_sid));
+    let missing = TrackSid::from("DTR_missing");
+    let mut pending = updates[0].clone();
+    pending.track_sid = missing.clone();
+    room.update_data_subscriptions(&sub.sid, vec![pending], now);
+    room.take_effects();
+
+    // No periodic retry ran. The explicit request only queues these two IDs.
+    let later = now + Duration::from_secs(61);
+    room.update_data_subscriptions(&sub.sid, updates.clone(), later);
+    let routes = &room.participants[&sub.sid].data_subscriptions;
+    assert_eq!(routes[&updates[0].track_sid].handle, Some(1));
+    assert_eq!(routes[&updates[1].track_sid].handle, Some(2));
+    assert!(routes.contains_key(&missing));
+    room.reconcile_missing_subscriptions(later);
+    assert!(!room.participants[&sub.sid].data_subscriptions.contains_key(&missing));
+}
+
+#[test]
 fn data_track_batch_announces_each_new_handle() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

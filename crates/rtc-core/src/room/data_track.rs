@@ -291,10 +291,17 @@ impl Room {
         let Some(p) = self.participants.get_mut(sid) else {
             return;
         };
-        for update in updates {
-            let Some(sub) = p.data_subscription_entry(update.track_sid, now) else {
+        // Go queues explicit updates by track ID in request order. A batch
+        // must not retry another subscriber or expire unrelated requests.
+        let mut touched = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for update in &updates {
+            let Some(sub) = p.data_subscription_entry(update.track_sid.clone(), now) else {
                 continue;
             };
+            if seen.insert(&update.track_sid) {
+                touched.push(&update.track_sid);
+            }
             if update.subscribe {
                 sub.keep_until = None;
                 sub.target_fps = update.target_fps;
@@ -308,24 +315,35 @@ impl Room {
         }
         // A later update in this batch can cancel an unsubscribe. Preserve
         // the live route until the final desired state is known.
-        let closed = p
-            .data_subscriptions
-            .values_mut()
-            .filter(|sub| sub.keep_until.is_some())
-            .filter_map(|sub| {
+        let mut requested = Vec::new();
+        let mut closed = Vec::new();
+        for track in touched {
+            let Some(sub) = p.data_subscriptions.get_mut(track) else {
+                continue;
+            };
+            if sub.keep_until.is_none() {
+                requested.push((sid.clone(), track.clone()));
+            } else {
                 sub.observing_source = false;
-                sub.handle.take()
-            })
-            .count();
-        if closed != 0 {
+                if sub.handle.take().is_some() {
+                    closed.push(track);
+                }
+            }
+        }
+        if !closed.is_empty() {
+            for track in &closed {
+                if let Some(publisher) = self.data_publisher(track) {
+                    self.update_data_demand(&publisher, track, now);
+                }
+            }
             // Go sends a snapshot per close, excluding every undesired track.
             let handles = self.data_handles(sid);
-            for _ in 1..closed {
+            for _ in 1..closed.len() {
                 self.signal(sid, SignalEvent::DataTrackSubscriberHandles(handles.clone()));
             }
             self.signal(sid, SignalEvent::DataTrackSubscriberHandles(handles));
         }
-        self.reconcile_data_subscriptions(now);
+        self.reconcile_data_routes(requested, now);
     }
 
     pub(super) fn reconcile_data_subscriptions(&mut self, now: Instant) {
@@ -340,6 +358,15 @@ impl Room {
                     .collect::<Vec<_>>()
             })
             .collect();
+        self.reconcile_data_routes(candidates, now);
+        self.refresh_data_demand(now);
+    }
+
+    fn reconcile_data_routes(
+        &mut self,
+        candidates: Vec<(ParticipantSid, TrackSid)>,
+        now: Instant,
+    ) {
         for (subscriber, track) in candidates {
             // Resolve the track before considering the recorder exemption. A
             // pending subscription has no downtrack and must not consume a handle.
@@ -435,8 +462,6 @@ impl Room {
             // each DataDownTrack close, even when one grant changes many tracks.
             self.send_data_handles(&subscriber);
         }
-        // Explicit unsubscriptions remove their handles before this pass.
-        self.refresh_data_demand(now);
     }
 
     /// Go `DataTrack.wantsDataLocked` (`datatrack.go:239-241`) minus `subscriberNodeEnables`, which has
