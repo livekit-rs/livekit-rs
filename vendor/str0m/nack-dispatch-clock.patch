@@ -1,0 +1,39 @@
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -1952,4 +1952,7 @@
+             return;
+         };
++        // Go sequencer.getExtPacketMetas samples time once when draining
++        // the batch. An RTCP datagram may have waited in the room queue.
++        let now = self.abs_send_time_clock.map_or(now, |clock| now.max(clock()));
+         for pid in self.pending_nacks.drain(..) {
+             let distance = (*head as u16).wrapping_sub(pid);
+@@ -2973,4 +2976,28 @@
+         stream.reset_receiver_report_source();
+         assert_eq!(stream.remote_feedback_rtt, Duration::from_millis(70));
++    }
++
++    #[test]
++    fn queued_nacks_use_the_processing_clock_for_retry_spacing() {
++        static DISPATCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++        let start = Instant::now();
++        let at = |ms| start + Duration::from_millis(ms);
++        let mut stream = nacked_stream(start, Some(MediaKind::Video));
++        stream.resends.clear();
++        stream.observe_remote_output(7, 1000, true, false, start);
++        DISPATCH.set(at(151)).unwrap();
++        stream.abs_send_time_clock = Some(|| *DISPATCH.get().unwrap());
++        let nack = || [NackEntry { pid: 7, blp: 0 }].into_iter();
++        // The request arrived early, but the sequencer drains it after the cooldown.
++        stream.enqueue_nacks(nack());
++        stream.queue_state(at(50));
++        let first = stream.resends.pop_front().expect("queued repair");
++        assert!(!first.repeated);
++        assert_eq!(first.queued_at, at(151));
++        // The next cooldown starts at admission, even with an older clock sample.
++        stream.handle_nack(nack(), at(251));
++        assert!(stream.resends.is_empty());
++        stream.handle_nack(nack(), at(252));
++        assert!(stream.resends.pop_front().unwrap().repeated);
+     }
+ 
