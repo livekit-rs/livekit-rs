@@ -455,6 +455,20 @@ impl Media {
         Ok(None)
     }
 
+    /// A stream can remain alive after its SSRC or RID was retired by SDP.
+    pub(crate) fn accepts_quality_source(&self, ssrc: u32, rid: Option<Rid>) -> bool {
+        if self.stopped() || !self.direction().is_receiving() {
+            return false;
+        }
+        if !self.depayload_sources.is_empty() {
+            return rid.is_none() && self.depayload_sources.contains(&ssrc);
+        }
+        match rid {
+            Some(rid) => self.rids_rx().contains(rid),
+            None => !self.rids_rx().is_specific(),
+        }
+    }
+
     pub(crate) fn set_depayload_sources(&mut self, sources: &[u32]) {
         if self.depayload_sources != sources {
             // Sequence and fragment state belongs to the previous source.

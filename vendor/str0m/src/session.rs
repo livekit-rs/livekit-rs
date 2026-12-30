@@ -2806,7 +2806,11 @@ impl Session {
         }
 
         for stream in self.streams.streams_rx() {
-            stream.visit_stats(snapshot, now);
+            // Filter before merging SSRCs by MID/RID. Otherwise a retired
+            // stream can displace the live counters in the merged snapshot.
+            let current = self.medias.iter().find(|m| m.mid() == stream.mid())
+                .is_some_and(|m| m.accepts_quality_source(*stream.ssrc(), stream.rid()));
+            stream.visit_stats(snapshot, now, current);
         }
 
         snapshot.tx = self.media_bytes_tx;

@@ -9274,10 +9274,15 @@ fn publication_generation_case(deliver_old: bool, complete: bool) {
     let mut new_sent = false;
     let mut new_protected_output = 0;
     let mut other_output = 0;
-    for tick in 1..2001u64 {
+    for tick in 1..3201u64 {
         let at = now + Duration::from_millis(tick);
         peer.handle_input(Input::Timeout(at)).unwrap();
-        if !new_sent {
+        // Let the one-second stats poll run with only the retired SSRC.
+        if tick == 1200 {
+            assert!(engine.ups.get(ui).unwrap().ingress_packets.is_empty(),
+                "a late packet from the retired source seeded the new quality window");
+        }
+        if !new_sent && tick >= 1200 {
             peer.direct_api().stream_tx(&new_ssrc).unwrap().write_rtp(
                 RtpWrite::new(
                     current_pt,
@@ -9329,10 +9334,15 @@ fn publication_generation_case(deliver_old: bool, complete: bool) {
         let mut events = Vec::new();
         engine.drain_events(&mut events);
         registered+=events.iter().filter(|e|matches!(e,MediaEvent::PublicationRtpRegistered{track_sid,..}if track_sid==&new_sid)).count();
-        if registered > 0 {
+        if registered > 0 && !engine.ups.get(ui).unwrap().ingress_packets.is_empty() {
             break;
         }
     }
+    let source = engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
+        .stream_rx(&new_ssrc).unwrap().receive_source_id();
+    let windows = &engine.ups.get(ui).unwrap().ingress_packets;
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].source_and_span(), (source, 1));
     eprintln!(
         "generation completion: write_queued={} new_protected_output={} other_output={} peer_connected={} receiver_connected={} current_proof_cached={}",
         new_sent,

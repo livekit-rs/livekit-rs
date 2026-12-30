@@ -3858,8 +3858,13 @@ impl MediaEngine {
         };
         // A queued snapshot may predate a restart on the same SSRC.
         let Some(t) = self.transports.get_mut(&tid) else { return };
-        if s.primary_expected == 0 || t.rtc.direct_api().stream_rx(&s.primary_ssrc.into())
-            .is_none_or(|stream| stream.receive_source_id() != s.primary_source_id)
+        // SDP may have changed while the stats event waited for delivery.
+        if s.primary_expected == 0
+            || t.remote_info.get(&s.mid).is_some_and(|info| !info.accepts_source(s.primary_ssrc, s.rid))
+            || t.rtc.direct_api().stream_rx(&s.primary_ssrc.into()).is_none_or(|stream| {
+                stream.receive_source_id() != s.primary_source_id
+                    || stream.mid() != s.mid || stream.rid() != s.rid
+            })
         {
             return;
         }

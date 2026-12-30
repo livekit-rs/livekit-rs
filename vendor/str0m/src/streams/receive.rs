@@ -1476,13 +1476,13 @@ impl StreamRx {
         Some(())
     }
 
-    pub(crate) fn visit_stats(&self, snapshot: &mut StatsSnapshot, now: Instant) {
+    pub(crate) fn visit_stats(&self, snapshot: &mut StatsSnapshot, now: Instant, current: bool) {
         if self.ssrc.is_probe() {
             return;
         }
 
         self.stats
-            .fill(snapshot, self.midrid, self.sender_info.as_ref(), &self.receive_traffic, *self.ssrc, now);
+            .fill(snapshot, self.midrid, self.sender_info.as_ref(), current.then_some(&self.receive_traffic), *self.ssrc, now);
     }
 
     pub(crate) fn poll_paused(&mut self) -> Option<StreamPaused> {
@@ -1654,7 +1654,7 @@ impl StreamRxStats {
         snapshot: &mut StatsSnapshot,
         midrid: MidRid,
         sender_info: Option<&LastSenderInfo>,
-        source: &crate::receive_traffic::Tracker,
+        source: Option<&crate::receive_traffic::Tracker>,
         primary_ssrc: u32,
         now: Instant,
     ) {
@@ -1663,9 +1663,9 @@ impl StreamRxStats {
         }
 
         let (primary_expected, primary_received, primary_out_of_order, primary_padding) =
-            source.quality_counts();
+            source.map(|s| s.quality_counts()).unwrap_or_default();
         let stats = MediaIngressStats {
-            primary_source_id: source.source_id(),
+            primary_source_id: source.map_or(0, |s| s.source_id()),
             primary_ssrc,
             mid: midrid.mid(),
             rid: midrid.rid(),
