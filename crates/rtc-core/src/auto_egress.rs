@@ -147,12 +147,12 @@ pub struct TrackRecordingPolicy {
 }
 /// `livekit.StreamDestination`: a named stream target the egress service resolves
 /// `StreamOutput.add_destinations` against.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct StreamDestinationPolicy {
     pub id: String,
     pub url: String,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct StreamRecordingPolicy {
     pub protocol: i32,
     pub urls: Vec<String>,
@@ -184,7 +184,7 @@ pub struct RecordingWebhook {
 impl std::fmt::Debug for RecordingWebhook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecordingWebhook")
-            .field("url", &self.url)
+            .field("url", &"[REDACTED]")
             .field("signing_key", &"[REDACTED]")
             .field("filter", &self.filter)
             .finish()
@@ -198,7 +198,7 @@ pub enum CompositeLegacyOutput {
 }
 /// Create-only full composite policy; the runtime holds the actual generation
 /// while awaiting its adapter launcher. No protobuf type or bytes enter core.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RoomCompositeRecordingPolicy {
     pub room_name: String,
     pub layout: String,
@@ -260,7 +260,7 @@ pub struct TrackConfigPolicy {
 }
 /// This is RoomInternal's recording subset. RoomComposite is a create-only
 /// request and must be resolved separately before obtaining the actual owner.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AutomaticRecording {
     pub room: Option<RoomCompositeRecordingPolicy>,
     pub participant: Option<ParticipantRecordingPolicy>,
@@ -278,7 +278,7 @@ pub struct AutomaticRecording {
 }
 
 /// Which room-level launch a merged recording config selects.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
     reason = "Resolved once per room creation and moved by value into the launcher, so boxing the v1 composite would add an allocation without relieving any hot path."
@@ -290,6 +290,25 @@ pub enum RoomRecordingLeg {
     /// because this crate cannot name a protobuf type.
     StartEgress(Vec<u8>),
 }
+
+// Stream keys can occur in both paths and queries. The opaque v2 room
+// request can also contain storage credentials, even as a byte array.
+macro_rules! redact_recording_debug {
+    ($($ty:ident),+) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($ty), "(<redacted>)"))
+            }
+        }
+    )+};
+}
+redact_recording_debug!(
+    StreamDestinationPolicy,
+    StreamRecordingPolicy,
+    RoomCompositeRecordingPolicy,
+    RoomRecordingLeg,
+    AutomaticRecording
+);
 
 impl AutomaticRecording {
     /// Separate the one-shot room launch from the RoomInternal publication
@@ -363,6 +382,33 @@ struct Publisher {
     // removal. Neither worker failure nor unpublish permits another attempt.
     tracks: HashSet<TrackSid>,
 }
+// Keep only the selected publication legs in each room task. Room starts
+// and superseded v1 credentials have no role after allocation.
+#[derive(Default)]
+struct PublicationPolicy {
+    participant: Option<Box<ParticipantRecordingPolicy>>,
+    tracks: Option<Box<TrackRecordingPolicy>>,
+    participant_config: Option<Box<ParticipantConfigPolicy>>,
+    track_config: Option<Box<TrackConfigPolicy>>,
+}
+
+impl From<AutomaticRecording> for PublicationPolicy {
+    fn from(policy: AutomaticRecording) -> Self {
+        Self {
+            participant: policy
+                .participant
+                .filter(|_| policy.participant_config.is_none())
+                .map(Box::new),
+            tracks: policy
+                .tracks
+                .filter(|_| policy.track_config.is_none())
+                .map(Box::new),
+            participant_config: policy.participant_config.map(Box::new),
+            track_config: policy.track_config.map(Box::new),
+        }
+    }
+}
+
 /// Exactly one room generation owns this object; never a name-only global map.
 /// Attempts are marked synchronously before the returned launch is scheduled.
 /// A failure does not undo dedupe; leave/room close clear ownership, and a
@@ -371,7 +417,7 @@ struct Publisher {
 /// launches reliably and route actual failure events through the adapter.
 pub struct RecordingLifecycle {
     room_sid: RoomSid,
-    policy: AutomaticRecording,
+    policy: PublicationPolicy,
     publishers: HashMap<Identity, Publisher>,
     /// Go `room.go:1169 launchedParticipantEgress`, keyed by identity rather than session because
     /// the job records the identity and survives a duplicate-identity replacement
@@ -383,7 +429,7 @@ impl RecordingLifecycle {
     pub fn new(room_sid: RoomSid, policy: AutomaticRecording) -> Self {
         Self {
             room_sid,
-            policy,
+            policy: policy.into(),
             publishers: HashMap::new(),
             participant_launched: HashSet::new(),
             closed: false,
@@ -436,14 +482,14 @@ impl RecordingLifecycle {
         let mut actions = Vec::with_capacity(usize::from(participant) + usize::from(track));
         if participant {
             self.participant_launched.insert(identity.clone());
-            if let Some(policy) = &self.policy.participant_config {
+            if let Some(policy) = self.policy.participant_config.as_deref() {
                 actions.push(RecordingLaunch::ParticipantConfig {
                     room_sid: self.room_sid.clone(),
                     participant_sid: sid.clone(),
                     identity: identity.clone(),
                     policy: policy.clone(),
                 });
-            } else if let Some(policy) = &self.policy.participant {
+            } else if let Some(policy) = self.policy.participant.as_deref() {
                 actions.push(RecordingLaunch::Participant {
                     room_sid: self.room_sid.clone(),
                     participant_sid: sid.clone(),
@@ -454,7 +500,7 @@ impl RecordingLifecycle {
         }
         if track {
             p.tracks.insert(track_sid.clone());
-            if let Some(policy) = &self.policy.track_config {
+            if let Some(policy) = self.policy.track_config.as_deref() {
                 actions.push(RecordingLaunch::TrackConfig {
                     room_sid: self.room_sid.clone(),
                     participant_sid: sid.clone(),
@@ -463,7 +509,7 @@ impl RecordingLifecycle {
                     audio,
                     policy: policy.clone(),
                 });
-            } else if let Some(policy) = &self.policy.tracks {
+            } else if let Some(policy) = self.policy.tracks.as_deref() {
                 actions.push(RecordingLaunch::Track {
                     room_sid: self.room_sid.clone(),
                     participant_sid: sid.clone(),
@@ -503,6 +549,7 @@ impl RecordingLifecycle {
     pub fn closed(&mut self, room_sid: &RoomSid) {
         if room_sid == &self.room_sid {
             self.closed = true;
+            self.policy = PublicationPolicy::default();
             self.publishers.clear();
             self.participant_launched.clear();
         }
@@ -916,6 +963,24 @@ mod tests {
         assert_eq!(auto_track_filepath("t/plain.mp4"), "t/plain-{track_id}.mp4");
     }
     #[test]
+    fn publication_policy_releases_unused_and_closed_recording_options() {
+        let (room, _, _) = ids();
+        let mut cfg = policy();
+        let bytes: std::sync::Arc<[u8]> = vec![91, 92, 93].into();
+        cfg.tracks.as_mut().unwrap().source = Some(RecordingSource(bytes.clone()));
+        cfg.track_config = Some(TrackConfigPolicy {
+            source: Some(RecordingSource(bytes.clone())),
+            ..Default::default()
+        });
+        cfg.room_egress_wire = Some(bytes.to_vec());
+        assert!(!format!("{cfg:?} {:?}", cfg.room_leg()).contains("91, 92, 93"));
+        let mut lifecycle = RecordingLifecycle::new(room.clone(), cfg);
+        assert_eq!(std::sync::Arc::strong_count(&bytes), 2);
+        lifecycle.closed(&room);
+        assert_eq!(std::sync::Arc::strong_count(&bytes), 1);
+    }
+
+    #[test]
     fn config_keeps_optional_zero_and_sensitive_debug_redacts() {
         assert_ne!(
             AutomaticRecording::default(),
@@ -930,6 +995,15 @@ mod tests {
             ..Default::default()
         });
         assert!(!format!("{value:?}").contains("sensitive-test"));
+        let stream = StreamRecordingPolicy {
+            urls: vec!["rtmps://example.com/live/sensitive-test".into()],
+            ..Default::default()
+        };
+        let webhook = RecordingWebhook {
+            url: "https://example.com/?token=sensitive-test".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{stream:?} {webhook:?}").contains("sensitive-test"));
         let negative_zero = FloatBits::from_value(-0.0);
         assert_eq!(negative_zero.value().to_bits(), (-0.0f64).to_bits());
     }
