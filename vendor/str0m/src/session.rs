@@ -1053,6 +1053,7 @@ impl Session {
     fn handle_fec_repair_rtp(
         &mut self, now: Instant, header: RtpHeader, buf: &[u8], media_ssrc: Ssrc,
     ) {
+        let max_twcc_report_bytes = self.mtu().saturating_sub(100);
         let Some(srtp) = self.srtp_rx.as_mut() else {
             trace!("Rejecting SRTP while missing SrtpContext");
             return;
@@ -1077,20 +1078,17 @@ impl Session {
             return;
         }
 
-        // Go writeFEC accounts for authenticated transport arrivals before
-        // HandleFECPacketLocked checks the payload type. Only a matching
-        // repair can trigger a media report or enter the decoder.
-        let wire = self.fec.repair_pair(header.ssrc, header.payload_type)
-            .filter(|_| {
-                let mid = self.streams.stream_rx(&media_ssrc).map(|stream| stream.mid());
-                self.fec.accepts_mid(mid)
-            })
-            .map(|_| [&buf[..header.header_len], data].concat());
+        // Buffer.writeFEC checks the primary binding before TWCC. A
+        // retained repair pair alone cannot authorize a withdrawn layer.
+        let Some(primary) = self.streams.stream_rx(&media_ssrc) else {
+            return;
+        };
+        if !Streams::reportable_rx(primary, &self.medias) {
+            return;
+        }
 
-        // The pair is only declared for a video m-line, so the repair stream is video by
-        // construction; Go's gate is the media buffer having a TWCC extension
-        // (`buffer.go:449-455`).
-        let max_twcc_report_bytes = self.mtu().saturating_sub(100);
+        // Authenticated arrivals on a bound repair stream still contribute
+        // transport feedback even when the decoder rejects the payload type.
         if self.enable_twcc_feedback
             && let Some(transport_cc) = header.ext_vals.transport_cc
             && let Some(profile) = &mut self.livekit_publisher_twcc
@@ -1105,10 +1103,11 @@ impl Session {
             );
         }
 
-        if let Some(wire) = wire {
-            if let Some(primary) = self.streams.stream_rx(&media_ssrc) {
-                primary.note_report_arrival(now);
-            }
+        if self.fec.accepts_mid(Some(primary.mid()))
+            && self.fec.repair_pair(header.ssrc, header.payload_type).is_some()
+        {
+            primary.note_report_arrival(now);
+            let wire = [&buf[..header.header_len], data].concat();
             self.fec.push(crate::fec_repair::FecInput::Repair {
                 ssrc: media_ssrc,
                 wire,

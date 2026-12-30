@@ -733,6 +733,39 @@ fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
 }
 
 #[test]
+fn fec_feedback_requires_a_current_primary_receiver() {
+    let mut leg = RepairLeg::with_publisher(true, true);
+    leg.session.enable_twcc_feedback = true;
+    leg.session.enable_livekit_publisher_twcc();
+    let mid = Mid::from("v");
+    leg.session.fec.negotiated_mids = Some([mid].into_iter().collect());
+    leg.session.remove_stream_rx(101.into());
+    leg.session.fec.take();
+    leg.feed(901, 119, 1, &[0; 20]);
+    assert!(leg.session.twcc_rx_register.max_seq().is_none());
+    assert!(leg.session.fec.take().is_empty());
+
+    leg.session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+    leg.feed(901, 119, 2, &[0; 20]);
+    let last = leg.session.twcc_rx_register.max_seq();
+    assert!(last.is_some());
+    assert_eq!(leg.session.fec.take().len(), 1);
+
+    leg.session.medias[0].set_depayload_sources(&[102]);
+    leg.session.discard_withdrawn_sources(mid);
+    leg.session.fec.take();
+    leg.feed(901, 119, 3, &[0; 20]);
+    assert_eq!(*leg.session.max_rx_seq_lookup[&901.into()], 3);
+    assert_eq!(leg.session.twcc_rx_register.max_seq(), last);
+    assert!(leg.session.fec.take().is_empty());
+
+    leg.session.medias[0].set_depayload_sources(&[101]);
+    leg.feed(901, 119, 4, &[0; 20]);
+    assert_ne!(leg.session.twcc_rx_register.max_seq(), last);
+    assert_eq!(leg.session.fec.take().len(), 1);
+}
+
+#[test]
 fn fec_padding_only_skips_twcc_and_decoder_but_advances_srtp_sequence() {
     let mut leg = RepairLeg::with_publisher(true, true);
     leg.session.enable_twcc_feedback = true;
