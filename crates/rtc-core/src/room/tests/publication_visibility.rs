@@ -1715,3 +1715,51 @@ fn sdp_receiver_retains_admin_mute_and_audio_updates_before_dtls() {
         Effect::Media(MediaCommand::SetPublisherMuted { track_sid, muted: true }) if track_sid == &track
     )));
 }
+
+#[test]
+fn denied_replacement_cannot_bind_late_media_to_another_microphone() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport) = setup();
+    connected(&mut room, &alice.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, SdpReceiver, vec![])),
+        now,
+    );
+    let live = room.participants[&alice.sid].info.tracks[0].sid.clone();
+    let mut replacement = add_track("cid", TrackKind::Audio, TrackSource::ScreenShareAudio);
+    replacement.simulcast_codecs.push(SimulcastCodecRequest {
+        codec: "opus".into(),
+        cid: "screen-opus".into(),
+        layers: vec![],
+        layer_mode: Default::default(),
+    });
+    room.add_track(&alice.sid, replacement, now);
+    let p = &room.participants[&alice.sid];
+    assert_ne!(p.queued["cid"][0].info.sid, live);
+    let mut permission = p.info.permission.clone();
+    permission.can_publish_sources = vec![TrackSource::Microphone];
+    room.api_update_participant(
+        &Identity::from("alice"),
+        "",
+        "",
+        &BTreeMap::new(),
+        Some(permission),
+        now,
+    )
+    .unwrap();
+    room.add_track(
+        &alice.sid,
+        add_track("fresh", TrackKind::Audio, TrackSource::Microphone),
+        now,
+    );
+    let mut late = audio(&alice.sid, transport, SdpReceiver, vec![]);
+    late.mid = "2".into();
+    late.msid_track_id = "screen-opus".into();
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(late), now);
+    let p = &room.participants[&alice.sid];
+    assert!(p.queued.is_empty());
+    assert_eq!(p.pending.len(), 1);
+    assert!(p.published(&live).is_some());
+    assert!(!p.is_released_cid("cid"));
+    assert!(p.is_released_cid("screen-opus"));
+}
