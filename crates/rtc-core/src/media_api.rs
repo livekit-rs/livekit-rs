@@ -478,6 +478,7 @@ pub enum MediaEvent {
     },
     /// Remote side stopped a published m-line (client unpublish via SDP).
     RemoteMediaStopped {
+        transport: TransportId,
         participant: ParticipantSid,
         track_sid: TrackSid,
     },

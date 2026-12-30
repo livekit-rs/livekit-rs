@@ -91,6 +91,7 @@ fn publish(r: &mut Room, p: &Joined, transport: TransportId, at: Instant) -> Vec
 fn stop(r: &mut Room, p: &Joined, track: TrackSid, at: Instant) -> Vec<Effect> {
     r.handle_media_event(
         MediaEvent::RemoteMediaStopped {
+            transport: r.participants[&p.sid].publish_transport(),
             participant: p.sid.clone(),
             track_sid: track,
         },

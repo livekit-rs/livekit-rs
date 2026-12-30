@@ -382,7 +382,7 @@ fn cancelled_deferred_group_releases_browser_and_queued_codec_aliases() {
     let track_sid = p.deferred_publications[0].info.sid.clone();
     assert_eq!(p.queued["cid"][0].info.sid, track_sid);
     room.handle_media_event(
-        MediaEvent::RemoteMediaStopped { participant: alice.sid.clone(), track_sid },
+        MediaEvent::RemoteMediaStopped { transport, participant: alice.sid.clone(), track_sid },
         now,
     );
     let p = &room.participants[&alice.sid];
@@ -414,6 +414,7 @@ fn section_stopped_before_visibility_is_released_without_a_publication() {
     room.take_effects();
     room.handle_media_event(
         MediaEvent::RemoteMediaStopped {
+            transport,
             participant: alice.sid.clone(),
             track_sid: track.clone(),
         },
@@ -896,6 +897,7 @@ fn cancelled_deferred_video_ignores_late_receiver_metadata() {
     assert_eq!(room.participants[&alice.sid].deferred_publications.len(), 1);
     room.handle_media_event(
         MediaEvent::RemoteMediaStopped {
+            transport,
             participant: alice.sid.clone(),
             track_sid: ack.sid.clone(),
         },
@@ -1076,6 +1078,7 @@ fn raw_rid_registration_rejects_stale_invalid_and_canceled_publications() {
     room.participants.get_mut(&alice.sid).unwrap().info.state = ParticipantState::Active;
     room.handle_media_event(
         MediaEvent::RemoteMediaStopped {
+            transport,
             participant: alice.sid.clone(),
             track_sid: ack.sid.clone(),
         },
@@ -1984,4 +1987,30 @@ fn repair_before_join_reaches_both_track_views_without_republishing() {
     assert_eq!(track.layers[0].repair_ssrc, 43);
     assert_eq!(track.codecs[0].layers[0].repair_ssrc, 43);
     assert!(room.take_effects().is_empty());
+}
+
+#[test]
+fn stale_stop_cannot_cancel_a_pending_or_live_publication() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    let media = video_media(&alice, transport, SdpReceiver);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    let stop = |transport| MediaEvent::RemoteMediaStopped {
+        participant: alice.sid.clone(),
+        transport,
+        track_sid: ack.sid.clone(),
+    };
+    room.take_effects();
+    let old = TransportId::next();
+    room.handle_media_event(stop(old), now);
+    assert_eq!(room.participants[&alice.sid].deferred_publications.len(), 1);
+    assert!(room.take_effects().is_empty());
+    connected(&mut room, &alice.sid, transport, now);
+    assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
+    room.handle_media_event(stop(old), now);
+    assert_eq!(room.published_track_count(), 1);
+    assert!(room.take_effects().is_empty());
+    room.handle_media_event(stop(transport), now);
+    assert_eq!(room.published_track_count(), 0);
 }

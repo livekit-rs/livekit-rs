@@ -427,9 +427,17 @@ impl Room {
                 self.track_media_started(&track_sid, mime_type, layers, now);
             }
             MediaEvent::RemoteMediaStopped {
+                transport,
                 participant,
                 track_sid,
             } => {
+                // A late close from a retired publisher must not cancel the
+                // replacement's pending publication or unpublish its live SID.
+                if !self.participants.get(&participant)
+                    .is_some_and(|p| p.publish_transport() == transport)
+                {
+                    return;
+                }
                 if !self.cancel_deferred_publication(&participant, &track_sid, now) {
                     self.unpublish_track(&participant, &track_sid, false, TrackClose::Announce, now);
                 }

@@ -6329,6 +6329,7 @@ fn reconnect_historical_failure_does_not_survive_actual_unpublish_or_permission_
             } else if invalidate == 2 {
                 room.handle_media_event(
                     MediaEvent::RemoteMediaStopped {
+                        transport: tid,
                         participant: publisher.sid.clone(),
                         track_sid: track.clone(),
                     },

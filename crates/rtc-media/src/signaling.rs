@@ -2126,6 +2126,7 @@ impl MediaEngine {
             return;
         }
         self.events.push(MediaEvent::RemoteMediaStopped {
+            transport: tid,
             participant: publisher,
             track_sid: sid,
         });

@@ -62,6 +62,7 @@ fn publisher_identity_is_sticky_after_real_media_publication_and_last_unpublish(
     );
     room.handle_media_event(
         MediaEvent::RemoteMediaStopped {
+            transport: tid,
             participant: owner.sid.clone(),
             track_sid: track,
         },
