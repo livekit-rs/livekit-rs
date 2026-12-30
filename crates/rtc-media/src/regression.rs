@@ -4922,6 +4922,38 @@ fn unmanaged_share_bind_keeps_the_deficient_camera_grant_until_channel_reallocat
 }
 
 #[test]
+fn stable_bind_preserves_other_tracks_committed_temporal_target() {
+    let now = Instant::now();
+    let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);
+    let added = add_managed_track(&mut e, &mut peer, tid, now, "TR_new".into(), 600_000);
+    let first = now + Duration::from_secs(1);
+    let ui = e.downs.get(active).unwrap().up;
+    let up = e.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 25_000, now);
+    up.advance_bitrate_reports(first);
+    e.allocate_transport(tid, first);
+    assert!(!e.transports[&tid].allocator_deficient);
+    assert_eq!(e.downs.get(active).unwrap().last_grant.temporal, 0);
+
+    // The receiver has a fresh sample but hasn't posted its own layer change yet.
+    let second = first + Duration::from_secs(1);
+    let up = e.ups.get_mut(ui).unwrap();
+    for temporal in 0..=1 {
+        up.record_bitrate_bytes(0, temporal, 50_000, first);
+    }
+    up.advance_bitrate_reports(second);
+    e.on_downtracks_bound(tid, &[added], second);
+    let d = e.downs.get(active).unwrap();
+    assert_eq!(d.last_grant.temporal, 0);
+    assert_eq!(d.last_requested_bps, 200_000);
+    e.on_downtracks_bound(tid, &[active], second);
+    let d = e.downs.get(active).unwrap();
+    assert_eq!(d.last_grant.temporal, 1);
+    assert_eq!(d.last_requested_bps, 800_000);
+}
+
+#[test]
 fn cooperative_bind_waits_for_media_before_charging_a_declared_rate() {
     let now = Instant::now();
     let (mut e, tid, active, mut peer, _) = peer_stats_connected_fixture(now);

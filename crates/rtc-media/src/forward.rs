@@ -109,6 +109,7 @@ enum LayerChange {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationPass<'a> {
+    StableTracks(&'a [usize]),
     Cooperative(&'a HashMap<usize, LayerChange>),
     Rebuild,
     Retain,
@@ -2461,6 +2462,11 @@ impl MediaEngine {
                     AllocationPass::Cooperative(list)
                 }
             }
+            // Go handleSignalAllocateTrack runs AllocateOptimal only on
+            // the dirty track. Refresh peer prices without committing them.
+            _ if t.bw_override_bps == 0 && !t.allocator_deficient && !t.estimator_congested() => {
+                AllocationPass::StableTracks(tracks)
+            }
             _ => AllocationPass::Rebuild,
         };
         self.update_transport_allocation(tid, now, pass);
@@ -2982,7 +2988,8 @@ impl MediaEngine {
         let catch_up = pass == AllocationPass::CatchUp
             || matches!(pass, AllocationPass::Cooperative(changes) if changes.values().any(|g| matches!(g, LayerChange::Lower(_))));
         let media_probe = pass == AllocationPass::MediaProbe;
-        let use_current = !matches!(pass, AllocationPass::Rebuild);
+        let use_current = !matches!(pass, AllocationPass::Rebuild | AllocationPass::StableTracks(_));
+        let untouched = |di: usize| matches!(pass, AllocationPass::StableTracks(changed) if !changed.contains(&di));
         let disable_unmanaged_estimation = self
             .cfg
             .rtc
@@ -3080,7 +3087,11 @@ impl MediaEngine {
                 };
                 let available = u.available(now);
                 let live_rates = u.active_bitrates(obs.bitrates, available);
-                let mut charge_temporal = temporal_cap;
+                let mut charge_temporal = if untouched(di) && d.last_grant.valid() {
+                    d.last_grant.temporal
+                } else {
+                    temporal_cap
+                };
                 let fixed_grant = if use_current || hold {
                     // Go allocateTrack commits the down move before boosting peers.
                     // A lower layer can cost more after a rate change, so price
@@ -3091,7 +3102,7 @@ impl MediaEngine {
                             Some(LayerChange::Lower(layer)) => *layer,
                             _ => d.last_grant,
                         }
-                    } else if use_current {
+                    } else if use_current || untouched(di) {
                         d.last_grant
                     } else {
                         allocator::warning_hold(
@@ -3212,11 +3223,12 @@ impl MediaEngine {
                     fixed_grants.push(track.optimal_grant(d.current));
                 } else {
                     fixed_grants.extend(fixed_grant);
-                    track.price_allocation(use_current.then_some((d.last_grant, d.last_requested_bps)));
+                    let retained = use_current || untouched(di);
+                    track.price_allocation(retained.then_some((d.last_grant, d.last_requested_bps)));
                     // AllocateOptimal(hold=true) prices the best measured
                     // layer at or below the locked target, even if the
                     // target itself has no samples in this window.
-                    if hold && !use_current && track.recovery.is_some()
+                    if hold && !retained && track.recovery.is_some()
                         && let Some(target) = fixed_grant.filter(|g| g.valid())
                     {
                         let price = allocator::optimal_at(&track.bitrates, target).1;
@@ -3277,6 +3289,10 @@ impl MediaEngine {
         let optimal_pass = !use_current && !hold && capacity.is_none();
         if optimal_pass {
             for (&di, track) in video.iter().zip(&mut tracks) {
+                if untouched(di) {
+                    fixed_grants.push(downs.get(di).map_or(allocator::LayerGrant::PAUSED, |d| d.last_grant));
+                    continue;
+                }
                 if !track.exempt {
                     track.price_optimal_temporal();
                 }
@@ -3491,6 +3507,9 @@ impl MediaEngine {
         if !retain_grants && tracks.len() == video.len() && !tracks.is_empty() {
             for (k, &di) in video.iter().enumerate() {
                 let Some(d) = downs.get_mut(di) else { continue };
+                if untouched(di) {
+                    continue;
+                }
                 let dry = released.contains(&k) || !use_current && !hold && capacity.is_some()
                     && ups.get(d.up).is_some_and(|up| {
                         plan.commit_dry_target(k, &tracks[k], d.current_layer(up))
