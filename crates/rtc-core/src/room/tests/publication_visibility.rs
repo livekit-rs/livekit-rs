@@ -124,6 +124,8 @@ fn rid_or_undeclared_section_waits_for_its_first_rtp_even_when_connected() {
         .clone();
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: track,
             mime_type: "audio/opus".into(),
             layers: vec![],
@@ -209,6 +211,8 @@ fn wire_chain_type_stamps_the_audio_identity_and_later_frames_cannot_revert_it()
     // codec's payload params, so the media plane keeps naming Opus. It must not undo the stamp.
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: sid.clone(),
             mime_type: "audio/opus".into(),
             layers: vec![],
@@ -597,6 +601,8 @@ fn the_join_notice_excludes_sections_whose_publication_waits_for_its_first_rtp()
         let sid = t.sid.clone();
         room.handle_media_event(
             MediaEvent::TrackMediaStarted {
+                participant: alice.sid.clone(),
+                transport,
                 track_sid: sid,
                 mime_type: String::new(),
                 layers: vec![],
@@ -842,6 +848,8 @@ fn first_rtp_publication_contains_receiver_metadata_before_emitting_snapshot() {
     expected[0].repair_ssrc = 29;
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: ack.sid.clone(),
             mime_type: "video/vp8".into(),
             layers: expected.clone(),
@@ -872,6 +880,8 @@ fn first_rtp_publication_contains_receiver_metadata_before_emitting_snapshot() {
     assert_eq!(room.participants[&alice.sid].info.tracks[0], tracks[0]);
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: ack.sid,
             mime_type: "video/vp8".into(),
             layers: expected,
@@ -911,6 +921,8 @@ fn cancelled_deferred_video_ignores_late_receiver_metadata() {
     room.take_effects();
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: ack.sid,
             mime_type: "video/vp8".into(),
             layers: ack.layers,
@@ -1321,6 +1333,8 @@ fn unknown_codec_releases_pending_rid_unless_replacement_is_queued() {
         // keeps the SID alive, but does not authorize this receiver.
         room.handle_media_event(
             MediaEvent::TrackMediaStarted {
+                participant: alice.sid.clone(),
+                transport,
                 track_sid: ack.sid.clone(),
                 mime_type: "video/H265".into(),
                 layers: ack.layers.clone(),
@@ -1390,6 +1404,8 @@ fn revoked_deferred_tracks_cannot_publish_on_connect_or_first_rtp() {
             }
             room.handle_media_event(
                 MediaEvent::TrackMediaStarted {
+                    participant: alice.sid.clone(),
+                    transport,
                     track_sid: track.clone(),
                     mime_type: "audio/opus".into(),
                     layers: vec![],
@@ -1599,6 +1615,8 @@ fn undeclared_frame_cannot_replace_published_video_codec_or_layers() {
     layers[0].ssrc = 42;
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: ack.sid,
             mime_type: "video/H265".into(),
             layers,
@@ -1670,6 +1688,8 @@ fn resume_during_deferred_publication_preserves_the_track_until_first_rtp() {
     assert_eq!(room.published_track_count(), 0);
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: track.clone(),
             mime_type: "audio/opus".into(),
             layers: vec![],
@@ -1801,6 +1821,8 @@ fn pending_audio_publishes_on_authenticated_rtp_before_frame_assembly() {
         .timed_out(now + Duration::from_secs(31)));
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: track,
             mime_type: "audio/opus".into(),
             layers: vec![],
@@ -1843,6 +1865,8 @@ fn pending_video_without_rid_publishes_before_frame_assembly() {
         assert_eq!(published[0].mime_type, "video/VP8");
         room.handle_media_event(
             MediaEvent::TrackMediaStarted {
+                participant: alice.sid.clone(),
+                transport,
                 track_sid: ack.sid,
                 mime_type: "video/VP8".into(),
                 layers: ack.layers,
@@ -1920,6 +1944,8 @@ fn early_video_packet_and_frame_preserve_sdp_join_order() {
     assert!(room.participants[&alice.sid].info.tracks.is_empty());
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
             track_sid: ack.sid.clone(),
             mime_type: "video/VP8".into(),
             layers,
@@ -1964,6 +1990,8 @@ fn repair_before_join_reaches_both_track_views_without_republishing() {
     };
     let snapshot = room.participants[&alice.sid].deferred_publications[0].info.layers.clone();
     let frame = |layers| MediaEvent::TrackMediaStarted {
+        participant: alice.sid.clone(),
+        transport,
         track_sid: ack.sid.clone(),
         mime_type: "video/VP8".into(),
         layers,
@@ -2013,4 +2041,37 @@ fn stale_stop_cannot_cancel_a_pending_or_live_publication() {
     assert!(room.take_effects().is_empty());
     room.handle_media_event(stop(transport), now);
     assert_eq!(room.published_track_count(), 0);
+}
+
+#[test]
+fn frame_from_retired_transport_cannot_publish_or_rewrite_video() {
+    use crate::media_api::PublicationRegistration::Pending;
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    connected(&mut room, &alice.sid, transport, now);
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(video_media(&alice, transport, Pending)),
+        now,
+    );
+    let frame = |participant, transport, ssrc| {
+        let mut layers = ack.layers.clone();
+        layers[0].ssrc = ssrc;
+        MediaEvent::TrackMediaStarted {
+            participant,
+            transport,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            layers,
+        }
+    };
+    room.take_effects();
+    let old = TransportId::next();
+    room.handle_media_event(frame(alice.sid.clone(), old, 11), now);
+    room.handle_media_event(frame(ParticipantSid::from("PA_other"), transport, 12), now);
+    assert!(room.take_effects().is_empty());
+    assert_eq!(room.published_track_count(), 0);
+    room.handle_media_event(frame(alice.sid.clone(), transport, 42), now);
+    assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
+    room.handle_media_event(frame(alice.sid.clone(), old, 99), now);
+    assert_eq!(room.participants[&alice.sid].info.tracks[0].layers[0].ssrc, 42);
+    assert!(room.take_effects().is_empty());
 }

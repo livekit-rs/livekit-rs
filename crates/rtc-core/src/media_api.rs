@@ -463,6 +463,8 @@ pub enum MediaEvent {
     },
     /// A bound published track received its first RTP; layer rids now known.
     TrackMediaStarted {
+        participant: ParticipantSid,
+        transport: TransportId,
         track_sid: TrackSid,
         mime_type: String,
         layers: Vec<VideoLayer>,

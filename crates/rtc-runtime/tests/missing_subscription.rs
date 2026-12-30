@@ -396,6 +396,8 @@ async fn publication_before_deadline_resolves_real_subscribe_and_does_not_later_
     // Fixed Go publishes an undeclared-SSRC section on its first RTP (pion OnTrack).
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: publisher.sid.clone(),
+            transport,
             track_sid: track.clone(),
             mime_type: "video/VP8".into(),
             layers: vec![],

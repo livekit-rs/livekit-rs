@@ -422,6 +422,8 @@ fn add_track_legacy_ack_does_not_infer_simulcast_from_common_layers() {
         layers[1].ssrc = ssrc;
         room.handle_media_event(
             MediaEvent::TrackMediaStarted {
+                participant: publisher.sid.clone(),
+                transport,
                 track_sid: sid.clone(),
                 mime_type: "video/VP8".into(),
                 layers: layers.clone(),
@@ -8767,6 +8769,8 @@ fn check_backup_codec_announcement(
         }).collect();
         assert_eq!(bound, sections.map(|(mid, _, _)| mid));
         room.handle_media_event(MediaEvent::TrackMediaStarted {
+            participant: owner.sid.clone(),
+            transport,
             track_sid: sid,
             mime_type: "video/vp8".into(),
             layers: vec![],
@@ -8922,6 +8926,8 @@ fn check_backup_codec_announcement(
     }];
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: owner.sid.clone(),
+            transport,
             track_sid: track.clone(),
             mime_type: "video/vp9".into(),
             layers: primary_layers.clone(),
@@ -8937,6 +8943,8 @@ fn check_backup_codec_announcement(
     room.take_effects();
     room.handle_media_event(
         MediaEvent::TrackMediaStarted {
+            participant: owner.sid.clone(),
+            transport,
             track_sid: track.clone(),
             mime_type: "video/vp8".into(),
             layers: backup_layers.clone(),
@@ -9116,6 +9124,7 @@ impl Room {
     /// visible from pion OnTrack — after DTLS for a declared-SSRC section, after the first RTP for
     /// RID or undeclared sections — so "media arrived" includes the first RTP here.
     fn media_arrives(&mut self, media: RemoteMedia, now: Instant) {
+        let transport = media.transport;
         let (participant, mid, mime) = (
             media.participant.clone(),
             media.mid.clone(),
@@ -9140,6 +9149,8 @@ impl Room {
         if let Some(track_sid) = deferred {
             self.handle_media_event(
                 MediaEvent::TrackMediaStarted {
+                    participant: participant,
+                    transport,
                     track_sid,
                     mime_type: mime,
                     layers: vec![],

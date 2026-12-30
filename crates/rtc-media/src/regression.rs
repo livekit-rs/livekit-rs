@@ -7539,7 +7539,10 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
             .unwrap();
         let mut direct = peer.direct_api();
         let rid = (case == "simulcast").then(|| Rid::from("f"));
-        let sender = direct.stream_tx_by_mid(mid, rid).unwrap();
+        // The RID-only answer can add a sender on this MID. Check the
+        // exact FID pair advertised by the offer, independent of map order.
+        let sender = direct.stream_tx(&primary.into()).unwrap();
+        assert_eq!((sender.mid(), sender.rid()), (mid, rid), "{case}");
         assert_eq!((*sender.ssrc(), *sender.rtx().unwrap()), (primary, repair));
         let announced: Vec<_> = events
             .iter()

@@ -4129,6 +4129,15 @@ mod automatic_recording_owner_tests {
     #[tokio::test]
     async fn add_track_ack_does_not_launch_until_owner_media_registration_and_duplicate_does_not_relaunch()
      {
+        check_recording_registration(rtc_core::media_api::PublicationRegistration::SdpReceiver).await;
+    }
+
+    #[tokio::test]
+    async fn only_the_current_publisher_frame_starts_automatic_recording() {
+        check_recording_registration(rtc_core::media_api::PublicationRegistration::Pending).await;
+    }
+
+    async fn check_recording_registration(registration: rtc_core::media_api::PublicationRegistration) {
         let (manager, net) = super::tests::dispatch_manager().await;
         let cfg = manager.config();
         let now = Instant::now();
@@ -4218,10 +4227,12 @@ mod automatic_recording_owner_tests {
         );
 
         let effects = task.room.take_effects();
-        let transport = effects
+        let (transport, track_sid) = effects
             .iter()
             .find_map(|e| match e {
-                Effect::Media(MediaCommand::ExpectTrack { transport, .. }) => Some(*transport),
+                Effect::Media(MediaCommand::ExpectTrack { transport, track }) => {
+                    Some((*transport, track.sid.clone()))
+                }
                 _ => None,
             })
             .expect("actual AddTrack effect carries publisher transport");
@@ -4233,7 +4244,7 @@ mod automatic_recording_owner_tests {
             "AddTrack ACK is not media publication"
         );
         let media = MediaEvent::RemoteMediaAdded(rtc_core::media_api::RemoteMedia {
-            registration: rtc_core::media_api::PublicationRegistration::SdpReceiver,
+            registration,
             receiver_ssrc: None,
             participant: joined.participant_sid.clone(),
             transport,
@@ -4253,6 +4264,21 @@ mod automatic_recording_owner_tests {
         );
         task.room.handle_media_event(media.clone(), now);
         task.settle(now);
+        if registration == rtc_core::media_api::PublicationRegistration::Pending {
+            let frame = |transport| MediaEvent::TrackMediaStarted {
+                participant: joined.participant_sid.clone(),
+                transport,
+                track_sid: track_sid.clone(),
+                mime_type: "audio/opus".into(),
+                layers: vec![],
+            };
+            task.room.handle_media_event(frame(TransportId::next()), now);
+            task.settle(now);
+            assert_eq!(task.room.published_track_count(), 0);
+            assert!(received.try_recv().is_err());
+            task.room.handle_media_event(frame(transport), now);
+            task.settle(now);
+        }
         let first = tokio::time::timeout(Duration::from_secs(2), received.recv())
             .await
             .unwrap()

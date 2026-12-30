@@ -439,6 +439,8 @@ mod c63_publication_metadata {
         }
         room.handle_media_event(
             MediaEvent::TrackMediaStarted {
+                participant: publisher.sid.clone(),
+                transport,
                 track_sid: ack.sid.clone(),
                 mime_type: input.peer_codec.mime_type.clone(),
                 layers: receiver_layers,

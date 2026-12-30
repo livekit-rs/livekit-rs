@@ -385,32 +385,34 @@ impl Room {
                 }
             }
             MediaEvent::TrackMediaStarted {
+                participant,
+                transport,
                 track_sid,
                 mime_type,
                 layers,
             } => {
-                // A frame names the depacketized codec, and str0m resolves an RFC 2198 chain onto
-                // the payload params of its primary codec, so the first frame of a chain-type audio
-                // publication is Opus. Go stamps an audio identity from the publication's receiver,
-                // once, at publication (participant.go:3525-3529) and never revises it as frames
-                // arrive, so a stamped audio publication keeps its receiver codec and only its layers
-                // would move.
-                let mime_type = if self.frame_may_not_rename(&track_sid, &mime_type) {
-                    String::new()
-                } else {
-                    mime_type
+                // A completed frame can outlive the publisher transport. Validate
+                // its source before it can release a pending SID or update a live one.
+                let Some(p) = self.participants.get_mut(&participant)
+                    .filter(|p| !p.is_disconnected() && p.publish_transport() == transport)
+                else {
+                    return;
                 };
-                // A packet rejected at registration can still complete a frame.
-                // Do not let that frame publish a SID retained for a replacement.
-                for (sid, p) in &mut self.participants {
-                    let Some(deferred) = p
-                        .deferred_publications
-                        .iter_mut()
-                        .find(|d| d.info.sid == track_sid)
-                    else {
-                        continue;
-                    };
-                    let owner = sid.clone();
+                // A depacketized Opus frame cannot rename an audio/RED receiver.
+                let frame_mime = |info: &TrackInfo| {
+                    if info.kind == TrackKind::Audio && !info.mime_type.is_empty()
+                        && !info.mime_type.eq_ignore_ascii_case(&mime_type)
+                    {
+                        String::new()
+                    } else {
+                        mime_type
+                    }
+                };
+                if let Some(deferred) = p.deferred_publications.iter_mut()
+                    .find(|d| d.info.sid == track_sid)
+                {
+                    let owner = participant;
+                    let mime_type = frame_mime(&deferred.info);
                     if undeclared_video_codec(&deferred.info, &mime_type) {
                         self.release_unknown_codec(&owner, &track_sid, &mime_type, now);
                         return;
@@ -424,7 +426,10 @@ impl Room {
                     }
                     return;
                 }
-                self.track_media_started(&track_sid, mime_type, layers, now);
+                if let Some(track) = p.published(&track_sid) {
+                    let mime_type = frame_mime(track);
+                    self.track_media_started(&track_sid, mime_type, layers, now);
+                }
             }
             MediaEvent::RemoteMediaStopped {
                 transport,
@@ -571,23 +576,6 @@ impl Room {
                 }
             }
         }
-    }
-
-    /// True when a frame's codec names a different codec than an audio publication already carries,
-    /// i.e. the frame path is looking beneath an RFC 2198 chain rather than reporting a change.
-    fn frame_may_not_rename(&self, track_sid: &TrackSid, mime_type: &str) -> bool {
-        self.participants.values().any(|p| {
-            p.info
-                .tracks
-                .iter()
-                .chain(p.deferred_publications.iter().map(|d| &d.info))
-                .any(|t| {
-                    t.sid == *track_sid
-                        && t.kind == TrackKind::Audio
-                        && !t.mime_type.is_empty()
-                        && !t.mime_type.eq_ignore_ascii_case(mime_type)
-                })
-        })
     }
 
     fn track_media_started(

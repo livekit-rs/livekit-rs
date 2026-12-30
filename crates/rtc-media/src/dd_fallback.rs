@@ -455,6 +455,8 @@ impl MediaEngine {
                 }
                 if first_start || ssrc_changed {
                     events.push(MediaEvent::TrackMediaStarted {
+                        participant: up.publisher.clone(),
+                        transport: tid,
                         track_sid: up.sid.clone(),
                         mime_type: up.mime.clone(),
                         layers: up.layers.clone(),
