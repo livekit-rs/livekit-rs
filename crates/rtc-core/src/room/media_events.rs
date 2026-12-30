@@ -257,7 +257,7 @@ impl Room {
                             .find(|d| d.info.sid == track_sid)
                     });
                     if let Some(deferred) = deferred {
-                        if update_receiver_metadata(&mut deferred.info, &mime_type, &layers) {
+                        if update_receiver_metadata(&mut deferred.info, &mime_type, layers) {
                             deferred.info.version.advance();
                         }
                         // An SDP receiver belongs in the join snapshot. An early packet
@@ -291,7 +291,7 @@ impl Room {
                                     .iter_mut()
                                     .find(|d| d.info.sid == track_sid)
                             })
-                            && update_receiver_metadata(&mut deferred.info, &mime_type, &[])
+                            && update_receiver_metadata(&mut deferred.info, &mime_type, Vec::new())
                         {
                             deferred.info.version.advance();
                         }
@@ -415,7 +415,7 @@ impl Room {
                         self.release_unknown_codec(&owner, &track_sid, &mime_type, now);
                         return;
                     }
-                    if update_receiver_metadata(&mut deferred.info, &mime_type, &layers) {
+                    if update_receiver_metadata(&mut deferred.info, &mime_type, layers) {
                         deferred.info.version.advance();
                     }
                     // A complete frame may also precede the transport notification.
@@ -602,7 +602,7 @@ impl Room {
             if undeclared_video_codec(track, &mime_type) {
                 return;
             }
-            let changed = update_receiver_metadata(track, &mime_type, &layers);
+            let changed = update_receiver_metadata(track, &mime_type, layers);
             if changed {
                 track.version.advance();
                 p.mark_dirty();
@@ -760,13 +760,33 @@ fn undeclared_video_codec(track: &TrackInfo, mime_type: &str) -> bool {
             .any(|codec| codec.mime_type.eq_ignore_ascii_case(mime_type))
 }
 
-fn update_receiver_metadata(track: &mut TrackInfo, mime_type: &str, layers: &[VideoLayer]) -> bool {
+fn update_receiver_metadata(
+    track: &mut TrackInfo,
+    mime_type: &str,
+    mut layers: Vec<VideoLayer>,
+) -> bool {
     let mut changed = false;
     let codec_index = track
         .codecs
         .iter()
         .position(|codec| codec.mime_type.eq_ignore_ascii_case(mime_type))
         .unwrap_or(0);
+    // A queued frame snapshot can predate the RTX notification. Keep the first
+    // mapping for this receiver without carrying it across sources or codecs.
+    let previous = track.codecs.get(codec_index)
+        .map_or(&track.layers, |codec| &codec.layers);
+    for layer in &mut layers {
+        if layer.ssrc != 0
+            && let Some(bound) = previous.iter().find(|old| {
+                old.quality == layer.quality
+                    && old.ssrc == layer.ssrc
+                    && old.rid == layer.rid
+                    && old.repair_ssrc != 0
+            })
+        {
+            layer.repair_ssrc = bound.repair_ssrc;
+        }
+    }
     // A backup receiver must not replace the primary TrackInfo metadata.
     if codec_index == 0 && !mime_type.is_empty() && track.mime_type != mime_type {
         track.mime_type = mime_type.to_owned();
@@ -799,7 +819,7 @@ fn update_receiver_metadata(track: &mut TrackInfo, mime_type: &str, layers: &[Vi
         }
     }
     if codec_index == 0 && !layers.is_empty() && track.layers != layers {
-        track.layers = layers.to_vec();
+        track.layers = layers;
         changed = true;
     }
     changed

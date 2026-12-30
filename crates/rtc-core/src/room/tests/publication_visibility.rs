@@ -1959,8 +1959,15 @@ fn repair_before_join_reaches_both_track_views_without_republishing() {
         repair,
         rid: "f".into(),
     };
+    let snapshot = room.participants[&alice.sid].deferred_publications[0].info.layers.clone();
+    let frame = |layers| MediaEvent::TrackMediaStarted {
+        track_sid: ack.sid.clone(),
+        mime_type: "video/VP8".into(),
+        layers,
+    };
     room.handle_media_event(mapping(TransportId::next(), 99), now);
     room.handle_media_event(mapping(transport, 43), now);
+    room.handle_media_event(frame(snapshot.clone()), now);
     assert!(publication_tracks(&room.take_effects()).is_empty());
     connected(&mut room, &alice.sid, transport, now);
     let effects = room.take_effects();
@@ -1970,6 +1977,9 @@ fn repair_before_join_reaches_both_track_views_without_republishing() {
         assert_eq!(tracks[0].codecs[0].layers[0].repair_ssrc, 43);
     }
     room.handle_media_event(mapping(transport, 44), now);
+    let mut conflict = snapshot;
+    conflict[0].repair_ssrc = 45;
+    room.handle_media_event(frame(conflict), now);
     let track = &room.participants[&alice.sid].info.tracks[0];
     assert_eq!(track.layers[0].repair_ssrc, 43);
     assert_eq!(track.codecs[0].layers[0].repair_ssrc, 43);
