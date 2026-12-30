@@ -688,6 +688,10 @@ impl StreamTx {
         self.sr_octets = 0;
         self.remote_feedback_rtt = Duration::from_millis(70);
         self.playout = None;
+        // These requests are polled by MID. Discard both at retirement and
+        // again at bind so late feedback cannot target a replacement track.
+        self.pending_request_keyframe = None;
+        self.pending_request_remb = None;
         self.stats.reset_report_source();
         self.rr_rtt.source_id
     }
@@ -4446,6 +4450,37 @@ mod test {
 
     /// Only the primary media a sender produces refills the bucket, and only the retransmission
     /// it writes drains it. Padding is neither (`pkg/sfu/downtrack.go:1227`, `:2596`).
+    #[test]
+    fn subscription_rebind_discards_unpolled_track_feedback() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(), Some(44.into()), MidRid(Mid::from("vid"), None), false, 1200,
+        );
+        let enqueue = |stream: &mut StreamTx| {
+            stream.handle_rtcp(now, RtcpFb::Pli(42.into()));
+            stream.handle_rtcp(now, RtcpFb::Remb(crate::rtp_::Remb {
+                sender_ssrc: 99.into(),
+                ssrc: 0.into(),
+                bitrate: 500_000.0,
+                ssrcs: vec![42],
+            }));
+        };
+        enqueue(&mut stream);
+        stream.retire_subscription();
+        assert!(stream.poll_keyframe_request().is_none());
+        assert!(stream.poll_remb_request().is_none());
+
+        // Late feedback can still reach the retained SSRC before the next bind.
+        enqueue(&mut stream);
+        stream.reset_receiver_report_source();
+        assert!(stream.poll_keyframe_request().is_none());
+        assert!(stream.poll_remb_request().is_none());
+
+        enqueue(&mut stream);
+        assert!(matches!(stream.poll_keyframe_request(), Some(KeyframeRequestKind::Pli)));
+        assert_eq!(stream.poll_remb_request(), Some(Bitrate::from(500_000.0)));
+    }
+
     #[test]
     fn receiver_report_rebind_starts_with_no_media_on_reused_sender() {
         let now = Instant::now();
