@@ -1314,7 +1314,7 @@ impl MediaEngine {
             ..
         } = self;
         if let Some(t) = transports.get_mut(&tid) {
-            t.drive(now, &**out, io, queue);
+            t.drive(now, self.allocator_estimate_clock, &**out, io, queue);
             // The boundary needs a peer connection that survives its own drain: a
             // drive that gave the `Rtc` up, or the shutdown drain of
             // `close_transport`, leaves a PC that never left New. Liveness is the

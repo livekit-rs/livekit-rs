@@ -1237,10 +1237,17 @@ impl Transport {
     pub(crate) fn drive(
         &mut self,
         now: Instant,
+        dispatch_clock: Option<fn() -> Instant>,
         out: &dyn PacketOut,
         io: &mut IoCounters,
         sink: &mut VecDeque<(TransportId, Event)>,
     ) {
+        // Go's prober ticks at execution time, even when processing queued input.
+        // Advance str0m and the probe together so the burst is immediately eligible.
+        let now = match (&self.remote_feedback, dispatch_clock) {
+            (Some(feedback), Some(clock)) if feedback.deadline().is_some() => now.max(clock()),
+            _ => now,
+        };
         let id = self.spec.id;
         // Media written by another transport's event (forwarding) is sent from
         // this poll. Without advancing the clock, str0m would stamp it with the

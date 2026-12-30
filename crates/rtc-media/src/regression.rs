@@ -3299,9 +3299,18 @@ fn video_bind_with_settings(
     before_bind: impl FnOnce(&mut MediaEngine, usize),
     after_bind: impl FnOnce(&mut MediaEngine, usize),
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
+    video_bind_with_engine(engine(start), start, connected_first, before_bind, after_bind)
+}
+
+fn video_bind_with_engine(
+    mut engine: MediaEngine,
+    start: Instant,
+    connected_first: bool,
+    before_bind: impl FnOnce(&mut MediaEngine, usize),
+    after_bind: impl FnOnce(&mut MediaEngine, usize),
+) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
-    let mut engine = engine(start);
     engine.cfg.enabled_codecs.push(CodecSpec {
         mime: "video/vp8".into(),
         fmtp_line: String::new(),
@@ -4567,10 +4576,12 @@ fn native_probe_prices_the_latest_completed_window() {
 #[test]
 fn receiver_ping_wakes_idle_padding_only_when_due() {
     let now = Instant::now();
-    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
-    let mut cfg = e.cfg.rtc.congestion_control.clone();
+    let mut receiver = engine(now);
+    let cfg = &mut receiver.cfg.rtc.congestion_control;
     cfg.use_send_side_bwe = false;
     cfg.use_send_side_bwe_interceptor = false;
+    let (mut e, tid, di, _, _) =
+        video_bind_with_engine(receiver, now, false, |_, _| {}, |_, _| {});
     let ui = e.downs.get(di).unwrap().up;
     let up = e.ups.get_mut(ui).unwrap();
     up.configure_bitrate_reports(Default::default());
@@ -4579,8 +4590,7 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
     up.advance_bitrate_reports(at);
     let due = now + Duration::from_secs(4);
     let t = e.transports.get_mut(&tid).unwrap();
-    t.send_side = None;
-    t.remote_feedback = Some(crate::feedback::Feedback::new(&cfg, now));
+    assert!(t.remote_feedback.is_some());
     t.spec.allow_pause = true;
     t.allocator_deficient = true;
     t.allocator_ping_at = Some(due);
@@ -4607,6 +4617,20 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
     let t = &e.transports[&tid];
     assert_eq!(t.probe_counters().0, 1);
     assert_eq!(t.allocator_ping_at, Some(due + Duration::from_millis(100)));
+
+    // A queued packet retains its arrival time even though the probe is due now.
+    let deadline = |e: &MediaEngine| {
+        e.transports[&tid].remote_feedback.as_ref().unwrap().deadline()
+    };
+    assert_eq!(deadline(&e), Some(due));
+    static DISPATCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let dispatch = due + Duration::from_millis(45);
+    DISPATCH.set(dispatch).unwrap();
+    e.allocator_estimate_clock = Some(|| *DISPATCH.get().unwrap());
+    e.drive_now(tid, due - Duration::from_millis(5));
+    // A burst can fail without a ready sender, but must not remain overdue.
+    assert!(deadline(&e).is_none_or(|at| at == dispatch + Duration::from_millis(10)));
+    assert_eq!(e.transports[&tid].rtc_clock, dispatch);
 
     // A late engine wake skips missed ticks but preserves the ticker phase.
     e.probe_ping(due + Duration::from_millis(337));

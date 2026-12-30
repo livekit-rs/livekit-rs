@@ -1707,7 +1707,7 @@ impl MediaEngine {
             ..
         } = self;
         if let Some(t) = transports.get_mut(&tid) {
-            t.drive(now, &**out, io, queue);
+            t.drive(now, self.allocator_estimate_clock, &**out, io, queue);
         }
     }
 
