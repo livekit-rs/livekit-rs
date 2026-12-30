@@ -392,6 +392,9 @@ async fn create_local_owner_wire(
     state
         .check_local_room_allocation()
         .map_err(crate::twirp::worker_error::failure)?;
+    // Attempts can overlap when a worker is slow. Share the immutable
+    // request, including nested recording outputs and storage settings.
+    let req = std::sync::Arc::new(req);
     let key = state.room_key(&req.name);
     let manager = state.manager.clone();
     let workers = state.worker_services.clone();
@@ -404,7 +407,7 @@ async fn create_local_owner_wire(
             let request = req.clone();
             let raw = raw.clone();
             async move {
-                create_local_owner(manager, workers, key, request, raw, deadline, expiry_ns)
+                create_local_owner(manager, workers, key, &request, raw, deadline, expiry_ns)
                     .await
                     .map_err(|error| {
                         let mut result =
@@ -425,16 +428,22 @@ async fn create_local_owner(
     manager: rtc_runtime::RoomManager,
     workers: Option<std::sync::Arc<crate::worker_services::WorkerServices>>,
     key: rtc_core::ids::RoomKey,
-    req: pb::CreateRoomRequest,
+    req: &pb::CreateRoomRequest,
     raw: Option<std::sync::Arc<[u8]>>,
     deadline: std::time::Instant,
     expiry_ns: i64,
 ) -> TwirpResult<pb::Room> {
-    // RoomManager validates the resolved recording policy after checking
-    // for a live generation and resolving its preset, as Go's allocator does.
-    let mut config = room_config_from_request(&req);
-    let extensions = raw
-        .as_deref()
+    // Go getOrCreateRoom holds a live owner before resolving the preset
+    // or parsing recording options. A failed launch leaves that owner live.
+    // On a miss the manager still arbitrates concurrent creators atomically.
+    if let Some(lease) = manager.hold_live_room(&key).await {
+        return Ok(room_info_to_proto(&lease.current_snapshot().await));
+    }
+    let mut config = room_config_from_request(req);
+    let extensions = req
+        .egress
+        .as_ref()
+        .and(raw.as_deref())
         .and_then(crate::workers::auto_egress_policy::create_egress_extensions);
     drop(raw);
     if let (Some(policy), Some(egress)) = (config.automatic_recording.as_mut(), &extensions) {
@@ -2647,6 +2656,41 @@ mod record_read_tests;
 mod create_room_egress_shape_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn local_owner_retry_after_failed_room_egress_reuses_generation() {
+        let (state, net) = crate::test_support::state().await;
+        let req = pb::CreateRoomRequest {
+            name: rtc_core::ids::new_sid("recording-retry-"),
+            egress: Some(pb::RoomEgress {
+                room: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let key = state.room_key(&req.name);
+        let attempt = || {
+            create_local_owner(
+                state.manager().clone(),
+                None,
+                key.clone(),
+                &req,
+                None,
+                std::time::Instant::now(),
+                i64::MAX,
+            )
+        };
+        assert_eq!(
+            attempt().await.unwrap_err().msg,
+            "egress not connected (redis required)"
+        );
+        let lease = state.manager().hold_live_room(&key).await.unwrap();
+        let sid = lease.snapshot().sid;
+        drop(lease);
+        assert_eq!(attempt().await.unwrap().sid, sid.0);
+        state.manager().close_all().await;
+        net.shutdown();
+    }
+
     /// The standalone owner is this port's allocator, so the shape check belongs at its entry:
     /// upstream runs `egress.ValidateRoomEgress` after the named configuration and before the room
     /// is stored (`roomallocator.go:95-99`), and each clause's text is the caller's only diagnostic.
@@ -2711,7 +2755,7 @@ mod create_room_egress_shape_tests {
                 state.manager().clone(),
                 None,
                 state.room_key(&name),
-                pb::CreateRoomRequest {
+                &pb::CreateRoomRequest {
                     name: name.clone(),
                     egress: Some(egress),
                     ..Default::default()
@@ -2735,7 +2779,7 @@ mod create_room_egress_shape_tests {
             state.manager().clone(),
             None,
             state.room_key(&ok),
-            pb::CreateRoomRequest {
+            &pb::CreateRoomRequest {
                 name: ok.clone(),
                 egress: Some(pb::RoomEgress {
                     participant: Some(pb::AutoParticipantEgress::default()),
@@ -2757,7 +2801,7 @@ mod create_room_egress_shape_tests {
             state.manager().clone(),
             None,
             state.room_key(&ok),
-            pb::CreateRoomRequest {
+            &pb::CreateRoomRequest {
                 name: ok,
                 egress: Some(pb::RoomEgress {
                     room_egress: Some(pb::StartEgressRequest::default()),
