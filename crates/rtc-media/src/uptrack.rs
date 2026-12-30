@@ -260,6 +260,15 @@ impl UpTrack {
         seeder.rid = rid;
     }
 
+    pub(crate) fn bind_video_seeder(&mut self, rid: Option<Rid>, now: Instant) {
+        // A replacement SSRC gets a new Go buffer even on an unchanged RID.
+        // Its first PLI must not inherit the previous buffer's throttle.
+        let layer = self.tracker_spatial(rid) as usize;
+        self.stats[layer].clear_last_pli();
+        self.seeders[layer] = KeyframeSeeder::default();
+        self.observe_seed_frame(rid, false, now);
+    }
+
     pub(crate) fn seed_after_dd_restart(&mut self, rid: Option<Rid>, now: Instant) {
         let layer = self.tracker_spatial(rid);
         // BufferBase starts a new seeder whenever a DD restart loses its

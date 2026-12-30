@@ -309,6 +309,12 @@ fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
     }
     let restart = now + Duration::from_millis(10);
     let high = Some(str0m::media::Rid::from("f"));
+    up.bind_video_seeder(high, restart);
+    assert_eq!(up.pli_allowed(0, &throttle, restart), None);
+    assert_eq!(up.pli_allowed(1, &throttle, restart), Some(high));
+    assert_eq!(up.seed_deadline(), Some(restart + Duration::from_secs(1)));
+    up.observe_seed_frame(high, true, restart);
+    assert!(up.seed_deadline().is_none());
     up.detected_source_restart(high, &engine.audio_params, restart);
     assert!(up.publisher_report(42).is_some());
     assert!(up.publisher_report(43).is_none());

@@ -172,6 +172,15 @@ fn report_after(
     }));
     engine.bind_track(tid, &mid.to_string(), sid.clone(), start);
     let ui = engine.up_by_sid[&sid];
+    if matches!(profile, ReportProfile::InvalidVp9(0x80)) {
+        // A previous source on this layer delivered its keyframe. The new
+        // authenticated source must start its own recovery window.
+        let up = engine.ups.get_mut(ui).unwrap();
+        up.observe_seed_frame(None, true, start);
+        engine.cfg.rtc.pli_throttle.low = Duration::from_secs(5);
+        assert!(up.pli_allowed(0, &engine.cfg.rtc.pli_throttle, start).is_some());
+        assert!(up.seed_deadline().is_none());
+    }
     assert_eq!(engine.ups.get(ui).unwrap().spec.source, source);
     if matches!(profile, ReportProfile::UnassembledVp9 { .. }) {
         // A receiver already registered from traffic can still have a stale
