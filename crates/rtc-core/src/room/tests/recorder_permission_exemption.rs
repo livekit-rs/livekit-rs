@@ -356,3 +356,37 @@ fn only_go_egress_skips_video_flush() {
         )));
     }
 }
+
+#[test]
+fn recorder_promotion_retries_denied_media_without_a_new_request() {
+    let (mut r, at) = room();
+    let (publisher, track) = publisher_with_audio(&mut r, at);
+    r.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::SubscriptionPermission(denial()),
+        at,
+    );
+    let sub = r.join(ordinary(params("listener", 17, true)), at).unwrap();
+    connect(&mut r, &sub, at);
+    request_media(&mut r, &sub, &track, at);
+    assert_eq!(allowed_updates(&r.take_effects(), &sub.sid), vec![false]);
+
+    let info = &r.participants[&sub.sid].info;
+    let identity = info.identity.clone();
+    let mut permission = info.permission.clone();
+    assert!(permission.can_subscribe);
+    permission.recorder = true;
+    r.api_update_participant(
+        &identity,
+        "",
+        "",
+        &Default::default(),
+        Some(permission),
+        at + Duration::from_millis(1),
+    )
+    .unwrap();
+    let effects = r.take_effects();
+    assert!(subscribed(&effects, &sub.sid, &track));
+    assert_eq!(allowed_updates(&effects, &sub.sid), vec![true]);
+}

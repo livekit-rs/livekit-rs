@@ -344,13 +344,15 @@ impl Room {
                 }
                 if !new_perm.can_subscribe {
                     self.revoke_all_subscriptions(&sid, now);
-                } else if !old_perm.can_subscribe {
-                    // Reconcile existing intent without undoing explicit unsubscriptions.
-                    let requested: Vec<_> = self
-                        .participants
-                        .get(&sid)
-                        .map(|p| p.subscriptions.keys().cloned().collect())
-                        .unwrap_or_default();
+                } else {
+                    // Go SetPermission calls ReconcileAll even when CanSubscribe
+                    // stays true. A new recorder grant can unblock a denied track.
+                    let requested: Vec<_> = self.participants[&sid]
+                        .subscriptions
+                        .iter()
+                        .filter(|(_, sub)| sub.desired && !sub.requested && !sub.closing)
+                        .map(|(track, _)| track.clone())
+                        .collect();
                     for track in requested {
                         self.resolve_subscription(&sid, &track, now);
                     }
