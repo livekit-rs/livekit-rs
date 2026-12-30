@@ -170,6 +170,7 @@ pub(crate) struct Session {
     rtp_output_started: bool,
     remote_feedback_enabled: bool,
     pub(crate) last_bwe_output: Option<Instant>,
+    pub(crate) last_abs_send_time: Option<Instant>,
     send_side_observer: Option<crate::send_side_feedback::SendSideObserver>,
     rtcp_admission: Option<fn(&[u8]) -> bool>,
     pending_receiver_estimates: VecDeque<(Bitrate, Vec<u32>)>,
@@ -332,6 +333,7 @@ impl Session {
             rtp_output_started: false,
             remote_feedback_enabled: false,
             last_bwe_output: None,
+            last_abs_send_time: None,
             send_side_observer: None,
             rtcp_admission: None,
             pending_receiver_estimates: VecDeque::new(),
@@ -2460,6 +2462,9 @@ impl Session {
         // The pacer observes the packet at serialization. A queued input
         // can predate this send by an entire probe interval.
         let sent_at = bwe_send_time(&header.ext_vals, self.twcc_send_clock, now);
+        if let Some(at) = header.ext_vals.abs_send_time {
+            self.last_abs_send_time = Some(at);
+        }
         if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
             self.last_bwe_output = Some(sent_at);
         }
@@ -2630,6 +2635,9 @@ impl Session {
             }
             self.rtp_output_started = true;
             let sent_at = bwe_send_time(&header.ext_vals, self.twcc_send_clock, now);
+            if let Some(at) = header.ext_vals.abs_send_time {
+                self.last_abs_send_time = Some(at);
+            }
             if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
                 self.last_bwe_output = Some(sent_at);
             }

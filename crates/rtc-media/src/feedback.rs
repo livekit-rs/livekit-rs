@@ -508,9 +508,9 @@ impl Feedback {
         if !eligible || self.policy.state() == CongestionState::None {
             return;
         }
-        // Go pacer.Base holds a transport-wide clock, independent of the
-        // current video inventory. Its initial zero predates any wait window.
-        let last = rtc.direct_api().last_bwe_output();
+        // RemoteBWE uses a pass-through pacer without a native TWCC writer.
+        // Only AST updates its idle clock. Pion appends TWCC after the pacer.
+        let last = rtc.direct_api().last_abs_send_time();
         if crate::allocator::pacer_idle(last, now, self.allocator.paused_min_wait) {
             self.reset_allocator(rtc, now);
             self.counters.paused_resets += 1;

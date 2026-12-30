@@ -14,6 +14,7 @@ fn fixture(
     mode: FeedbackMode,
     disable: bool,
     probe: bool,
+    offer_ast: bool,
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
@@ -72,7 +73,17 @@ fn fixture(
         .unwrap()
         .candidates
         .push(candidate);
-    let mut peer = Rtc::builder()
+    let mut builder = Rtc::builder();
+    if !offer_ast {
+        let mut exts = str0m::rtp::ExtensionMap::empty();
+        for (id, ext) in builder.extension_map().iter() {
+            if *ext != str0m::rtp::Extension::AbsoluteSendTime {
+                exts.set(id, ext.clone());
+            }
+        }
+        builder = builder.set_extension_map(exts);
+    }
+    let mut peer = builder
         .set_crypto_provider(rtc_crypto::provider().into())
         .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
         .set_rtp_mode(true)
@@ -175,12 +186,16 @@ fn add_managed_camera(
 }
 
 fn controlled_consumer(mode: FeedbackMode, probe: bool) {
+    controlled_consumer_with_extensions(mode, probe, true);
+}
+
+fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_ast: bool) {
     let native = mode == FeedbackMode::NativeSendSide;
     for variant in [false, true] {
         let disable = !probe && variant;
         let empty_history = probe && variant;
         let start = Instant::now();
-        let (mut engine, tid, share, mut peer, packets) = fixture(start, mode, disable, probe);
+        let (mut engine, tid, share, mut peer, packets) = fixture(start, mode, disable, probe, offer_ast);
         let camera = add_managed_camera(&mut engine, &mut peer, tid, start);
         engine.transports.get_mut(&tid).unwrap().bw_override_bps = 500_000;
         engine.allocate_transport(tid, start);
@@ -635,7 +650,7 @@ fn controlled_consumer(mode: FeedbackMode, probe: bool) {
                 assert_eq!(share_stats.last_output_at, Some(last));
             }
         } else {
-            assert!(share.header.ext_vals.abs_send_time.is_some());
+            assert_eq!(share.header.ext_vals.abs_send_time.is_some(), offer_ast);
             assert_eq!(share.header.ext_vals.transport_cc.is_some(), mode == FeedbackMode::InterceptorEstimate);
         }
         if disable {
@@ -646,8 +661,26 @@ fn controlled_consumer(mode: FeedbackMode, probe: bool) {
             if native {
                 assert!(camera.header.ext_vals.transport_cc.is_some());
             } else {
-                assert!(camera.header.ext_vals.abs_send_time.is_some());
+                assert_eq!(camera.header.ext_vals.abs_send_time.is_some(), offer_ast);
             }
+        }
+        if mode == FeedbackMode::InterceptorEstimate && !disable {
+            let t = engine.transports.get_mut(&tid).unwrap();
+            let last = t.rtc.direct_api().last_bwe_output().unwrap();
+            let mut cfg = engine.cfg.rtc.congestion_control.clone();
+            let trend = &mut cfg.remote_bwe.channel_observer_non_probe.estimate;
+            trend.required_samples = 3;
+            trend.required_samples_min = 3;
+            trend.collapse_threshold = rtc_core::config::PolicyDuration::ZERO;
+            let mut owner = crate::feedback::Feedback::new(&cfg, start);
+            owner.update_tracks(vec![share_mid], 500_000);
+            for (ms, rate) in [(1, 300_000), (2, 200_000), (3, 100_000)] {
+                owner.estimate(rate, &[], &mut t.rtc, last + Duration::from_millis(ms));
+            }
+            assert!(owner.is_congested());
+            owner.maybe_reset_paused(&mut t.rtc, true, last + Duration::from_millis(4));
+            assert_eq!(owner.is_congested(), offer_ast);
+            assert_eq!(owner.capacity(), 100_000);
         }
         if mode == FeedbackMode::ReceiverEstimate && !probe && !disable {
             // Three queued reports arrive outside one observation window but
@@ -702,6 +735,11 @@ fn interceptor_estimate_keeps_pacer_abs_send_time_and_pion_twcc_on_single_pc() {
 }
 
 #[test]
+fn interceptor_twcc_alone_does_not_delay_paused_reset() {
+    controlled_consumer_with_extensions(FeedbackMode::InterceptorEstimate, false, false);
+}
+
+#[test]
 fn native_probe_buckets_meter_real_rtx_and_empty_history_padding() {
     controlled_consumer(FeedbackMode::NativeSendSide, true);
 }
@@ -715,7 +753,7 @@ fn receiver_probe_uses_remaining_bytes_on_second_video_track() {
 fn single_layer_svc_share_uses_negotiated_codec_layers_for_exemption() {
     use rtc_core::model::TrackCodec;
     let now = Instant::now();
-    let (mut engine, tid, share, _, _) = fixture(now, FeedbackMode::NativeSendSide, true, false);
+    let (mut engine, tid, share, _, _) = fixture(now, FeedbackMode::NativeSendSide, true, false, true);
     let d = engine.downs.get(share).unwrap();
     let (ui, mid) = (d.up, d.mid.unwrap());
     let up = engine.ups.get_mut(ui).unwrap();

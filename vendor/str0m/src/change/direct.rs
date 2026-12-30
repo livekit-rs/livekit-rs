@@ -113,6 +113,11 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.receiver_estimate_drops()
     }
 
+    /// Last RTP output carrying absolute send time, excluding TWCC-only writes.
+    pub fn last_abs_send_time(&self) -> Option<std::time::Instant> {
+        self.rtc.session.last_abs_send_time
+    }
+
     /// Latest RTP output stamped with absolute send time or TWCC across
     /// all streams, including repair packets and sources since removed.
     pub fn last_bwe_output(&self) -> Option<std::time::Instant> {
