@@ -320,6 +320,9 @@ struct StartupSilence;
 // Local metadata, never serialized as an RTP extension.
 pub(crate) struct DecoderFlush;
 
+#[derive(Clone, Copy, Debug)]
+struct WirePadding;
+
 impl RtpWrite {
     // The sequencer starts the first retry cooldown at packet arrival,
     // independently of the frame clock used for sender reports.
@@ -399,6 +402,14 @@ impl RtpWrite {
         write
     }
 
+    /// Send a padding-only RTP packet with the caller's actual wire marker.
+    /// Unlike a dropped forwarding slot, this carries no selector boundary.
+    pub fn wire_padding(pt: Pt, seq_no: SeqNo, time: u32, wallclock: Instant) -> Self {
+        let mut write = Self::padding_only(pt, seq_no, time, wallclock);
+        write.ext_vals.user_values.set(WirePadding);
+        write
+    }
+
     /// A full padding packet for starting a silent video SSRC.
     pub fn startup_padding(pt: Pt, seq_no: SeqNo, time: u32, wallclock: Instant) -> Self {
         let mut payload = vec![0; 255];
@@ -409,7 +420,7 @@ impl RtpWrite {
     }
 
     /// Set the RTP marker bit. For a dropped slot this records the
-    /// selector's frame boundary locally. Padding always has M=0 on wire.
+    /// selector's frame boundary locally. Dropped slots have M=0 on wire.
     pub fn marker(mut self, marker: bool) -> Self {
         self.marker = marker;
         self
@@ -1263,7 +1274,9 @@ impl StreamTx {
 
         // RTPMunger tracks the selector marker even when DownTrack sends
         // a one-byte padding packet instead of the filtered video payload.
-        let dropped_end = header.has_padding && header.marker;
+        let dropped_end = header.has_padding
+            && header.marker
+            && header.ext_vals.user_values.get::<WirePadding>().is_none();
         if dropped_end {
             header.marker = false;
         }

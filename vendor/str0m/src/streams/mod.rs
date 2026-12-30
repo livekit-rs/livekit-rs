@@ -878,12 +878,15 @@ impl Streams {
 
     fn can_nack(stream: &StreamRx, medias: &[Media]) -> bool {
         stream.nack_enabled()
-            && stream.received_pt().is_none_or(|pt| {
-                medias.iter().find(|m| m.mid() == stream.mid()).is_none_or(|m| {
-                    m.kind() != crate::media::MediaKind::Video
+            && medias.iter().find(|m| m.mid() == stream.mid()).is_some_and(|m| {
+                // A delayed packet can reopen a gap on a retained SRTP stream.
+                // Exclude it from both NACK scheduling and feedback generation.
+                m.accepts_receive_source(*stream.ssrc(), stream.rid())
+                    && (m.kind() != crate::media::MediaKind::Video
                         || m.remote_pts().is_empty()
-                        || m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
-                })
+                        || stream.received_pt().is_none_or(|pt| {
+                            m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
+                        }))
             })
     }
 

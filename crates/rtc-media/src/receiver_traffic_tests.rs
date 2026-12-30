@@ -479,6 +479,15 @@ fn actual_three_codec_windows_discard_old_backup_delta_and_flush_current_window_
 
 #[test]
 fn actual_generated_nack_is_counted_before_any_rtcp_emission_and_survives_disconnect() {
+    authenticated_nack_gap(false);
+}
+
+#[test]
+fn retired_publisher_source_cannot_request_retransmission() {
+    authenticated_nack_gap(true);
+}
+
+fn authenticated_nack_gap(retire: bool) {
     let mut s = sender();
     let mut dropped = false;
     let mut primary_pt = None;
@@ -512,6 +521,15 @@ fn actual_generated_nack_is_counted_before_any_rtcp_emission_and_survives_discon
                     if primary {
                         sent_primary += 1;
                     }
+                    if retire && primary && sent_primary == 3 {
+                        // Rotate the receiver as on a same-MID reoffer. Delayed
+                        // packets then form a fresh gap on the old SRTP stream.
+                        let old = u32::from_be_bytes(packet.contents[8..12].try_into().unwrap());
+                        let rtc = &mut s.engine.transports.get_mut(&s.tid).unwrap().rtc;
+                        let mut api = rtc.direct_api();
+                        api.set_depayload_sources(s.mids[0], &[old ^ 1]);
+                        api.restart_receive_traffic(s.mids[0]);
+                    }
                     if primary && tick > 1000 && !dropped {
                         dropped = true;
                         continue;
@@ -530,6 +548,10 @@ fn actual_generated_nack_is_counted_before_any_rtcp_emission_and_survives_discon
                         rtc.handle_input(Input::Timeout(now + Duration::from_millis(100)))
                             .unwrap();
                         let generated = rtc.media_traffic_stats().nacks_sent;
+                        if retire {
+                            assert_eq!(generated, 0, "retired SSRC triggered a NACK");
+                            return;
+                        }
                         assert!(
                             generated > 0,
                             "real missing authenticated sequence must generate NACK requests"

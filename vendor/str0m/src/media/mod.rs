@@ -456,7 +456,7 @@ impl Media {
     }
 
     /// A stream can remain alive after its SSRC or RID was retired by SDP.
-    pub(crate) fn accepts_quality_source(&self, ssrc: u32, rid: Option<Rid>) -> bool {
+    pub(crate) fn accepts_receive_source(&self, ssrc: u32, rid: Option<Rid>) -> bool {
         if self.stopped() || !self.direction().is_receiving() {
             return false;
         }

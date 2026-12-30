@@ -376,7 +376,7 @@ fn run_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: bool,
                     .pt();
                 assert_eq!(*pt, 96);
                 let write = if padding {
-                    RtpWrite::padding_only(pt, 1000.into(), 90_000, now)
+                    RtpWrite::wire_padding(pt, 1000.into(), 90_000, now)
                 } else {
                     RtpWrite::new(pt, 1000.into(), 90_000, now, vec![0x10, 0x01, 0, 0, 0])
                 };
