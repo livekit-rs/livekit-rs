@@ -3196,11 +3196,9 @@ impl MediaEngine {
                     if matches!(changes.get(&di), Some(LayerChange::Optimal)))
                 {
                     track.price_allocation(None);
-                    fixed_grants.push(if track.cap().valid() {
-                        allocator::optimal(&track).0
-                    } else {
-                        allocator::LayerGrant::PAUSED
-                    });
+                    // Go allocateTrack uses AllocateOptimal for unmanaged shares
+                    // even while managed tracks are bandwidth constrained.
+                    fixed_grants.push(track.optimal_grant(d.current));
                 } else {
                     fixed_grants.extend(fixed_grant);
                     track.price_allocation(use_current.then_some((d.last_grant, d.last_requested_bps)));
