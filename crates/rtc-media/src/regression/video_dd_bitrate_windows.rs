@@ -21,6 +21,7 @@ enum ReportProfile {
     AssembledVp8,
     H26x { codec: Codec, complete: bool },
     MissingDd,
+    IndependentFallback,
     PauseResume,
     MixedRepair,
     Temporal { send_enhancement: bool },
@@ -46,7 +47,8 @@ fn report_after(
         _ => Codec::Vp9,
     };
     let mime = crate::codecs::mime_of(selected);
-    let one = assembled || profile == ReportProfile::OneEncoding || vp8;
+    let independent = profile == ReportProfile::IndependentFallback;
+    let one = independent || assembled || profile == ReportProfile::OneEncoding || vp8;
     let pause_resume = profile == ReportProfile::PauseResume;
     let mixed = profile == ReportProfile::MixedRepair;
     let temporal = match profile {
@@ -260,6 +262,16 @@ fn report_after(
                     let mut payload = vec![0xac, 1, layer, 0, 0x82];
                     payload.resize(90, 0);
                     writer.write_rtp(RtpWrite::new(pt, id.into(), 3000, now, payload).marker(id == 2));
+                }
+            } else if independent {
+                let mut api = peer.direct_api();
+                let writer = api.stream_tx_by_mid(mid, None).unwrap();
+                for (id, tid) in [(1u64, 0), (2, 1)] {
+                    let mut payload = vec![0xac, id as u8, tid << 5, 0, 0x82];
+                    payload.resize(90, 0);
+                    writer.write_rtp(
+                        RtpWrite::new(pt, id.into(), id as u32 * 3000, now, payload).marker(true),
+                    );
                 }
             } else if two_fragments {
                 let mut api = peer.direct_api();
@@ -479,7 +491,7 @@ fn report_after(
             !up.svc && up.one_dd.engaged(0),
             "physical independent encoding"
         );
-        assert_eq!(wire_packets.len(), 1);
+        assert_eq!(wire_packets.len(), if independent { 2 } else { 1 });
     } else {
         assert!(up.svc, "actual source entered aggregate DD path");
     }
@@ -518,6 +530,12 @@ fn report_after(
             .rtc
             .receive_srtp_auth_tag_len()
             .expect("authenticated SRTP protection profile");
+        if independent {
+            let rates = up.bitrate_observation().bitrates[0];
+            let base = wire_packets[0].2 - auth_tag_len;
+            let base_bps = (base as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
+            assert_eq!(rates, [base_bps, measured[0], 0, 0]);
+        }
         let first = first_frame.unwrap();
         let mut rtp_bytes = [0usize; 3];
         for &(sent, seq, size) in &wire_packets {
@@ -749,6 +767,17 @@ fn actual_frame_assembled_vp9_charges_both_logical_packets() {
             now,
             ReportProfile::AssembledVp9
         ),
+        [Some(Duration::from_millis(125)), None, None],
+    );
+}
+
+#[test]
+fn independent_vp9_missing_dd_prices_the_payload_temporal_layers() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), None, None];
+    assert_eq!(
+        report_after(engine, TrackSource::Camera, now, ReportProfile::IndependentFallback),
         [Some(Duration::from_millis(125)), None, None],
     );
 }

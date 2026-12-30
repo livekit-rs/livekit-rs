@@ -307,17 +307,19 @@ impl MediaEngine {
             }
             return;
         };
-        // An invalid nonempty VP9 descriptor is rejected by the source Buffer.
-        // After real DD absence, that Buffer parses the payload before forwarding.
-        if !blank
-            && parsed.is_none()
-            && codec == Codec::Vp9
-            && !crate::dd_fallback::vp9_valid(&packet.payload)
-        {
-            return;
-        }
         let spatial = layer as i32;
-        let temporal = parsed.as_ref().map_or(0, PacketParsed::temporal);
+        // VP9 simulcast falls back to unfiltered forwarding without DD, but
+        // BufferBase still passes the payload TID to the bitrate tracker.
+        let temporal = match &parsed {
+            Some(descriptor) => descriptor.temporal(),
+            None if !blank && codec == Codec::Vp9 => {
+                let Some((_, tid)) = crate::dd_fallback::vp9_layer(&packet.payload) else {
+                    return;
+                };
+                tid as u8
+            }
+            None => 0,
+        };
         let vp8 = if codec == Codec::Vp8 && !blank {
             let Ok(header) = str0m::rtp::Vp8Descriptor::parse(&packet.payload) else {
                 return;

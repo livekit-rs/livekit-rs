@@ -307,10 +307,6 @@ pub(crate) fn vp9_layer(data: &[u8]) -> Option<(usize, usize)> {
     vp9(data).map(|p| (p.spatial as usize, usize::from(p.temporal)))
 }
 
-pub(crate) fn vp9_valid(data: &[u8]) -> bool {
-    vp9(data).is_some()
-}
-
 // Fixed mediatransportutil codec.IsAV1KeyFrame: N alone is insufficient. The
 // packet must contain the sequence header and a KEY_FRAME frame/header OBU.
 pub(crate) fn av1_key(data: &[u8]) -> bool {
@@ -815,11 +811,11 @@ mod tests {
 
     #[test]
     fn vp9_rejects_empty_frames_and_unsupported_layers() {
-        assert!(vp9_valid(&[0x28, 3 << 5, 0, 1]));
-        assert!(!vp9_valid(&[0x08]));
-        assert!(!vp9_valid(&[0x28, 7 << 5, 0, 1]));
-        assert!(!vp9_valid(&[0x28, 3 << 1, 0, 1]));
-        assert!(!vp9_valid(&[0xbc, 0x81, 1, 0]));
+        assert!(vp9_layer(&[0x28, 3 << 5, 0, 1]).is_some());
+        assert!(vp9_layer(&[0x08]).is_none());
+        assert!(vp9_layer(&[0x28, 7 << 5, 0, 1]).is_none());
+        assert!(vp9_layer(&[0x28, 3 << 1, 0, 1]).is_none());
+        assert!(vp9_layer(&[0xbc, 0x81, 1, 0]).is_none());
     }
 
     #[test]
