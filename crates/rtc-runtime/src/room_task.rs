@@ -434,6 +434,10 @@ impl RoomTask {
         })
     }
 
+    pub(crate) fn set_peer_connection_counters(&mut self, counters: Arc<rtc_media::PeerConnectionCounters>) {
+        self.engine.set_peer_connection_counters(counters);
+    }
+
     pub(crate) fn set_process_stats(&mut self, reporter: crate::process_stats::Reporter) {
         self.process_stats = Some(reporter);
     }

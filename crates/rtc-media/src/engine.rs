@@ -4,6 +4,39 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Node counters survive room and transport removal. Rows follow SignalTarget.
+#[derive(Default)]
+pub struct PeerConnectionCounters([[AtomicU64; 4]; 2]);
+
+pub(crate) enum ConnectionStage {
+    Started,
+    IceConnected,
+    Connected,
+    FullyEstablished,
+}
+
+impl PeerConnectionCounters {
+    pub(crate) fn record(&self, role: PcRole, stage: ConnectionStage) {
+        let row = usize::from(role == PcRole::Subscriber);
+        self.0[row][stage as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn samples(&self) -> Vec<(&'static str, &'static str, u64)> {
+        let mut samples = Vec::new();
+        for (target, row) in ["PUBLISHER", "SUBSCRIBER"].into_iter().zip(&self.0) {
+            let stages = ["started", "ice_connected", "connected", "fully_established"];
+            for (state, counter) in stages.into_iter().zip(row) {
+                let count = counter.load(Ordering::Relaxed);
+                if count != 0 {
+                    samples.push((target, state, count));
+                }
+            }
+        }
+        samples
+    }
+}
 use std::time::{Duration, Instant};
 
 use rtc_core::config::{AudioConfig, RtcConfig as CoreRtcConfig, VideoConfig};
@@ -209,6 +242,7 @@ pub struct MediaEngine {
     pub(crate) dirty: Vec<TransportId>,
     pub(crate) io: IoCounters,
     pub(crate) retired_media_traffic: str0m::MediaTraffic,
+    pub(crate) peer_connections: Arc<PeerConnectionCounters>,
     pub(crate) retired_fec: FecCounters,
     pub(crate) accepted_data_out: (u64, u64),
     /// Children of Go's `livekit_track_subscribed_total` GaugeVec, latched when a downtrack
@@ -227,6 +261,11 @@ pub struct MediaEngine {
 }
 
 impl MediaEngine {
+    /// Install the manager's shared counters before adding any transports.
+    pub fn set_peer_connection_counters(&mut self, counters: Arc<PeerConnectionCounters>) {
+        self.peer_connections = counters;
+    }
+
     pub fn new(
         config: MediaEngineConfig,
         out: Box<dyn PacketOut>,
@@ -285,6 +324,7 @@ impl MediaEngine {
             dirty: Vec::new(),
             io: IoCounters::default(),
             retired_media_traffic: Default::default(),
+            peer_connections: Default::default(),
             retired_fec: Default::default(),
             accepted_data_out: (0, 0),
             subscribed_kinds: Default::default(),
@@ -432,6 +472,7 @@ impl MediaEngine {
             }
             t.channels_created = true;
         }
+        t.peer_connections = Some(self.peer_connections.clone());
         if let Some(previous) = self.transports.insert(tid, t) {
             self.retired_media_traffic += previous.rtc.media_traffic_stats();
             self.retired_fec += previous.fec_counters();

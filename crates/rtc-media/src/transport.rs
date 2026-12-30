@@ -142,6 +142,8 @@ pub(crate) struct RecoveryPending {
 }
 
 pub(crate) struct Transport {
+    pub peer_connections: Option<std::sync::Arc<crate::PeerConnectionCounters>>,
+    connection_started: bool,
     pub spec: TransportSpec,
     pub recovery_epoch: u64,
     pub recovery_pending: Option<RecoveryPending>,
@@ -523,6 +525,8 @@ impl Transport {
             trickled_candidates: 0,
             connected: false,
             established_reported: false,
+            peer_connections: None,
+            connection_started: false,
             pc_start_pending: false,
             ice_first_connected_at: None,
             selected_ice_last_receive: None,
@@ -778,12 +782,25 @@ impl Transport {
                 || self.opened_data_kinds == [true, true])
     }
 
+    pub(crate) fn record_stage(&self, stage: crate::engine::ConnectionStage) {
+        if let Some(counters) = &self.peer_connections {
+            counters.record(self.spec.role, stage);
+        }
+    }
+
+    pub(crate) fn record_connection_start(&mut self) {
+        if !std::mem::replace(&mut self.connection_started, true) {
+            self.record_stage(crate::engine::ConnectionStage::Started);
+        }
+    }
+
     /// Go PCTransport.setICEConnectedAt bounds DTLS and data channel setup.
     /// Derive from the first ICE pair so path changes never extend the timer.
     pub(crate) fn record_ice_connected(&mut self, connected: Instant) {
         if self.ice_first_connected_at.is_some() {
             return;
         }
+        self.record_stage(crate::engine::ConnectionStage::IceConnected);
         self.ice_first_connected_at = Some(connected);
         self.tcp_ice_deadline = None;
         let max_wait = Duration::from_secs(20);
@@ -800,7 +817,11 @@ impl Transport {
     /// Source First is never cleared by resetShortConn; only Last is reset.
     pub(crate) fn record_data_connection_proof(&mut self) -> bool {
         self.fully_established_connected = true;
-        !std::mem::replace(&mut self.data_connection_seen, true)
+        let first = !std::mem::replace(&mut self.data_connection_seen, true);
+        if first {
+            self.record_stage(crate::engine::ConnectionStage::Connected);
+        }
+        first
     }
     pub(crate) fn consume_short_connection_reset(&mut self) -> bool {
         if !std::mem::take(&mut self.reset_established_on_ice_restart) {

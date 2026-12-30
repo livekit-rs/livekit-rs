@@ -671,6 +671,7 @@ impl MediaEngine {
             match t.rtc.sdp_api().accept_offer(offer) {
                 Ok(a) => {
                     t.remote_trickle_ufrags = ufrags;
+                    t.record_connection_start();
                     t.pc_start_pending = true;
                     if actual_restart {
                         t.report_ice_path(
@@ -1984,6 +1985,7 @@ impl MediaEngine {
             id: t.offer_seq,
             mid_to_track_id: mid_to_track_id(down_by_mid, downs, tid),
         });
+        t.record_connection_start();
         t.local_description_sent = true;
         flush_candidates(t, events);
         if !dirty.contains(&tid) {
@@ -2564,6 +2566,7 @@ impl MediaEngine {
             return;
         };
         if !t.fully_established_reported && t.fully_established() {
+            t.record_stage(crate::engine::ConnectionStage::FullyEstablished);
             t.fully_established_reported = true;
             self.events.push(MediaEvent::PrimaryTransportEstablished {
                 participant: t.spec.participant.clone(),

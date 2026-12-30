@@ -332,6 +332,7 @@ fn renegotiation_and_ice_restart_do_not_replay_the_boundary() {
         .iter()
         .filter(|l| l.as_str() == "TransportEstablished")
         .count();
+    assert_eq!(engine.peer_connections.samples(), [("PUBLISHER", "started", 1)]);
     let answers = seq
         .iter()
         .filter(|l| l.as_str() == "LocalDescription")
@@ -451,6 +452,22 @@ fn the_boundary_precedes_connected_over_real_ice_and_dtls() {
         println!("OC|{i}|{l}");
     }
     println!("OC_DUMP_END total={}", seq.len());
+    assert_eq!(
+        engine.peer_connections.samples(),
+        [
+            ("PUBLISHER", "started", 1),
+            ("PUBLISHER", "ice_connected", 1),
+            ("PUBLISHER", "connected", 1),
+        ],
+        "DTLS alone must not count as fully established with data channels pending",
+    );
+    engine.transports.get_mut(&tid).unwrap().opened_data_kinds = [true, true];
+    engine.maybe_report_fully_established(tid);
+    engine.maybe_report_fully_established(tid);
+    assert_eq!(
+        engine.peer_connections.samples().last(),
+        Some(&("PUBLISHER", "fully_established", 1))
+    );
     assert!(
         connected_tick.is_some(),
         "the bridge must reach a real connected PC: {seq:?}"

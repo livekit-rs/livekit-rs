@@ -385,6 +385,7 @@ struct Inner {
     egress_shape_gate: Mutex<Option<EgressShapeGate>>,
     agent_events: crate::api::AgentEventSender,
     room_policy: Arc<RoomPolicy>,
+    peer_connections: Arc<rtc_media::PeerConnectionCounters>,
     subscribe_pacer: Option<Arc<SubscribePacer>>,
     participant_update_sizer: Mutex<Option<Arc<dyn rtc_core::room::ParticipantUpdateSizer>>>,
     rooms: Mutex<HashMap<RoomKey, RoomEntry>>,
@@ -432,6 +433,7 @@ impl RoomManager {
                 forward_stats_worker: crate::forward_stats::ForwardStatsWorker::new(
                     deps.config.rtc.forward_stats.as_ref(),
                 ),
+                peer_connections: Default::default(),
                 subscribe_pacer: SubscribePacer::new(&deps.config.limits.subscribe_pace_shadow_rates),
                 owner_lifecycle: Mutex::new(None),
                 deps,
@@ -888,6 +890,7 @@ impl RoomManager {
             deps.events.cancel_room_reservation(&admitted);
             ApiError::Internal(error)
         })?;
+        task.set_peer_connection_counters(self.inner.peer_connections.clone());
         task.set_process_stats(self.inner.process_stats.reporter());
         task.set_idle_hold(idle_hold.clone());
         task.initialize_recording(
@@ -1659,6 +1662,10 @@ impl RoomManager {
 
     pub fn subscribe_pace_shadow(&self) -> Vec<PaceHistogram> {
         self.inner.subscribe_pacer.as_ref().map_or_else(Vec::new, |p| p.snapshot())
+    }
+
+    pub fn peer_connection_states(&self) -> Vec<(&'static str, &'static str, u64)> {
+        self.inner.peer_connections.samples()
     }
 
     pub fn node_stats(&self) -> NodeStats {

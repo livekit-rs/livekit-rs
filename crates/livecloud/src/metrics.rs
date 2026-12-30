@@ -191,6 +191,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_packet_bytes(&mut out, &st.node_id, &s);
     append_fec(&mut out, &st.node_id, &s);
     append_room_duration(&mut out, &st.node_id, &s);
+    append_peer_connection_states(&mut out, &st.node_id, &st.manager.peer_connection_states());
     append_subscribe_pace(&mut out, &st.node_id, &st.manager.subscribe_pace_shadow());
     append_quality(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
@@ -508,6 +509,34 @@ fn append_forward_histogram(
         },
     );
     out.push_str("# EOF\n");
+}
+
+fn append_peer_connection_states(out: &mut String, node_id: &str, rows: &[(&str, &str, u64)]) {
+    if rows.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let name = "livekit_peer_connection_state";
+    let node_id = escape(node_id);
+    out.push_str(&format!("# HELP {name} \n# TYPE {name} counter\n"));
+    for (target, state, count) in rows {
+        out.push_str(&format!(
+            "{name}{{node_id=\"{node_id}\",node_type=\"SERVER\",state=\"{state}\",transport=\"{target}\"}} {count}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn peer_connection_states_preserve_target_and_single_eof() {
+    let mut out = String::from("# EOF\n");
+    append_peer_connection_states(&mut out, "ND", &[]);
+    assert_eq!(out, "# EOF\n");
+    append_peer_connection_states(&mut out, "ND", &[("SUBSCRIBER", "connected", 2)]);
+    assert!(out.ends_with("livekit_peer_connection_state{node_id=\"ND\",node_type=\"SERVER\",state=\"connected\",transport=\"SUBSCRIBER\"} 2\n# EOF\n"));
+    assert_eq!(out.matches("# EOF").count(), 1);
 }
 
 fn append_subscribe_pace(

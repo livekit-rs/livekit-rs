@@ -61,7 +61,7 @@ mod transport;
 mod uptrack;
 mod video_dimensions;
 
-pub use engine::{EngineStats, FecCounters, MediaEngine, MediaEngineConfig};
+pub use engine::{PeerConnectionCounters, EngineStats, FecCounters, MediaEngine, MediaEngineConfig};
 pub use error::MediaError;
 pub use net::{Datagram, IceCredentials, LocalCandidate, PacketOut, Proto};
 
