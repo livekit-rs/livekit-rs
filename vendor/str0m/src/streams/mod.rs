@@ -286,7 +286,12 @@ impl Streams {
         // A retained stream on the same MID may belong to an earlier SDP.
         // Select a negotiated primary once, for both lookup and replacement.
         let mut candidates = self.streams_rx.values().filter(|s| {
-            s.is_midrid(midrid) && media.accepts_receive_source(*s.ssrc(), s.rid())
+            // A MID-only lookup is a wildcard for callers querying streams.
+            // A new primary without a RID may replace only another unnamed
+            // primary. RTX still needs the ambiguity check below.
+            s.is_midrid(midrid)
+                && (!is_main || s.rid() == midrid.rid())
+                && media.accepts_receive_source(*s.ssrc(), s.rid())
         });
         let maybe_stream = candidates.next();
         let (ssrc_main, rtx) = if is_main {

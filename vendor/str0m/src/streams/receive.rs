@@ -608,11 +608,7 @@ impl StreamRx {
         // belong to an initialized receiver clock.
         // A retained transport must not pause a new publication on the
         // old receiver's deadline, or deliver its queued transition.
-        self.check_paused_at = None;
-        self.paused = true;
-        self.need_paused_event = false;
-        self.sender_info = None;
-        self.media_clock_ready = false;
+        self.reset_media_events();
         self.reset_source_recovery();
         self.receive_traffic = tracker;
     }
@@ -1325,7 +1321,20 @@ impl StreamRx {
         if self.publisher_nack.is_some() { self.ssrc } else { local }
     }
 
-    pub(crate) fn discard_receiver_requests(&mut self) {
+    // Keep transport sequence and replay state while the source is absent.
+    // A restored source must receive fresh media before reporting a clock.
+    fn reset_media_events(&mut self) {
+        self.check_paused_at = None;
+        self.paused = true;
+        self.need_paused_event = false;
+        self.sender_info = None;
+        self.media_clock_ready = false;
+    }
+
+    pub(crate) fn withdraw_media(&mut self) {
+        self.reset_media_events();
+        self.red_recent.clear();
+        self.highest_red_seq = None;
         self.pending_request_keyframe = None;
         self.pending_request_remb = None;
         self.last_report_arrival = None;
@@ -1685,7 +1694,6 @@ impl StreamRx {
         {
             r.clear(max_seq_lookup(old.0));
         }
-        self.discard_receiver_requests();
     }
 
     #[must_use]

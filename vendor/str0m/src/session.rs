@@ -978,14 +978,20 @@ impl Session {
 
     // Reconcile at negotiation time. Waiting for the next RTCP tick lets a
     // layer withdrawn and restored between polls inherit old requests.
-    pub(crate) fn discard_withdrawn_feedback(&mut self, mid: Mid) {
+    pub(crate) fn discard_withdrawn_sources(&mut self, mid: Mid) {
         let Some(media) = self.medias.iter().find(|m| m.mid() == mid) else {
             return;
         };
         for stream in self.streams.streams_rx_by_mid(mid) {
             if !media.accepts_receive_source(*stream.ssrc(), stream.rid()) {
-                stream.discard_receiver_requests();
-                Self::discard_source_feedback(&mut self.feedback_tx, stream.ssrc());
+                stream.withdraw_media();
+                let ssrc = stream.ssrc();
+                Self::discard_source_feedback(&mut self.feedback_tx, ssrc);
+                self.pending_media_packets.retain(|p| p.packet.header.ssrc != ssrc);
+                if self.pending_packet.as_ref().is_some_and(|p| p.header.ssrc == ssrc) {
+                    self.pending_packet = None;
+                }
+                self.fec.retire_receiver(ssrc);
             }
         }
     }
@@ -3272,7 +3278,7 @@ impl Session {
         }
 
         if old_dir.is_receiving() && !direction.is_receiving() {
-            self.discard_receiver_feedback(mid);
+            self.discard_withdrawn_sources(mid);
             let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
             self.streams.reset_buffers_rx(mid, max_seq_lookup);
         }
@@ -4393,6 +4399,69 @@ mod tests {
     }
 
     #[test]
+    fn withdrawn_layer_does_not_replay_media_or_clock_when_restored_before_poll() {
+        use crate::util::InstantExt;
+
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x63; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut tx = SrtpContext::new(crypto, profile, &key, true);
+        let mut rtc = crate::Rtc::new(now);
+        let session = &mut rtc.session;
+        session.streams.publisher_nack = true;
+        session.rtp_mode = true;
+        session.video_packet_events = true;
+        session.all_video_packet_events = true;
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, false));
+        let pt = session.codec_config.params().iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8).unwrap().pt();
+        let mid = Mid::from("v");
+        let mut media = Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        );
+        media.set_remote_pts(vec![pt]);
+        session.add_media(media);
+        for id in [101u32, 102] {
+            session.streams.expect_stream_rx(id.into(), None, MidRid(mid, None), false);
+        }
+        rtc.direct_api().set_depayload_sources(mid, &[101, 102]);
+        let mut send = |rtc: &mut crate::Rtc, sn: u8, ssrc: u8| {
+            let bytes = [0x80, *pt | 0x80, 0, sn, 0, 0, 0, sn, 0, 0, 0, ssrc, 0x10, 1, 0, 0];
+            let header = RtpHeader::parse(&bytes, &ExtensionMap::empty()).unwrap();
+            rtc.session.handle_rtp_receive(now, &tx.protect_rtp(&bytes, &header, u64::from(sn)));
+            let mut sr = [0u8; 28];
+            sr[..4].copy_from_slice(&[0x80, 200, 0, 6]);
+            sr[7] = ssrc;
+            sr[8..16].copy_from_slice(&now.to_system_time().as_ntp_64().to_be_bytes());
+            sr[19] = sn;
+            rtc.session.handle_rtcp_receive(now, &tx.protect_rtcp(&sr));
+        };
+        let drain = |rtc: &mut crate::Rtc| {
+            let mut events = Vec::new();
+            while let Some(event) = rtc.session.poll_event() {
+                match event {
+                    Event::StreamPaused(p) if !p.paused => events.push(("resume", *p.ssrc)),
+                    Event::MediaPacket(p) => events.push(("media", *p.packet.header.ssrc)),
+                    Event::RtpPacket(p) => events.push(("rtp", *p.header.ssrc)),
+                    Event::SenderFeedback(f) => events.push(("sr", *f.sender_info.ssrc)),
+                    _ => {}
+                }
+            }
+            events
+        };
+        send(&mut rtc, 1, 102);
+        send(&mut rtc, 1, 101);
+        rtc.direct_api().set_depayload_sources(mid, &[102]);
+        rtc.direct_api().set_depayload_sources(mid, &[101, 102]);
+        assert_eq!(drain(&mut rtc), [("resume", 102), ("media", 102), ("sr", 102)]);
+        send(&mut rtc, 2, 101);
+        assert_eq!(drain(&mut rtc), [("resume", 101), ("media", 101), ("rtp", 101), ("sr", 101)]);
+    }
+
+    #[test]
     fn late_srtp_on_removed_rid_cannot_reenter_packet_forwarding() {
         use crate::media::Rids;
 
@@ -5383,6 +5452,22 @@ mod tests {
         session.streams.clear_publisher_rtt(mid);
         assert!(!session.streams.has_publisher_xr(mid));
         assert_eq!(session.nack_at(), None);
+    }
+
+    #[test]
+    fn dynamic_primary_without_rid_never_replaces_a_named_layer() {
+        let mut session = Session::new(&RtcConfig::default());
+        let mid = Mid::from("v");
+        let pt = session.codec_config.params().iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8).unwrap().pt();
+        add_twcc_video(&mut session, pt, ExtensionMap::empty());
+        let named = MidRid(mid, Some("f".into()));
+        session.streams.expect_stream_rx(101.into(), None, named, false);
+        let mut header = RtpHeader { ssrc: 102.into(), payload_type: pt, ..Default::default() };
+        header.ext_vals.mid = Some(mid);
+        session.map_dynamic(&header);
+        assert!(session.streams.stream_rx(&101.into()).unwrap().is_midrid(named));
+        assert_eq!(session.streams.stream_rx(&102.into()).unwrap().rid(), None);
     }
 
     #[test]

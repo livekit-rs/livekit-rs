@@ -1180,7 +1180,7 @@ fn sync_medias<'a>(
                         is_offer,
                     );
 
-                    session.discard_withdrawn_feedback(m.mid());
+                    session.discard_withdrawn_sources(m.mid());
                     continue;
                 }
 

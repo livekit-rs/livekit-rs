@@ -83,7 +83,7 @@ impl<'a> DirectApi<'a> {
     pub fn set_depayload_sources(&mut self, mid: Mid, sources: &[u32]) {
         if let Some(media) = self.rtc.session.medias.iter_mut().find(|m| m.mid() == mid) {
             media.set_depayload_sources(sources);
-            self.rtc.session.discard_withdrawn_feedback(mid);
+            self.rtc.session.discard_withdrawn_sources(mid);
         }
     }
 
