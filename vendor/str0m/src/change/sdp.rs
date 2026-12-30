@@ -1398,7 +1398,7 @@ fn update_media(
         .filter_map(|p| config.sdp_match_remote(p, m.direction()))
         .collect();
     // Generic NACK and RTX are independent. A PLI-only feedback line
-    // does not authorize packet retransmission.
+    // must not add generic NACK to the answer.
     // The SDP parser retains non-numeric feedback targets as raw attributes.
     // A wildcard applies only to the payload types on this media section.
     media.video_feedback = pts
@@ -1473,7 +1473,7 @@ fn sync_receive_sources(session: &mut Session, m: &MediaLine) {
     }
 
     let video = media.kind() == crate::media::MediaKind::Video;
-    let video_nack = media.video_feedback.iter().any(|f| f.nack);
+    let video_nack = media.video_feedback.iter().any(|f| f.requests_repair(session.streams.publisher_nack));
     if video {
         // Re-negotiation also affects previously learned simulcast SSRCs.
         session.streams.update_video_nack(mid, video_nack);

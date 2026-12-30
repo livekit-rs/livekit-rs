@@ -6509,7 +6509,13 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Input, Output};
 
-    for (enabled, wildcard) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (enabled, wildcard, pli) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let start = Instant::now();
         let mut e = engine(start);
         e.cfg.enabled_codecs.push(CodecSpec {
@@ -6545,7 +6551,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         for param in builder.codec_config().iter_mut() {
             let vp8 = param.pt() == 96.into();
             param.set_fb_nack(if vp8 { enabled } else { !enabled });
-            param.set_fb_pli(vp8);
+            param.set_fb_pli(vp8 && pli);
             param.set_fb_fir(!vp8);
             param.set_fb_transport_cc(vp8);
             param.set_fb_remb(!vp8);
@@ -6572,7 +6578,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
         }).unwrap();
         assert_eq!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack"), enabled,
             "answer should match negotiated NACK, wildcard={wildcard}");
-        assert!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack pli"));
+        assert_eq!(answer.lines().any(|line| line == "a=rtcp-fb:96 nack pli"), pli);
         let has = |fb: &str| answer.lines().any(|line| line == fb);
         assert!(has("a=rtpmap:98 VP9/90000"), "{answer}");
         assert_eq!(has("a=rtcp-fb:98 nack"), !enabled || wildcard);
@@ -6596,6 +6602,7 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
             )));
         }
         let mut twcc = false;
+        let mut requested = false;
         let mut recovered = false;
         for tick in 0..800u64 {
             let now = start + Duration::from_millis(tick);
@@ -6625,6 +6632,11 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
                         });
                     }
                     Output::Event(str0m::Event::RawPacket(packet)) => {
+                        if let str0m::rtp::RawPacket::RtcpRx(
+                            str0m::rtp::rtcp::Rtcp::Nack(ref nack)
+                        ) = *packet {
+                            requested |= nack.reports.iter().any(|entry| Some(entry.pid) == dropped);
+                        }
                         twcc |= matches!(*packet, str0m::rtp::RawPacket::RtcpRx(
                             str0m::rtp::rtcp::Rtcp::Twcc(_)
                         ));
@@ -6641,7 +6653,9 @@ fn publisher_video_nack_without_rtx_follows_negotiated_feedback() {
             }
         }
         assert!(dropped.is_some());
-        assert_eq!(e.transports[&tid].rtc.media_traffic_stats().nacks_sent > 0, enabled);
+        assert_eq!(e.transports[&tid].rtc.media_traffic_stats().nacks_sent > 0, enabled || pli);
+        assert_eq!(requested, enabled || pli);
+        // This peer only caches packets when generic NACK is negotiated.
         assert_eq!(recovered, enabled);
         assert_eq!(twcc, enabled && !withdraw, "publisher feedback must follow negotiated transport-cc");
     }

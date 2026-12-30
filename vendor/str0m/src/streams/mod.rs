@@ -340,7 +340,7 @@ impl Streams {
         }
 
         let suppress_nack = if payload.spec().codec.is_video() {
-            !media.video_feedback.iter().any(|f| f.nack)
+            !media.video_feedback.iter().any(|f| f.requests_repair(self.publisher_nack))
         } else {
             payload.resend.is_none()
         };
@@ -589,7 +589,7 @@ impl Streams {
 
             // One m-line can switch between codecs with different feedback
             // capabilities. Check the received primary PT, not the RTX PT.
-            if do_nack && Self::can_nack(stream, medias) {
+            if do_nack && Self::can_nack(stream, medias, self.publisher_nack) {
                 stream.maybe_create_nack(now, sender_ssrc, feedback);
             }
 
@@ -958,7 +958,7 @@ impl Streams {
         }
     }
 
-    fn can_nack(stream: &StreamRx, medias: &[Media]) -> bool {
+    fn can_nack(stream: &StreamRx, medias: &[Media], publisher: bool) -> bool {
         // Direct RTP sessions may register streams without SDP media.
         if medias.is_empty() {
             return stream.nack_enabled();
@@ -971,7 +971,7 @@ impl Streams {
                     && (m.kind() != crate::media::MediaKind::Video
                         || m.remote_pts().is_empty()
                         || stream.received_pt().is_none_or(|pt| {
-                            m.video_feedback.iter().any(|f| f.pt == pt && f.nack)
+                            m.video_feedback.iter().any(|f| f.pt == pt && f.requests_repair(publisher))
                         }))
             })
     }
@@ -980,7 +980,7 @@ impl Streams {
         self.streams_rx.values()
             .filter_map(|stream| {
                 let deadline = stream.publisher_nack_at()?;
-                Self::can_nack(stream, medias).then_some(deadline)
+                Self::can_nack(stream, medias, self.publisher_nack).then_some(deadline)
             })
             .min()
     }

@@ -242,6 +242,14 @@ pub(crate) struct VideoFeedback {
     pub transport_cc: bool,
 }
 
+impl VideoFeedback {
+    // LiveKit BufferBase.Bind checks feedback Type ("nack") without
+    // testing Parameter ("pli"). Keep the SDP answer and peers unchanged.
+    pub(crate) fn requests_repair(&self, publisher: bool) -> bool {
+        self.nack || (publisher && self.pli)
+    }
+}
+
 impl Media {
     /// Identifier of the media.
     ///
