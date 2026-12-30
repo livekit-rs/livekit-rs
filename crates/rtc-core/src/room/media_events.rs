@@ -327,14 +327,20 @@ impl Room {
                 if let Some(p) = self.participants.get_mut(&participant)
                     && !p.is_disconnected()
                     && p.publish_transport() == transport
-                    && let Some((track, pending)) = p.info.tracks.iter_mut()
-                        .map(|t| (t, false))
-                        .chain(p.deferred_publications.iter_mut().map(|d| (&mut d.info, true)))
+                    && let Some((track, snapshot_required)) = p.info.tracks.iter_mut()
+                        .map(|t| (t, None))
+                        .chain(p.deferred_publications.iter_mut().map(|d| {
+                            (&mut d.info, Some(&mut d.requires_rid_snapshot))
+                        }))
                         .find(|(t, _)| t.sid == track_sid && t.kind == TrackKind::Video)
                 {
                     // Initial publication derives track layers from SDP. Later
                     // Go UpdateCodecRids only rewrites the selected codec.
-                    if pending && track.mid == mid {
+                    if let Some(required) = snapshot_required
+                        && track.mid == mid
+                    {
+                        // A re-offer can add or remove simulcast before the first packet.
+                        *required = !rids.is_empty();
                         super::publish::apply_sdp_rids(&mut track.layers, &rids);
                     }
                     if let Some(codec) = track.codecs.iter_mut().find(|c| c.mid == mid) {

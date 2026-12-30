@@ -1849,3 +1849,47 @@ fn pending_video_without_rid_publishes_before_frame_assembly() {
         assert!(publication_tracks(&room.take_effects()).is_empty());
     }
 }
+
+#[test]
+fn pending_video_reoffer_uses_current_primary_mid_rids() {
+    use crate::media_api::PublicationRegistration::Pending;
+
+    for add_rid in [true, false] {
+        let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+        connected(&mut room, &alice.sid, transport, now);
+        let mut media = video_media(&alice, transport, Pending);
+        if !add_rid {
+            media.rids.push("f".into());
+        }
+        room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+        let change = |transport, mid: &str, enabled| MediaEvent::PublisherRidsChanged {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mid: mid.into(),
+            rids: if enabled { vec!["f".into()] } else { vec![] },
+        };
+        room.handle_media_event(change(transport, "0", add_rid), now);
+        room.handle_media_event(change(transport, "1", !add_rid), now);
+        room.handle_media_event(change(TransportId::next(), "0", !add_rid), now);
+        let packet = |receiver_layers| MediaEvent::PublicationRtpRegistered {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            payload_type: 96,
+            receiver_layers,
+        };
+        room.handle_media_event(packet(None), now);
+        let published = publication_tracks(&room.take_effects());
+        if add_rid {
+            assert!(published.is_empty());
+            let mut layers = room.participants[&alice.sid].deferred_publications[0].info.layers.clone();
+            layers[0].ssrc = 42;
+            room.handle_media_event(packet(Some(layers)), now);
+            assert_eq!(publication_tracks(&room.take_effects()).len(), 1);
+        } else {
+            assert_eq!(published.len(), 1);
+        }
+    }
+}
