@@ -1,0 +1,1670 @@
+diff --git a/src/change/direct.rs b/src/change/direct.rs
+index 8b3b1690..013d2f2b 100644
+--- a/src/change/direct.rs
++++ b/src/change/direct.rs
+@@ -52,6 +52,19 @@ impl<'a> DirectApi<'a> {
+         self.rtc.session.send_abs_time = enabled;
+     }
+ 
++    /// Sample the clock when serializing absolute send time. By default the
++    /// timestamp follows the input clock, including in simulated sessions.
++    /// Does not advance timers, pacing, or the transport feedback clock.
++    pub fn set_abs_send_time_clock(&mut self, clock: Option<fn() -> std::time::Instant>) {
++        self.rtc.session.abs_send_time_clock = clock;
++    }
++
++    /// Timestamp outgoing TWCC observations at serialization, independently of
++    /// pacing deadlines and incoming packet times. Defaults to the input clock.
++    pub fn set_twcc_send_clock(&mut self, clock: Option<fn() -> std::time::Instant>) {
++        self.rtc.session.twcc_send_clock = clock;
++    }
++
+     /// Suppress outgoing transport sequence insertion only. Receiving TWCC,
+     /// generating receiver feedback and negotiated SDP maps are unchanged.
+     /// Defaults to true; the native BWE path must retain true.
+@@ -59,10 +72,18 @@ impl<'a> DirectApi<'a> {
+         self.rtc.session.set_send_transport_cc(enabled);
+     }
+ 
+-    /// Rotate only receive telemetry identity after a publication CID changes.
++    /// Limit frame assembly to negotiated primary SSRCs. An empty list
++    /// enables source discovery for RID and undeclared receivers.
++    pub fn set_depayload_sources(&mut self, mid: Mid, sources: &[u32]) {
++        if let Some(media) = self.rtc.session.medias.iter_mut().find(|m| m.mid() == mid) {
++            media.set_depayload_sources(sources);
++        }
++    }
++
++    /// Rotate receive telemetry and reset sender clocks and loss recovery for a new publication.
+     /// RTP replay/sequence state, media negotiation and SCTP are preserved.
+     pub fn restart_receive_traffic(&mut self, mid: Mid) {
+-        self.rtc.session.streams.restart_receive_traffic(mid);
++        self.rtc.session.restart_receive_traffic(mid);
+     }
+ 
+     /// Set an optional whole-datagram RTCP admission policy. Default is None,
+diff --git a/src/change/sdp.rs b/src/change/sdp.rs
+index 2c68cdca..67432abe 100644
+--- a/src/change/sdp.rs
++++ b/src/change/sdp.rs
+@@ -1163,6 +1163,13 @@ fn sync_medias<'a>(
+                         return index_err(m.mid());
+                     }
+ 
++                    // A publisher can change or withdraw its RID list without
++                    // replacing the MID. Rebuild the answer from this offer,
++                    // preserving locally configured senders on remote answers.
++                    if is_offer && media.remote_created() && m.direction().is_sending() {
++                        media.clear_simulcast();
++                    }
++
+                     update_media(
+                         media,
+                         m,
+@@ -1170,6 +1177,7 @@ fn sync_medias<'a>(
+                         &session.exts,
+                         &mut session.streams,
+                         bundle_mids,
++                        is_offer,
+                     );
+ 
+                     continue;
+@@ -1252,6 +1260,7 @@ fn add_new_lines(
+                 &session.exts,
+                 &mut session.streams,
+                 bundle_mids,
++                is_offer,
+             );
+ 
+             session.add_media(media);
+@@ -1311,6 +1320,7 @@ fn update_media(
+     exts: &ExtensionMap,
+     streams: &mut Streams,
+     bundle_mids: Option<&[Mid]>,
++    is_offer: bool,
+ ) {
+     // If the m-line has port=0, it could mean:
+     // 1. The m-line is rejected (not in BUNDLE group)
+@@ -1441,7 +1451,12 @@ fn update_media(
+     // Simulcast configuration. This applies to both directions: every later SDP for the
+     // m-line is generated from the Media, and must repeat the negotiated a=rid and
+     // a=simulcast lines (RFC 8829 5.2.2, RFC 8853 5.3.4).
+-    if let Some(s) = m.simulcast() {
++    let simulcast = if is_offer && media.remote_created() && new_dir.is_receiving() {
++        m.publisher_simulcast()
++    } else {
++        m.simulcast()
++    };
++    if let Some(s) = simulcast {
+         if s.is_munged {
+             warn!("Not supporting simulcast via munging SDP");
+         } else if media.simulcast().is_none() {
+diff --git a/src/fec_egress.rs b/src/fec_egress.rs
+index bb6eb6a0..f1481b2b 100644
+--- a/src/fec_egress.rs
++++ b/src/fec_egress.rs
+@@ -108,7 +108,9 @@ impl FecEgress {
+     /// SSRC replaces the pair, so a rebinding moves the repair stream the way Go replaces the
+     /// encoder when a downtrack rebinds (`pkg/sfu/downtrack.go:2559-2603`).
+     pub fn declare(&mut self, pair: FecSendPair) {
+-        if self.pair_for(pair.media).is_some_and(|old| old.repair != pair.repair) {
++        // Queued bytes already carry the encoder's PT and timing extension
++        // layout. A retained SSRC alone cannot make that layout reusable.
++        if self.pair_for(pair.media).is_some_and(|old| *old != pair) {
+             self.clear(pair.media);
+         }
+         self.pairs.insert(pair.media, pair);
+@@ -164,7 +166,13 @@ impl FecEgress {
+ 
+     /// Queue repair packets, each a complete cleartext RTP packet, for the next polls.
+     pub fn push_repairs(&mut self, repairs: Vec<Vec<u8>>) {
+-        self.repairs.extend(repairs);
++        // An encoder can return its batch after the binding changed.
++        for wire in repairs {
++            let Some(ssrc) = wire_ssrc(&wire) else { continue };
++            if self.pair_by_repair(ssrc).is_some_and(|pair| *pair.payload_type == (wire[1] & 0x7f)) {
++                self.repairs.push_back(wire);
++            }
++        }
+     }
+ 
+     /// Whether a repair packet is waiting to be written.
+@@ -434,7 +442,10 @@ mod tests {
+         assert_eq!(e.ext_seq_for(repair, 0), 65_536);
+         e.declare(pair(100, 200, 53));
+         assert_eq!(e.ext_seq_for(repair, 1), 65_537);
+-        e.push_repairs(vec![repair_on(200, 2)]);
++        let mut queued = repair_on(200, 2);
++        queued[1] = 53;
++        e.push_repairs(vec![queued]);
++        assert!(e.has_repair());
+         e.declare(pair(100, 201, 53));
+         assert!(!e.has_repair());
+         assert_eq!(e.ext_seq_for(201u32.into(), 2), 2);
+@@ -442,6 +453,38 @@ mod tests {
+         assert_eq!(e.ext_seq_for(repair, 3), 65_539);
+     }
+ 
++    #[test]
++    fn rebinding_the_same_repair_ssrc_retires_old_payloads_and_extension_slots() {
++        let original = pair(100, 200, 119);
++        for changed in [
++            pair(100, 200, 53),
++            FecSendPair { twcc_ext_id: 5, ..original },
++        ] {
++            let mut e = FecEgress::default();
++            e.declare(original);
++            e.push_media(sample(100, 7), route("v"));
++            e.push_repairs(vec![repair_on(200, 3)]);
++            e.declare(original);
++            assert!(e.has_repair());
++            e.declare(changed);
++            assert!(!e.has_repair());
++            assert!(e.take().is_empty());
++            assert!(e.route_for(original.media).is_none());
++            assert_eq!(e.pair_for(original.media), Some(&changed));
++        }
++    }
++
++    #[test]
++    fn delayed_repair_must_match_the_live_payload_type() {
++        let mut e = FecEgress::default();
++        e.declare(pair(100, 200, 53));
++        let mut live = repair_on(200, 4);
++        live[1] = 0x80 | 53;
++        e.push_repairs(vec![repair_on(200, 3), repair_on(201, 3), live.clone()]);
++        assert_eq!(e.pop_repair(), Some(live));
++        assert!(!e.has_repair());
++    }
++
+     #[test]
+     fn media_samples_and_repairs_are_handed_over_in_order_once() {
+         let mut e = FecEgress::default();
+@@ -453,10 +496,10 @@ mod tests {
+         assert_eq!(taken[0].seq, 7);
+         assert_eq!(taken[0].payload(), &[0xaa]);
+         assert!(e.take().is_empty(), "a sample was handed out twice");
+-        e.push_repairs(vec![vec![1], vec![2]]);
++        e.push_repairs(vec![repair_on(200, 1), repair_on(200, 2)]);
+         assert!(e.has_repair());
+-        assert_eq!(e.pop_repair(), Some(vec![1]));
+-        assert_eq!(e.pop_repair(), Some(vec![2]));
++        assert_eq!(e.pop_repair(), Some(repair_on(200, 1)));
++        assert_eq!(e.pop_repair(), Some(repair_on(200, 2)));
+         assert!(!e.has_repair());
+     }
+ 
+diff --git a/src/fec_repair.rs b/src/fec_repair.rs
+index 67957dd9..f1fea93e 100644
+--- a/src/fec_repair.rs
++++ b/src/fec_repair.rs
+@@ -113,6 +113,15 @@ impl FecIngress {
+         }
+     }
+ 
++    pub(crate) fn remove(&mut self, repair: Ssrc) {
++        if let Some(old) = self.pairs.remove(&repair)
++            && !self.pairs.values().any(|other| other.media == old.media)
++        {
++            self.protected.remove(&old.media);
++            self.inputs.retain(|input| input.ssrc() != old.media);
++        }
++    }
++
+     /// The pair whose repair SSRC is `ssrc`, provided the packet carries the declared repair
+     /// payload type. Go rejects a different payload type on the paired stream and leaves the
+     /// packet unhandled (`pkg/sfu/buffer/buffer_base.go:1162-1166`).
+diff --git a/src/lib.rs b/src/lib.rs
+index f8f90678..228daef1 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1560,6 +1560,11 @@ impl Rtc {
+         });
+     }
+ 
++    /// Stop routing a redeclared repair SSRC that has no usable payload type.
++    pub fn clear_fec_pair(&mut self, repair: Ssrc) {
++        self.session.fec.remove(repair);
++    }
++
+     /// Drain the authenticated repair and protected-media packets, plus the restart markers,
+     /// that the declared FlexFEC flows produced since the last call.
+     pub fn take_fec_inputs(&mut self) -> Vec<FecInput> {
+diff --git a/src/media/event.rs b/src/media/event.rs
+index c3c5a6a2..87b3bc2d 100644
+--- a/src/media/event.rs
++++ b/src/media/event.rs
+@@ -210,6 +210,11 @@ impl Simulcast {
+     }
+ }
+ 
++/// Optional sender-local payload adjustment after packetization, before
++/// retransmission caching and repair generation. Never serialized on the wire.
++#[derive(Clone, Copy, Debug)]
++pub struct PayloadFilter(pub fn(&mut Arc<[u8]>, bool));
++
+ /// Actual authenticated receive timing of an original RTP packet.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct ForwardingPacket {
+@@ -229,6 +234,20 @@ pub struct ForwardingPacket {
+     pub buffered: bool,
+ }
+ 
++/// Original VP8 fragment end offsets and descriptor bytes shared by subscribers.
++#[derive(Clone, Debug)]
++pub struct Vp8Fragments(pub(crate) std::sync::Arc<[Vp8Fragment]>);
++
++#[derive(Clone, Debug)]
++pub(crate) struct Vp8Fragment {
++    pub capture: Option<crate::rtp_::AbsCaptureTime>,
++    pub received: Option<Instant>,
++    pub end: usize,
++    pub descriptor: u8,
++    pub fields: u8,
++    pub temporal: Option<(u8, bool)>,
++}
++
+ /// VP8 payload descriptor fields carried from the first input packet to
+ /// the outgoing frame. Absent extensions stay absent, including TID zero
+ /// versus no temporal field. This metadata is local to the frame writer.
+diff --git a/src/media/mod.rs b/src/media/mod.rs
+index c23974bf..957e049d 100644
+--- a/src/media/mod.rs
++++ b/src/media/mod.rs
+@@ -106,6 +106,7 @@ pub struct Media {
+     ///
+     /// If this is empty, the m-line is disabled/rejected (port=0 in SDP).
+     remote_pts: Vec<Pt>,
++    depayload_sources: Vec<u32>,
+     // Primary payload types whose RTX association was accepted on this m-line.
+     pub(crate) remote_rtx: Vec<Pt>,
+     pub(crate) video_feedback: Vec<VideoFeedback>,
+@@ -447,6 +448,15 @@ impl Media {
+         Ok(None)
+     }
+ 
++    pub(crate) fn set_depayload_sources(&mut self, sources: &[u32]) {
++        if self.depayload_sources != sources {
++            // Sequence and fragment state belongs to the previous source.
++            self.reset_depayloaders_for_rid(None);
++            self.depayload_sources.clear();
++            self.depayload_sources.extend_from_slice(sources);
++        }
++    }
++
+     pub(crate) fn depayload(
+         &mut self,
+         rid: Option<Rid>,
+@@ -461,6 +471,14 @@ impl Media {
+             return;
+         }
+ 
++        // Authenticated packets from an old SSRC can still arrive on this
++        // MID. Keep them out of the new receiver's sequence window.
++        if !self.depayload_sources.is_empty()
++            && !self.depayload_sources.contains(&*packet.header.ssrc)
++        {
++            return;
++        }
++
+         let pt = packet.header.payload_type;
+ 
+         let key = (pt, rid);
+@@ -559,6 +577,10 @@ impl Media {
+         true
+     }
+ 
++    pub(crate) fn clear_simulcast(&mut self) {
++        self.simulcast = None;
++    }
++
+     pub(crate) fn set_simulcast(&mut self, s: SdpSimulcast) {
+         debug!("Set simulcast: {:?}", s);
+         self.simulcast = Some(s);
+@@ -769,6 +791,20 @@ impl Media {
+     }
+ 
+     pub(crate) fn set_rid_rx(&mut self, rids: Rids) {
++        // Pion configureRTPReceivers replaces the entire receiver when
++        // any previous RID is absent, even if other RIDs still match.
++        // A mere track ID change leaves the receiver intact.
++        match (&self.rids_rx, &rids) {
++            (Rids::Specific(old), Rids::Specific(new))
++                if old.iter().all(|rid| new.contains(rid)) =>
++            {
++                self.depayloaders.retain(|(_, rid), _| {
++                    rid.is_some_and(|rid| old.contains(&rid))
++                });
++            }
++            (Rids::Specific(_), _) | (_, Rids::Specific(_)) => self.depayloaders.clear(),
++            _ => self.depayloaders.retain(|(_, rid), _| rid.is_none()),
++        }
+         self.rids_rx = rids;
+     }
+ 
+@@ -791,6 +827,7 @@ impl Default for Media {
+             msid: Msid::random(),
+             kind: MediaKind::Video,
+             remote_pts: vec![],
++            depayload_sources: Vec::new(),
+             remote_rtx: vec![],
+             video_feedback: vec![],
+             stopped: false,
+diff --git a/src/packet/buffer_rx.rs b/src/packet/buffer_rx.rs
+index bdccb6b5..5db835fb 100644
+--- a/src/packet/buffer_rx.rs
++++ b/src/packet/buffer_rx.rs
+@@ -726,6 +726,9 @@ impl DepacketizingBuffer {
+         let mut meta = Vec::with_capacity(stop - start + 1);
+         let mut logical_rtp_bytes = 0usize;
+ 
++        let mut vp8_head: Option<crate::media::Vp8Forwarding> = None;
++        let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
++            .then(|| Vec::with_capacity(stop - start + 1));
+         for entry in self.queue.range_mut(start..=stop) {
+             self.depack
+                 .depacketize(entry.remaining(), &mut data, &mut codec_extra)?;
+@@ -733,20 +736,33 @@ impl DepacketizingBuffer {
+             let mut packet_meta = entry.meta.clone();
+             // Read the descriptor state just parsed for this packet, before
+             // the next packet can replace it or the frame merges layers.
+-            if meta.is_empty() {
+-                if let CodecDepacketizer::Vp8(vp8) = &self.depack {
+-                    packet_meta
+-                        .header
+-                        .ext_vals
+-                        .user_values
+-                        .set(crate::media::Vp8Forwarding {
+-                            discardable: vp8.n != 0,
+-                            picture_id: (vp8.i != 0)
+-                                .then_some(vp8.extended_pid.unwrap_or_default() as u16 & 0x7fff),
+-                            tl0: (vp8.l != 0).then_some(vp8.tl0_pic_idx),
+-                            temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
+-                            key_index: (vp8.k != 0).then_some(vp8.key_idx),
+-                        });
++            if let CodecDepacketizer::Vp8(vp8) = &self.depack {
++                let hint = crate::media::Vp8Forwarding {
++                    discardable: vp8.n != 0,
++                    picture_id: (vp8.i != 0)
++                        .then_some(vp8.extended_pid.unwrap_or_default() as u16 & 0x7fff),
++                    tl0: (vp8.l != 0).then_some(vp8.tl0_pic_idx),
++                    temporal: (vp8.t != 0).then_some((vp8.tid, vp8.y != 0)),
++                    key_index: (vp8.k != 0).then_some(vp8.key_idx),
++                };
++                // Translate each counter once per picture, even if its first
++                // occurrence is on a later packet. Presence stays per packet.
++                if let Some(head) = &mut vp8_head {
++                    head.picture_id = head.picture_id.or(hint.picture_id);
++                    head.tl0 = head.tl0.or(hint.tl0);
++                    head.key_index = head.key_index.or(hint.key_index);
++                } else {
++                    vp8_head = Some(hint);
++                }
++                if let (Some(parts), Some(&descriptor)) = (&mut fragments, entry.remaining().first()) {
++                    parts.push(crate::media::Vp8Fragment {
++                        capture: entry.meta.header.ext_vals.abs_capture_time,
++                        received: Some(entry.meta.received),
++                        end: data.len(),
++                        descriptor,
++                        fields: (vp8.i << 7) | (vp8.l << 6) | (vp8.t << 5) | (vp8.k << 4),
++                        temporal: hint.temporal,
++                    });
+                 }
+             }
+             if let CodecDepacketizer::Vp9(vp9) = &self.depack {
+@@ -795,6 +811,12 @@ impl DepacketizingBuffer {
+             }
+             meta.push(packet_meta);
+         }
++        if let (Some(head), Some(first)) = (vp8_head, meta.first_mut()) {
++            first.header.ext_vals.user_values.set(head);
++        }
++        if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
++            last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into()));
++        }
+ 
+         Ok(Depacketized {
+             logical_rtp_bytes,
+@@ -2552,10 +2574,23 @@ mod keyframe_skip_boundaries {
+         // S=1 on partition one starts a partition within the same picture.
+         buf.push(meta(now, 12, 600, true), [0x11, 0xcc, 0xcc]);
+         assert!(buf.pop(now, TIMEOUT).is_none());
+-        buf.push(meta(now, 11, 600, false), VP8_KEY_START);
+-        let frame = buf.pop(now, TIMEOUT).expect("repaired frame").unwrap();
++        let late = now + Duration::from_millis(7);
++        buf.push(meta(late, 11, 600, false), VP8_KEY_START);
++        let frame = buf.pop(late, TIMEOUT).expect("repaired frame").unwrap();
+         assert!(is_key(&frame));
+         assert_eq!(frame.seq_range(), SeqNo::from(11)..=SeqNo::from(12));
++        let ext = frame.ext_vals();
++        let hint = *ext.user_values.get::<crate::media::Vp8Forwarding>().unwrap();
++        let parts = ext.user_values.get::<crate::media::Vp8Fragments>();
++        let mut tx = crate::packet::Vp8Packetizer::default();
++        let mut arrivals = Vec::new();
++        let packets = tx.packetize_forwarding(1200, &frame.data, hint, parts, &mut arrivals).unwrap();
++        assert_eq!(arrivals, [(late, 1), (now, 0)]);
++        arrivals.clear();
++        assert_eq!(packets, [VP8_KEY_START.to_vec(), vec![0x11, 0xcc, 0xcc]]);
++        let split = tx.packetize_forwarding(2, &frame.data, hint, parts, &mut arrivals).unwrap();
++        assert_eq!(arrivals, [(late, 1), (late, 1), (late, 1), (now, 0), (now, 0)]);
++        assert_eq!(split, [[0x10, 0], [0, 0xaa], [0, 0xaa], [0x11, 0xcc], [1, 0xcc]]);
+         assert!(buf.pop(now, TIMEOUT).is_none());
+     }
+ 
+@@ -2582,6 +2617,14 @@ mod keyframe_skip_boundaries {
+         assert_eq!(hint.tl0, Some(9));
+         assert_eq!(hint.temporal, Some((0, true)));
+         assert_eq!(hint.key_index, Some(1));
++        let mut rewritten = *hint;
++        rewritten.picture_id = Some(130);
++        let packets = crate::packet::Vp8Packetizer::default()
++            .packetize_forwarding(1200, &frame.data, rewritten,
++                ext.user_values.get::<crate::media::Vp8Fragments>(), &mut Vec::new())
++            .unwrap();
++        assert_eq!(packets[0], [0xb0, 0xf0, 0x80, 130, 9, 0x21, 0, 1]);
++        assert_eq!(packets[1], VP8_CONT);
+     }
+ 
+     /// A gap followed by an inter frame waiting for retransmission.
+diff --git a/src/packet/payload.rs b/src/packet/payload.rs
+index bcfb17aa..71b21cc3 100644
+--- a/src/packet/payload.rs
++++ b/src/packet/payload.rs
+@@ -30,6 +30,7 @@ pub(crate) struct OutgoingPacket {
+     pub seq_no: SeqNo,
+     pub rtp_time: u32,
+     pub wallclock: Instant,
++    pub source_at: Instant,
+     pub marker: bool,
+     pub nackable: bool,
+     pub ext_vals: ExtensionValues,
+@@ -78,6 +79,8 @@ impl Payloader {
+             ..
+         } = to_payload;
+ 
++        let fragments = ext_vals.user_values.get::<crate::media::Vp8Fragments>();
++        let mut sources = Vec::new();
+         let mut forwarding_vp9 = false;
+         let chunks = if let (crate::packet::CodecPacketizer::Vp9(packetizer), Some(hint)) = (
+             &mut self.pack,
+@@ -89,7 +92,13 @@ impl Payloader {
+             &mut self.pack,
+             ext_vals.user_values.get::<crate::media::Vp8Forwarding>(),
+         ) {
+-            packetizer.packetize_forwarding(mtu, data.as_ref(), *hint)?
++            packetizer.packetize_forwarding(
++                mtu,
++                data.as_ref(),
++                *hint,
++                fragments,
++                &mut sources,
++            )?
+         } else {
+             self.pack.packetize(mtu, data.as_ref())?
+         };
+@@ -108,6 +117,26 @@ impl Payloader {
+             let mut nackable = self.pack.nackable();
+ 
+             let mut pkt_ext_vals = ext_vals.clone();
++            let mut source_at = wallclock;
++            if !first {
++                pkt_ext_vals.abs_capture_time = None;
++            }
++            if let Some(&(received, distance)) = sources.get(idx) {
++                // A frame's merged capture time can belong to its last packet.
++                // Preserve each source extension on its first outgoing piece only.
++                if first || sources[idx - 1].1 != distance {
++                    pkt_ext_vals.abs_capture_time = fragments
++                        .and_then(|layout| layout.0.iter().rev().nth(distance))
++                        .and_then(|part| part.capture);
++                }
++                source_at = received;
++                pkt_ext_vals.user_values.remove::<crate::media::Vp8Fragments>();
++                if distance != 0 {
++                    if let Some(tail) = ext_vals.user_values.get::<crate::streams::SourceWindow>() {
++                        pkt_ext_vals.user_values.set(tail.earlier(distance));
++                    }
++                }
++            }
+             if forwarding_vp9 {
+                 // packetize_forwarding writes a two-byte picture ID followed
+                 // by the layer byte. Each fragment carries its own SID.
+@@ -123,7 +152,6 @@ impl Payloader {
+             }
+ 
+             if !first {
+-                pkt_ext_vals.abs_capture_time = None;
+                 pkt_ext_vals.user_values.remove::<VideoLayersAllocation>();
+             }
+ 
+@@ -140,6 +168,7 @@ impl Payloader {
+                 seq_no,
+                 rtp_time: rtp_time_u32,
+                 wallclock,
++                source_at,
+                 marker,
+                 nackable,
+                 ext_vals: pkt_ext_vals,
+@@ -170,6 +199,7 @@ impl PacketSink for StreamTx {
+                 packet.wallclock,
+                 packet.payload,
+             )
++            .source_at(packet.source_at)
+             .marker(packet.marker)
+             .ext_vals(packet.ext_vals)
+             .nackable(packet.nackable),
+@@ -222,6 +252,7 @@ impl PacketSink for RedSink<'_> {
+                 packet.wallclock,
+                 wrapped.into_payload(),
+             )
++            .source_at(packet.source_at)
+             .marker(packet.marker)
+             .ext_vals(packet.ext_vals)
+             .nackable(packet.nackable),
+@@ -307,6 +338,67 @@ mod frame_custom_tests {
+         }
+     }
+ 
++    #[test]
++    fn vp8_capture_time_stays_on_the_source_fragment_after_an_mtu_split() {
++        use crate::packet::{CodecDepacketizer, DepacketizingBuffer, RtpMeta};
++        use crate::rtp_::{AbsCaptureTime, RtpHeader};
++
++        let now = Instant::now();
++        let capture = |offset| AbsCaptureTime {
++            capture_time: std::time::SystemTime::now(),
++            clock_offset: Some(offset),
++        };
++        let middle = capture(-17);
++        let tail = capture(23);
++        let mut rx = DepacketizingBuffer::new(CodecDepacketizer::Vp8(Default::default()), 30);
++        for (seq, stamp, bytes) in [
++            (1u64, None, [0x10, 0, 1, 2]),
++            (2, Some(middle), [0, 3, 4, 5]),
++            (3, Some(tail), [0, 6, 7, 8]),
++        ] {
++            let meta = RtpMeta {
++                vp9_dependency: None,
++                received: now,
++                seq_no: seq.into(),
++                time: MediaTime::from_90khz(100),
++                last_sender_info: None,
++                header: RtpHeader {
++                    marker: seq == 3,
++                    sequence_number: seq as u16,
++                    timestamp: 100,
++                    ext_vals: ExtensionValues {
++                        abs_capture_time: stamp,
++                        ..Default::default()
++                    },
++                    ..Default::default()
++                },
++            };
++            rx.push(meta, bytes);
++        }
++        let frame = rx.pop(now, None).unwrap().unwrap();
++        let mut tx = Payloader::new(CodecSpec {
++            codec: Codec::Vp8,
++            clock_rate: Frequency::NINETY_KHZ,
++            channels: None,
++            format: FormatParams::default(),
++        }, Vp9PacketizerMode::default());
++        let mut sink = Sink::default();
++        tx.push_sample(ToPayload {
++            pt: Pt::new_with_value(96),
++            rid: None,
++            wallclock: now,
++            rtp_time: frame.time,
++            not_before: None,
++            start_of_talk_spurt: false,
++            sequence_gap: 0,
++            dropped_slot: false,
++            ext_vals: frame.ext_vals(),
++            data: frame.data.into(),
++        }, 3, &mut sink).unwrap();
++        let stamps: Vec<_> = sink.0.iter().map(|p| p.ext_vals.abs_capture_time).collect();
++        assert_eq!(stamps, [None, None, Some(middle), None, Some(tail), None]);
++    }
++
+     #[test]
+     fn vp8_forwarding_fragments_keep_ids_sync_and_mtu() {
+         let spec = CodecSpec {
+diff --git a/src/packet/vp8.rs b/src/packet/vp8.rs
+index 46e2a9e5..d6943716 100644
+--- a/src/packet/vp8.rs
++++ b/src/packet/vp8.rs
+@@ -466,7 +466,66 @@ impl Vp8Packetizer {
+         mtu: usize,
+         payload: &[u8],
+         hint: crate::media::Vp8Forwarding,
++        fragments: Option<&crate::media::Vp8Fragments>,
++        sources: &mut Vec<(std::time::Instant, usize)>,
+     ) -> Result<Vec<Vec<u8>>, PacketError> {
++        // Reuse the source partition boundaries only for an unchanged frame size.
++        let fallback = [crate::media::Vp8Fragment {
++            capture: None,
++            received: None,
++            end: payload.len(),
++            descriptor: (u8::from(hint.discardable) << 5) | 0x10,
++            fields: 0xf0,
++            temporal: hint.temporal,
++        }];
++        let parts = fragments
++            .map(|layout| layout.0.as_ref())
++            .filter(|parts| {
++                parts.last().map(|p| p.end) == Some(payload.len())
++                    && parts.windows(2).all(|pair| pair[0].end < pair[1].end)
++            })
++            .unwrap_or(&fallback);
++        let mut packets = Vec::with_capacity(parts.len());
++        let mut start = 0;
++        for (index_in_frame, part) in parts.iter().enumerate() {
++            let end = part.end;
++            let descriptor = part.descriptor;
++            let mut packet_hint = hint;
++            if part.fields & 0x80 == 0 {
++                packet_hint.picture_id = None;
++            }
++            if part.fields & 0x40 == 0 {
++                packet_hint.tl0 = None;
++            }
++            if part.fields & 0x10 == 0 {
++                packet_hint.key_index = None;
++            }
++            packet_hint.temporal = part.temporal;
++            let (header, len) = Self::forwarding_header(packet_hint);
++            if mtu <= len {
++                return Ok(Vec::new());
++            }
++            for (index, chunk) in payload[start..end].chunks(mtu - len).enumerate() {
++                let mut packet = Vec::with_capacity(len + chunk.len());
++                packet.extend_from_slice(&header[..len]);
++                // X follows the rewritten fields. Only the first piece can start a partition.
++                packet[0] = (header[0] & 0x80) | (descriptor & 0x37);
++                if index != 0 {
++                    packet[0] &= !0x10;
++                }
++                packet.extend_from_slice(chunk);
++                if let Some(received) = part.received {
++                    // An MTU split must not advance the publisher's history.
++                    sources.push((received, parts.len() - index_in_frame - 1));
++                }
++                packets.push(packet);
++            }
++            start = end;
++        }
++        Ok(packets)
++    }
++
++    fn forwarding_header(hint: crate::media::Vp8Forwarding) -> ([u8; 6], usize) {
+         let mut header = [0u8; 6];
+         let mut len = 2;
+         header[0] = u8::from(hint.discardable) << 5;
+@@ -500,22 +559,7 @@ impl Vp8Packetizer {
+         } else {
+             len = 1;
+         }
+-        if mtu <= len {
+-            return Ok(Vec::new());
+-        }
+-        Ok(payload
+-            .chunks(mtu - len)
+-            .enumerate()
+-            .map(|(index, chunk)| {
+-                let mut packet = Vec::with_capacity(len + chunk.len());
+-                packet.extend_from_slice(&header[..len]);
+-                if index == 0 {
+-                    packet[0] |= 0x10;
+-                }
+-                packet.extend_from_slice(chunk);
+-                packet
+-            })
+-            .collect())
++        (header, len)
+     }
+ }
+ 
+diff --git a/src/remote_feedback.rs b/src/remote_feedback.rs
+index 36dd7e61..609502e2 100644
+--- a/src/remote_feedback.rs
++++ b/src/remote_feedback.rs
+@@ -46,7 +46,7 @@ pub struct RemoteFeedbackStats {
+     pub packets_padding: u64,
+     /// Last actual local RTP output; None until output exists.
+     pub last_output_at: Option<Instant>,
+-    /// Last padding emission, independent of unrelated primary or RTX traffic.
++    /// Last padding or probe replay, excluding ordinary media and NACK repairs.
+     pub last_padding_at: Option<Instant>,
+ }
+ #[derive(Debug)]
+@@ -94,7 +94,7 @@ impl PrimaryWindow {
+ pub(crate) struct RemoteFeedbackMeter {
+     pub stats: RemoteFeedbackStats,
+     primary: PrimaryWindow,
+-    epoch: Option<Instant>,
++    pub(crate) epoch: Option<Instant>,
+     sent: EvictingBuffer<Entry>,
+ }
+ impl RemoteFeedbackMeter {
+@@ -129,7 +129,7 @@ impl RemoteFeedbackMeter {
+         }
+     }
+     pub fn reset_history(&mut self, capacity: usize) {
+-        self.epoch = None;
++        // Go sequencer.flush clears packet history but preserves startTime.
+         if self.sent.max_size() == capacity.max(1) {
+             self.sent.clear();
+         } else {
+@@ -195,7 +195,7 @@ impl RemoteFeedbackMeter {
+             return None;
+         }
+         // Go sequencer.getRefTime truncates each timestamp before subtraction.
+-        // Anchor the sans-I/O clock at the first primary output of this history.
++        // Standalone senders without a bind time fall back to first primary output.
+         let epoch = self.epoch?;
+         let tick = |at: Instant| {
+             if at >= epoch {
+diff --git a/src/remote_padding.rs b/src/remote_padding.rs
+index 31857671..b796c86e 100644
+--- a/src/remote_padding.rs
++++ b/src/remote_padding.rs
+@@ -258,6 +258,16 @@ impl PaddingExecutor {
+         } else {
+             None
+         };
++        // A fixed padding pass can undershoot its byte estimate on a
++        // primary stream without timing extensions. Return to source selection
++        // with this sender exhausted, just like a partial RTX pass. Explicit
++        // packet-count requests have no replay state and end at their limit.
++        if self.packet_limit == Some(o.sent_packets)
++            && self.replay.as_ref().is_some_and(|r| r.remaining > 0)
++            && o.max_protected_bytes - o.sent_protected_bytes >= MAX_PROBE_RTX as u64
++        {
++            self.packet_limit = None;
++        }
+         // Go WritePaddingRTP fixes the packet count before adding RTP
+         // extensions. Larger headers must not end a padding pass early.
+         if (self.packet_limit.is_none() && self.replay.as_ref().is_some_and(|r| r.remaining == 0))
+@@ -290,6 +300,33 @@ impl PaddingExecutor {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn short_primary_padding_pass_leaves_unspent_bytes_for_another_sender() {
++        let now = Instant::now();
++        let mut p = PaddingExecutor::default();
++        p.start_burst(6000, Duration::from_secs(1), now, None).unwrap();
++        // DownTrack estimates 275 bytes per packet, but a primary stream
++        // without timing extensions emits 12 + 255 before SRTP protection.
++        p.packet_limit = Some(4);
++        p.replay = Some(Replay {
++            source: 42,
++            exhausted: Vec::new(),
++            sequences: Default::default(),
++            sent_on_source: true,
++            remaining: 1100,
++        });
++        for _ in 0..4 {
++            p.replay.as_mut().unwrap().remaining -= 267;
++            p.sent(now, 283);
++        }
++        assert!(p.due(now));
++        assert!(p.replaying());
++        assert_eq!(p.replay.as_ref().unwrap().remaining, 32);
++        p.replay.as_mut().unwrap().remaining = 0;
++        p.sent(now, 300);
++        assert_eq!(p.observation().unwrap().status, PaddingStatus::Completed);
++    }
++
+     #[test]
+     fn bounded_execution_expires_cancels_without_reusing_identity_or_fake_delivery() {
+         let now = Instant::now();
+diff --git a/src/rtp/rtcp/mod.rs b/src/rtp/rtcp/mod.rs
+index de6e3965..01cf1f3b 100644
+--- a/src/rtp/rtcp/mod.rs
++++ b/src/rtp/rtcp/mod.rs
+@@ -507,8 +507,14 @@ impl<'a> TryFrom<&'a [u8]> for Rtcp {
+                     PayloadType::FullIntraRequest => Rtcp::Fir(buf.try_into()?),
+                     PayloadType::ApplicationLayer => {
+                         if header.rtcp_type() == RtcpType::PayloadSpecificFeedback {
+-                            if let Ok(remb) = Remb::try_from(buf) {
+-                                return Ok(Rtcp::Remb(remb));
++                            if buf.get(8..12) == Some(b"REMB") {
++                                // Pion counts the whole RTCP packet, including its header.
++                                // A malformed REMB must not fall through to generic feedback.
++                                let count = *buf.get(12).ok_or("Missing REMB SSRC count")?;
++                                if header.length_words() != 5 + usize::from(count) {
++                                    return Err("REMB SSRC count differs from packet length");
++                                }
++                                return Remb::try_from(buf).map(Rtcp::Remb);
+                             }
+                             // Not REMB — parse as generic application-specific feedback
+                             if let Ok(fb) = AppSpecificFeedback::try_from(buf) {
+@@ -545,6 +551,18 @@ mod test {
+     use super::twcc::{Delta, PacketChunk, PacketStatus};
+     use super::*;
+ 
++    #[test]
++    fn remb_requires_exact_ssrc_count() {
++        let mut wire = [
++            0x8f, 206, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 1, 26, 32, 223, 0, 0, 0, 2,
++        ];
++        assert!(matches!(Rtcp::try_from(&wire[..]), Ok(Rtcp::Remb(_))));
++        for count in [0, 2] {
++            wire[16] = count;
++            assert!(Rtcp::try_from(&wire[..]).is_err());
++        }
++    }
++
+     #[test]
+     fn zero_report_count_skips_extensions_and_missing_blocks_are_rejected() {
+         for (kind, len) in [(200, 52), (201, 32)] {
+diff --git a/src/sdp/data.rs b/src/sdp/data.rs
+index e88f4017..8ed434d6 100644
+--- a/src/sdp/data.rs
++++ b/src/sdp/data.rs
+@@ -707,6 +707,30 @@ impl MediaLine {
+         None
+     }
+ 
++    /// LiveKit's Pion receiver answers each offered send RID in declaration
++    /// order, including alternatives. SetIgnoreRidPauseForRecv leaves pausing
++    /// to the subscribed-quality update that follows the answer.
++    pub(crate) fn publisher_simulcast(&self) -> Option<Simulcast> {
++        let mut send = Vec::new();
++        for attr in &self.attrs {
++            if let MediaAttribute::Rid { id, direction: "send", .. } = attr {
++                send.push(SimulcastLayer {
++                    restriction_id: RestrictionId::new_active(id.0.clone()),
++                    attributes: None,
++                });
++            }
++        }
++        let recv = self.simulcast().map_or_else(|| SimulcastGroups(vec![]), |s| s.recv);
++        if send.is_empty() && recv.is_empty() {
++            return None;
++        }
++        Some(Simulcast {
++            send: SimulcastGroups(send),
++            recv,
++            is_munged: false,
++        })
++    }
++
+     pub fn ssrc_info(&self) -> Vec<SsrcInfo> {
+         let mut v = vec![];
+ 
+diff --git a/src/session.rs b/src/session.rs
+index 64b2f43e..27bfb42d 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -165,6 +165,8 @@ pub(crate) struct Session {
+     enable_twcc_feedback: bool,
+     send_transport_cc: bool,
+     pub(crate) send_abs_time: bool,
++    pub(crate) twcc_send_clock: Option<fn() -> Instant>,
++    pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
+     rtp_output_started: bool,
+     remote_feedback_enabled: bool,
+     pub(crate) last_bwe_output: Option<Instant>,
+@@ -249,6 +251,16 @@ fn first_rrtr_stamp(mut blocks: &[u8]) -> Option<u32> {
+     None
+ }
+ 
++// Sample once per packet for the send history, probe meters and idle timer.
++// Reuse AST when present so both extensions refer to the same transmission.
++fn bwe_send_time(ext: &ExtensionValues, clock: Option<fn() -> Instant>, now: Instant) -> Instant {
++    match (ext.abs_send_time, ext.transport_cc, clock) {
++        (Some(at), _, _) => at,
++        (_, Some(_), Some(read)) => read(),
++        _ => now,
++    }
++}
++
+ impl Session {
+     pub fn new(config: &RtcConfig) -> Self {
+         let mut id = SessionId::new();
+@@ -314,6 +326,8 @@ impl Session {
+             enable_twcc_feedback: false,
+             send_transport_cc: true,
+             send_abs_time: true,
++            twcc_send_clock: None,
++            abs_send_time_clock: None,
+             rtp_output_started: false,
+             remote_feedback_enabled: false,
+             last_bwe_output: None,
+@@ -943,6 +957,19 @@ impl Session {
+         self.handle_rtp(now, header, message);
+     }
+ 
++    pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
++        self.pending_media_packets.retain(|packet| packet.mid != mid);
++        for stream in self.streams.streams_rx_by_mid(mid) {
++            stream.restart_receive_traffic();
++            // Retained repair packets must never decode against a new
++            // publication, even when the negotiated FEC pair is unchanged.
++            let ssrc = stream.ssrc();
++            if self.fec.protects(ssrc) {
++                self.fec.push(crate::fec_repair::FecInput::Reset { ssrc });
++            }
++        }
++    }
++
+     /// Consume a packet from a declared FlexFEC-03 repair stream.
+     ///
+     /// pion gives the repair stream a buffer that is never bound (`buffer.go:441-446`), so the
+@@ -2286,6 +2313,7 @@ impl Session {
+         let exts = media.remote_extmap();
+         stream.retained_opus_nack = media.retained_opus_nack;
+         stream.send_abs_time = self.send_abs_time;
++        stream.abs_send_time_clock = self.abs_send_time_clock;
+ 
+         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
+         // for audio. This is indiciated via the SDP.
+@@ -2397,11 +2425,14 @@ impl Session {
+             );
+         }
+         self.rtp_output_started = true;
++        // The pacer observes the packet at serialization. A queued input
++        // can predate this send by an entire probe interval.
++        let sent_at = bwe_send_time(&header.ext_vals, self.twcc_send_clock, now);
+         if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
+-            self.last_bwe_output = Some(now);
++            self.last_bwe_output = Some(sent_at);
+         }
+         let sent = crate::SendSidePacket {
+-            at: now,
++            at: sent_at,
+             sequence: header.sequence_number,
+             ssrc: *header.ssrc,
+             header_bytes: header.header_len,
+@@ -2424,12 +2455,11 @@ impl Session {
+                 plain_size,
+                 primary,
+                 is_padding,
+-                now,
++                sent_at,
+             );
+-        }
+-
+-        if replay && self.remote_feedback_enabled {
+-            stream.mark_probe_rtx(plain_size);
++            if replay {
++                stream.mark_probe_rtx(plain_size);
++            }
+         }
+         if independent_padding && let Some(batch) = self.remote_padding.replay.as_mut() {
+             batch.sent_on_source = true;
+@@ -2533,7 +2563,7 @@ impl Session {
+             // (`pkg/sfu/pacer/base.go:148-163`), under the same m-line gate the media path uses
+             // (`streams/send.rs:902-908`), so the entry the engine reserved carries a real send time.
+             if self.send_abs_time && bwe_participating && let Some(id) = exts.id_of(Extension::AbsoluteSendTime) {
+-                header.ext_vals.abs_send_time = Some(now);
++                header.ext_vals.abs_send_time = Some(self.abs_send_time_clock.map_or(now, |clock| clock()));
+                 let mut stamped = [0u8; 3];
+                 if !Extension::AbsoluteSendTime
+                     .write_to(&mut stamped, &header.ext_vals)
+@@ -2566,12 +2596,13 @@ impl Session {
+                 raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), wire.clone())));
+             }
+             self.rtp_output_started = true;
++            let sent_at = bwe_send_time(&header.ext_vals, self.twcc_send_clock, now);
+             if header.ext_vals.abs_send_time.is_some() || header.ext_vals.transport_cc.is_some() {
+-                self.last_bwe_output = Some(now);
++                self.last_bwe_output = Some(sent_at);
+             }
+             if let Some(observer) = &mut self.send_side_observer {
+                 observer.push(crate::SendSideFeedback::Sent(crate::SendSidePacket {
+-                    at: now,
++                    at: sent_at,
+                     sequence: header.sequence_number,
+                     ssrc: *ssrc,
+                     header_bytes: header.header_len,
+@@ -2589,7 +2620,7 @@ impl Session {
+                 && let Some(stream) = self.streams.stream_tx(&pair.media)
+                 && stream.ssrc() == pair.media
+             {
+-                stream.observe_remote_fec(wire.len(), now);
++                stream.observe_remote_fec(wire.len(), sent_at);
+             }
+             if !ssrc.is_probe() {
+                 self.node_traffic.send_rtp(wire.len(), false, false);
+@@ -3743,6 +3774,14 @@ mod tests {
+         let packet = session.pending_media_packets.pop_front().unwrap();
+         assert_ne!(Some(packet.source_id), actual_source);
+         assert_eq!(*packet.packet.seq_no, 110);
++        session.pending_media_packets.push_back(packet);
++        session.restart_receive_traffic("other".into());
++        assert_eq!(session.pending_media_packets.len(), 1);
++        assert!(session.fec.take().is_empty());
++        session.restart_receive_traffic(mid);
++        assert!(session.pending_media_packets.is_empty());
++        assert!(matches!(session.fec.take().as_slice(),
++            [crate::FecInput::Reset { ssrc }] if **ssrc == 101));
+         session.remove_media(mid);
+         assert!(session.pending_media_packets.is_empty());
+         assert!(session.streams.stream_rx(&101.into()).is_none());
+diff --git a/src/streams/mod.rs b/src/streams/mod.rs
+index d458524f..83ca1dc4 100644
+--- a/src/streams/mod.rs
++++ b/src/streams/mod.rs
+@@ -19,6 +19,7 @@ use crate::rtp_::{Rtcp, RtpHeader};
+ use crate::util::already_happened;
+ 
+ pub use self::receive::StreamRx;
++pub(crate) use self::receive::SourceWindow;
+ pub use self::send::{RtpWrite, StreamTx, StreamTxQueueInfo};
+ 
+ mod receive;
+@@ -208,15 +209,6 @@ impl Streams {
+     pub(crate) fn generated_receive_nacks(&self) -> u64 {
+         self.receive_traffic.generated_nacks()
+     }
+-    pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
+-        for stream in self
+-            .streams_rx
+-            .values_mut()
+-            .filter(|stream| stream.mid() == mid)
+-        {
+-            stream.restart_receive_traffic();
+-        }
+-    }
+     pub(crate) fn new(enable_stats: bool, mtu_warn: usize, pause_threshold: Duration) -> Self {
+         Self {
+             streams_rx: Default::default(),
+diff --git a/src/streams/receive.rs b/src/streams/receive.rs
+index 88329778..7184686b 100644
+--- a/src/streams/receive.rs
++++ b/src/streams/receive.rs
+@@ -170,12 +170,21 @@ pub(crate) struct StreamRxStats {
+ // Outgoing caches can stay frozen during a bandwidth pause while the
+ // publisher keeps filling its packet buffer. Never extend the source lifetime.
+ #[derive(Clone)]
+-pub(super) struct SourceWindow {
++pub(crate) struct SourceWindow {
+     floor: std::sync::Weak<AtomicU64>,
+     ordinal: u64,
+ }
+ 
+ impl SourceWindow {
++    // A complete VP8 frame carries its last packet's padding-adjusted
++    // ordinal. Each preceding source fragment occupies one older slot.
++    pub(crate) fn earlier(&self, distance: usize) -> Self {
++        Self {
++            floor: self.floor.clone(),
++            ordinal: self.ordinal.saturating_sub(distance as u64),
++        }
++    }
++
+     pub(super) fn readable(&self) -> bool {
+         self.floor.upgrade().is_some_and(|floor| {
+             floor.load(Ordering::Relaxed) <= self.ordinal
+@@ -276,6 +285,38 @@ impl SourceHistory {
+ mod source_history_tests {
+     use super::*;
+ 
++    #[test]
++    fn source_history_expires_old_retransmissions_and_accepts_low_sequences_after_rebind() {
++        let now = Instant::now();
++        for replace_ssrc in [false, true] {
++            let mut stream = StreamRx::new(
++                7.into(),
++                MidRid("mid".into(), None),
++                false,
++                Duration::from_millis(1500),
++            );
++            stream.history.observe(now, 65000, false);
++            let cached = stream.history.window(500, 0, 65000);
++            stream.history.observe(now, 65001, true);
++            stream.history.observe(now, 65002, false);
++            assert!(!stream.change_ssrc(7.into()));
++            assert!(cached.readable());
++
++            if replace_ssrc {
++                assert!(stream.change_ssrc(8.into()));
++            } else {
++                stream.restart_receive_traffic();
++            }
++            assert!(!cached.readable());
++            stream.history.observe(now, 10, false);
++            let fresh = stream.history.window(500, 0, 10);
++            assert!(fresh.readable());
++            assert_eq!(stream.history.ordinal(10), 10);
++            stream.history.observe(now, 310, false);
++            assert!(!fresh.readable());
++        }
++    }
++
+     #[test]
+     fn gaps_wrap_padding_and_late_repair_share_one_ring() {
+         let now = Instant::now();
+@@ -295,6 +336,23 @@ mod source_history_tests {
+         assert!(!repair.readable());
+     }
+ 
++    #[test]
++    fn vp8_source_fragments_expire_independently_across_padding_and_wrap() {
++        let now = Instant::now();
++        let mut history = SourceHistory::default();
++        history.observe(now, 65534, false);
++        history.observe(now, 65535, true);
++        history.observe(now, 65536, false);
++        let tail = history.window(500, 0, 65536);
++        let head = tail.earlier(1);
++        assert!(head.readable());
++        history.observe(now, 65835, false);
++        assert!(!head.readable());
++        assert!(tail.readable());
++        history.observe(now, 65836, false);
++        assert!(!tail.readable());
++    }
++
+     #[test]
+     fn bounded_padding_keeps_the_offset_before_the_first_remaining_run() {
+         let mut history = SourceHistory::default();
+@@ -354,12 +412,33 @@ impl StreamRx {
+         self.receive_traffic.registry = registry;
+         self
+     }
++    // Loss, redundant audio and pending feedback belong to one publication.
++    // Leave the transport replay register intact when a MID is reused.
++    fn reset_source_recovery(&mut self) {
++        // Drop the old floor so cached subscriber packets lose their weak
++        // source windows, even if the new sequence space starts lower.
++        self.history = SourceHistory::default();
++        if let Some(queue) = &mut self.publisher_nack {
++            queue.restart_source();
++        }
++        self.red_recent.clear();
++        self.highest_red_seq = None;
++        self.pending_request_keyframe = None;
++        self.pending_request_remb = None;
++    }
++
+     pub(crate) fn restart_receive_traffic(&mut self) {
+         let tracker = crate::receive_traffic::Tracker::new(
+             self.mid(),
+             *self.ssrc,
+             self.receive_traffic.registry.clone(),
+         );
++        // A publication can reuse the native stream and SSRC. Until its
++        // first media packet, neither queued nor incoming sender reports
++        // belong to an initialized receiver clock.
++        self.sender_info = None;
++        self.media_clock_ready = false;
++        self.reset_source_recovery();
+         self.receive_traffic = tracker;
+     }
+     pub(crate) fn new(
+@@ -1290,24 +1369,17 @@ impl StreamRx {
+     }
+ 
+     pub(crate) fn reset_detected_source(&mut self) {
+-        self.history = SourceHistory::default();
++        self.reset_source_recovery();
+         // Keep an empty register object: constructing it from the crypto ROC
+         // watermark would mark the very restart packet already received.
+-        if let Some(queue) = &mut self.publisher_nack {
+-            queue.restart_source();
+-        }
+         self.stats.rtt = None;
+         self.register = Some(ReceiverRegister::new(None));
+         self.admitted_timestamp = None;
+-        self.red_recent.clear();
+-        self.highest_red_seq = None;
+         self.last_time = None;
+         self.last_clock_rate = None;
+         self.media_clock_ready = false;
+         self.sender_info = None;
+         self.last_receiver_report = already_happened();
+-        self.pending_request_keyframe = None;
+-        self.pending_request_remb = None;
+     }
+ 
+     pub(crate) fn reset_buffers(&mut self, max_seq_lookup: impl Fn(Ssrc) -> Option<SeqNo>) {
+@@ -1349,16 +1421,10 @@ impl StreamRx {
+ 
+         // Reset all SSRC-specific state
+         self.register = None;
+-        self.red_recent.clear();
+-        self.highest_red_seq = None;
+         self.last_time = None;
+         self.last_clock_rate = None;
+-        self.media_clock_ready = false;
+-        self.sender_info = None;
+         self.last_receiver_report = already_happened();
+         self.fir_seq_no = 0;
+-        self.pending_request_keyframe = None;
+-        self.pending_request_remb = None;
+         self.reset_roc = None;
+ 
+         // Note: We don't reset the RTX register here, as the RTX SSRC is managed separately
+@@ -1482,6 +1548,45 @@ pub(crate) struct RegisterUpdateReceipt {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn publisher_nack_and_red_restart_on_reused_publication() {
++        let now = Instant::now();
++        let mut stream = StreamRx::new(
++            7.into(),
++            MidRid("mid".into(), None),
++            false,
++            Duration::from_millis(1500),
++        )
++        .with_publisher_nack(true);
++        let queue = stream.publisher_nack.as_mut().unwrap();
++        queue.received(10, now);
++        queue.received(12, now);
++        assert!(stream.publisher_nack_at().is_some());
++        stream.remember_recent(12.into(), 900);
++        assert_eq!(stream.livekit_red_depth(12.into()), 0);
++        stream.request_keyframe(KeyframeRequestKind::Pli);
++        stream.request_remb(Bitrate::bps(100_000));
++
++        stream.restart_receive_traffic();
++        let mut feedback = VecDeque::new();
++        let later = now + Duration::from_millis(30);
++        stream.maybe_create_nack(later, 9.into(), &mut feedback);
++        assert!(feedback.is_empty());
++        assert!(stream.pending_request_keyframe.is_none());
++        assert!(stream.pending_request_remb.is_none());
++        assert!(stream.red_recent.is_empty());
++        assert_eq!(stream.livekit_red_depth(60.into()), 0);
++
++        // The first packet seeds a new sequence window. Only 61 is missing.
++        let queue = stream.publisher_nack.as_mut().unwrap();
++        queue.received(60, later);
++        assert!(queue.deadline().is_none());
++        queue.received(62, later);
++        let pairs = queue.pairs(later + Duration::from_millis(30));
++        assert_eq!(pairs.len(), 1);
++        assert_eq!((pairs[0].pid, pairs[0].blp), (61, 0));
++    }
++
+     #[test]
+     fn sender_clock_order_waits_for_media_in_each_epoch() {
+         let now = already_happened();
+@@ -1498,7 +1603,7 @@ mod tests {
+             sender_packet_count: 1,
+             sender_octet_count: 100,
+         };
+-        for _ in 0..2 {
++        for epoch in 0..3 {
+             stream.set_sender_info(now, report(30, 40000));
+             assert!(stream.sender_info.is_none());
+             for (seq, data) in [(9u64, &[][..]), (10, &[1u8][..])] {
+@@ -1532,7 +1637,11 @@ mod tests {
+                 stream.poll_sender_info().unwrap().0.rtp_time.numer(),
+                 4_500_000_100
+             );
+-            stream.reset_detected_source();
++            if epoch == 0 {
++                stream.restart_receive_traffic();
++            } else {
++                stream.reset_detected_source();
++            }
+         }
+     }
+ 
+diff --git a/src/streams/send.rs b/src/streams/send.rs
+index e7d39305..01737e25 100644
+--- a/src/streams/send.rs
++++ b/src/streams/send.rs
+@@ -217,6 +217,8 @@ pub struct StreamTx {
+     /// Audio defaults to not being paced.
+     unpaced: Option<bool>,
+ 
++    /// Origin of the logical subscription millisecond retransmission clock.
++    nack_epoch: Option<Instant>,
+     /// Receiver-policy counters are explicitly enabled, independent of native RTX behavior.
+     remote_feedback: Option<crate::remote_feedback::RemoteFeedbackMeter>,
+     remote_feedback_rtt: Duration,
+@@ -238,6 +240,7 @@ pub struct StreamTx {
+ 
+     pub(crate) retained_opus_nack: bool,
+     pub(crate) send_abs_time: bool,
++    pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
+ 
+     /// Determines retransmitted bytes ratio value to clear queued resends.
+     rtx_ratio_cap: Option<f32>,
+@@ -295,6 +298,7 @@ pub struct StreamTx {
+ /// no header extension values, no CSRC entries and no VP8 rewrite.
+ #[derive(Debug)]
+ pub struct RtpWrite {
++    source_at: Instant,
+     pt: Pt,
+     seq_no: SeqNo,
+     time: u32,
+@@ -317,6 +321,13 @@ struct StartupSilence;
+ pub(crate) struct DecoderFlush;
+ 
+ impl RtpWrite {
++    // The sequencer starts the first retry cooldown at packet arrival,
++    // independently of the frame clock used for sender reports.
++    pub(crate) fn source_at(mut self, at: Instant) -> Self {
++        self.source_at = at;
++        self
++    }
++
+     /// Exclude decoder flush frames from FlexFEC without counting them as padding.
+     pub fn decoder_flush(mut self) -> Self {
+         self.ext_vals.user_values.set(DecoderFlush);
+@@ -368,6 +379,7 @@ impl RtpWrite {
+             seq_no,
+             time,
+             wallclock,
++            source_at: wallclock,
+             marker: false,
+             padding_only: false,
+             ext_vals: ExtensionValues::default(),
+@@ -493,6 +505,7 @@ impl StreamTx {
+             unpaced: None,
+             pending_nacks: VecDeque::new(),
+             resends: VecDeque::new(),
++            nack_epoch: None,
+             remote_feedback: None,
+             remote_feedback_rtt: Duration::from_millis(70),
+             remote_feedback_generation: 0,
+@@ -501,6 +514,7 @@ impl StreamTx {
+             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
+             retained_opus_nack: false,
+             send_abs_time: true,
++            abs_send_time_clock: None,
+             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
+             rtx_budget: None,
+             rtx_capped: [0, 0],
+@@ -566,10 +580,22 @@ impl StreamTx {
+             .sent_at_position(seq, position, bytes, primary, padding, now);
+     }
+ 
++    /// Start the downstream sequencer clock at logical subscription bind.
++    /// Keep the feedback meter lazy until there is actual sender activity.
++    pub fn bind_nack_clock(&mut self, now: Instant) {
++        self.nack_epoch = Some(now);
++        if let Some(meter) = &mut self.remote_feedback {
++            meter.epoch = Some(now);
++        }
++    }
++
+     fn output_meter(&mut self) -> &mut crate::remote_feedback::RemoteFeedbackMeter {
+         let capacity = self.rtx_cache.capacity();
+         let meter = self.remote_feedback.get_or_insert_with(|| {
+-            crate::remote_feedback::RemoteFeedbackMeter::new(self.midrid.mid(), capacity)
++            let mut meter =
++                crate::remote_feedback::RemoteFeedbackMeter::new(self.midrid.mid(), capacity);
++            meter.epoch = self.nack_epoch;
++            meter
+         });
+         meter.stats.generation = self.remote_feedback_generation;
+         meter.stats.ssrc = *self.ssrc;
+@@ -587,6 +613,9 @@ impl StreamTx {
+     }
+     pub(crate) fn mark_probe_rtx(&mut self, bytes: usize) {
+         if let Some(meter) = &mut self.remote_feedback {
++            // A replay spends the same probe budget as a blank packet,
++            // even when this sender is outside the tracked video set.
++            meter.stats.last_padding_at = meter.stats.last_output_at;
+             meter.stats.packets_probe_rtx += 1;
+             meter.stats.bytes_probe_rtx += bytes as u64;
+         }
+@@ -790,20 +819,26 @@ impl StreamTx {
+     /// The write command carries the RTP payload and optional RTP metadata.
+     pub fn write_rtp(&mut self, rtp: RtpWrite) {
+         let RtpWrite {
++            source_at,
+             pt,
+             seq_no,
+             time,
+             wallclock,
+             marker,
+             padding_only,
+-            ext_vals,
++            mut ext_vals,
+             nackable,
+-            payload,
++            mut payload,
+             csrc_count,
+             csrc,
+             vp8_patch,
+         } = rtp;
+ 
++        if let Some(filter) = ext_vals.user_values.get::<crate::media::PayloadFilter>() {
++            (filter.0)(&mut payload, marker);
++            ext_vals.user_values.remove::<crate::media::PayloadFilter>();
++        }
++
+         if self.seq_no <= seq_no {
+             self.seq_no = (*seq_no).saturating_add(1).into();
+         }
+@@ -850,7 +885,7 @@ impl StreamTx {
+             header,
+             payload,
+             vp8_patch,
+-            source_at: wallclock,
++            source_at,
+             nackable,
+             // The overall idea for str0m is to only drive time forward from handle_input. If we
+             // used a "now" argument to write_rtp(), we effectively get a second point that also need
+@@ -1022,6 +1057,7 @@ impl StreamTx {
+         let remote_acked_ssrc = self.remote_acked_ssrc;
+         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
+         let send_abs_time = self.send_abs_time;
++        let abs_send_time_clock = self.abs_send_time_clock;
+         let retained_opus_nack = self.retained_opus_nack;
+ 
+         let retired_head = self.send_queue.front_is_retired();
+@@ -1190,8 +1226,11 @@ impl StreamTx {
+                 header.sequence_number = *next.seq_no as u16;
+ 
+                 header.ext_vals.rid = None;
+-                header.ext_vals.rid_repair = if remote_acked_rtx_ssrc { None } else { rid };
+-                header.ext_vals.mid = (!remote_acked_rtx_ssrc).then_some(mid);
++                // DownTrack.WriteProbePackets replays cached media without
++                // BUNDLE identifiers. Keep the ordinary NACK binding policy.
++                let bind_rtx = probe_original.is_none() && !remote_acked_rtx_ssrc;
++                header.ext_vals.rid_repair = if bind_rtx { rid } else { None };
++                header.ext_vals.mid = bind_rtx.then_some(mid);
+ 
+                 header
+             }
+@@ -1230,7 +1269,7 @@ impl StreamTx {
+ 
+         // Absolute Send Time might not be enabled for this m-line.
+         if send_abs_time && bwe_participating && exts.id_of(Extension::AbsoluteSendTime).is_some() {
+-            header.ext_vals.abs_send_time = Some(now);
++            header.ext_vals.abs_send_time = Some(abs_send_time_clock.map_or(now, |clock| clock()));
+         } else {
+             // Do not leak an upstream/cache extension onto an unmanaged SSRC.
+             header.ext_vals.abs_send_time = None;
+@@ -1388,7 +1427,13 @@ impl StreamTx {
+             let sent = header_len + body_len;
+             if let Some(budget) = &mut self.rtx_budget {
+                 match kind {
+-                    NextPacketKind::Regular => budget.on_media_sent(sent),
++                    // Go writeBlankFrameRTP updates RTP statistics but bypasses
++                    // the media credit in DownTrack.WriteRTP.
++                    NextPacketKind::Regular => {
++                        if header.ext_vals.user_values.get::<DecoderFlush>().is_none() {
++                            budget.on_media_sent(sent);
++                        }
++                    }
+                     NextPacketKind::Resend(_) => budget.spend(sent),
+                     NextPacketKind::Blank(_) => {}
+                 }
+@@ -2315,6 +2360,7 @@ impl StreamTx {
+         self.debug_primary = Default::default();
+         self.set_nack_throttled(false);
+         self.rtx_max_spatial = None;
++        self.nack_epoch = None;
+         self.reset_remote_feedback_meter();
+     }
+ 
+@@ -2754,6 +2800,41 @@ mod test {
+         assert_eq!(*stream.rtx_cache.last_cached_seq_no().unwrap(), 65536);
+     }
+ 
++    #[test]
++    fn nack_clock_uses_bind_time_across_receiver_flush_and_rebind() {
++        let start = Instant::now();
++        let mut stream = StreamTx::new(
++            42.into(),
++            Some(44.into()),
++            MidRid(Mid::from("vid"), None),
++            false,
++            1200,
++        );
++        stream.bind_nack_clock(start);
++        assert!(stream.remote_feedback.is_none());
++        for seq in 1..=2 {
++            let base = start + Duration::from_secs(seq);
++            let source = base + Duration::from_micros(900);
++            stream.observe_remote_output(seq, 1000, true, false, source);
++            let meter = stream.remote_feedback.as_mut().unwrap();
++            // 100.1 ms since output, but 101 whole bind-relative ticks.
++            let at = base + Duration::from_millis(101);
++            let rtt = Duration::from_millis(70);
++            assert_eq!(meter.reserve_nack(seq, rtt, source, at), Some(false));
++            stream.flush_receiver_restart_history();
++        }
++        stream.retire_subscription();
++        let rebound = start + Duration::from_micros(3_000_900);
++        stream.bind_nack_clock(rebound);
++        stream.observe_remote_output(3, 1000, true, false, rebound);
++        let meter = stream.remote_feedback.as_mut().unwrap();
++        let at = rebound + Duration::from_micros(100_100);
++        assert_eq!(
++            meter.reserve_nack(3, Duration::from_millis(70), rebound, at),
++            None
++        );
++    }
++
+     #[test]
+     fn nack_history_tracks_sender_cache_and_flushes_without_resetting_stats() {
+         let start = Instant::now();
+@@ -2827,7 +2908,8 @@ mod test {
+         let mut stream = nacked_stream(arrival, Some(MediaKind::Video));
+         stream.set_rtx_cache(32, DEFAULT_RTX_CACHE_DURATION, None);
+         stream.write_rtp(
+-            RtpWrite::new(96.into(), 7.into(), 90_000, arrival, vec![0x10u8; 100])
++            RtpWrite::new(96.into(), 7.into(), 90_000, arrival - Duration::from_millis(30), vec![0x10u8; 100])
++                .source_at(arrival)
+                 .nackable(true),
+         );
+         stream.send_queue.handle_timeout(sent);
+@@ -3364,6 +3446,35 @@ mod test {
+         assert!(queues[0].use_for_padding);
+     }
+ 
++    #[test]
++    fn absolute_send_time_excludes_the_inbound_queue_delay() {
++        let received = Instant::now() - Duration::from_millis(700);
++        let codecs = CodecConfig::new_with_defaults();
++        let mut exts = ExtensionMap::empty();
++        exts.set(2, Extension::AbsoluteSendTime);
++        let mut stream = StreamTx::new(
++            42.into(), Some(44.into()), MidRid("vid".into(), None), false, 1200,
++        );
++        stream.write_rtp(
++            RtpWrite::new(96.into(), 7.into(), 90000, received, vec![0x10; 100])
++                .nackable(true),
++        );
++        stream.send_queue.handle_timeout(received);
++        let mut buf = vec![];
++        stream.abs_send_time_clock = Some(Instant::now);
++        let before = Instant::now();
++        let receipt = stream
++            .poll_packet(received, &exts, None, codecs.params(), &mut buf)
++            .unwrap();
++        let after = Instant::now();
++        let stamp = receipt.header.ext_vals.abs_send_time.unwrap();
++        assert!((before..=after).contains(&stamp));
++        let mut header = RtpHeader::parse(&buf, &exts).unwrap();
++        header.ext_vals.update_absolute_send_time(after + Duration::from_millis(1));
++        let wire = header.ext_vals.abs_send_time.unwrap();
++        assert!(wire.max(stamp) - wire.min(stamp) < Duration::from_micros(10));
++    }
++
+     #[test]
+     fn probe_absolute_send_time_follows_negotiated_extensions() {
+         let now = Instant::now();
+@@ -3855,6 +3966,36 @@ mod test {
+         assert_eq!(audio.rtx_capped(), [1, 0]);
+     }
+ 
++    #[test]
++    fn decoder_flush_is_primary_but_does_not_refill_the_rtx_budget() {
++        let now = Instant::now();
++        let mut stream = nacked_stream(now, Some(MediaKind::Video));
++        stream.resends.clear();
++        stream.set_rtx_budget(0.5, 1500);
++        stream.rtx_budget.as_mut().unwrap().spend(1500);
++        stream.write_rtp(
++            RtpWrite::new(96.into(), 11.into(), 93_000, now, vec![0x10; 20])
++                .nackable(false)
++                .decoder_flush(),
++        );
++        stream.send_queue.handle_timeout(now);
++        let mut buf = Vec::new();
++        let receipt = stream
++            .poll_packet(
++                now,
++                &ExtensionMap::standard(),
++                None,
++                CodecConfig::new_with_defaults().params(),
++                &mut buf,
++            )
++            .unwrap();
++        assert!(!receipt.is_padding);
++        assert_eq!(receipt.payload_size, 20);
++        assert_ne!(stream.debug_primary_packets(), (None, None));
++        assert!(stream.rtx_cache.get_cached_packet_by_seq_no(11.into()).is_none());
++        assert!(!stream.rtx_budget.as_mut().unwrap().allow());
++    }
++
+     #[test]
+     fn dropped_slot_padding_does_not_reopen_an_exhausted_rtx_budget() {
+         let now = Instant::now();
+@@ -3961,11 +4102,18 @@ mod test {
+         let now = Instant::now();
+         let mut exts = ExtensionMap::empty();
+         exts.set(2, Extension::PlayoutDelay);
++        exts.set(3, Extension::AbsoluteCaptureTime);
++        exts.set(4, Extension::RtpMid);
++        exts.set(5, Extension::RepairedRtpStreamId);
++        let capture = crate::rtp_::AbsCaptureTime {
++            capture_time: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
++            clock_offset: Some(-17),
++        };
+         let codecs = CodecConfig::new_with_defaults();
+         let mut stream = StreamTx::new(
+             42.into(),
+             Some(44.into()),
+-            MidRid(Mid::from("vid"), None),
++            MidRid(Mid::from("vid"), Some(Rid::from("h"))),
+             false,
+             1200,
+         );
+@@ -3975,6 +4123,7 @@ mod test {
+             RtpWrite::new(96.into(), 7.into(), 90000, now, vec![0x10; 100])
+                 .nackable(true)
+                 .ext_vals(ExtensionValues {
++                    abs_capture_time: Some(capture),
+                     play_delay_min: Some(MediaTime::from_millis(100)),
+                     play_delay_max: Some(MediaTime::from_millis(500)),
+                     ..Default::default()
+@@ -4017,6 +4166,14 @@ mod test {
+             assert!(receipt.is_retransmission);
+             let header = RtpHeader::parse(&buf, &exts).unwrap();
+             assert_eq!(*header.ssrc, if pts.is_empty() { 42 } else { 44 });
++            if probe {
++                assert_eq!(header.ext_vals.mid, None);
++                assert_eq!(header.ext_vals.rid_repair, None);
++            } else if !pts.is_empty() {
++                assert_eq!(header.ext_vals.mid, Some(Mid::from("vid")));
++                assert_eq!(header.ext_vals.rid_repair, Some(Rid::from("h")));
++            }
++            assert_eq!(header.ext_vals.abs_capture_time, Some(capture));
+             assert_eq!(header.ext_vals.play_delay_min, None);
+             assert_eq!(header.ext_vals.play_delay_max, None);
+         }

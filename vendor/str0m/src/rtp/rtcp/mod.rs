@@ -507,8 +507,14 @@ impl<'a> TryFrom<&'a [u8]> for Rtcp {
                     PayloadType::FullIntraRequest => Rtcp::Fir(buf.try_into()?),
                     PayloadType::ApplicationLayer => {
                         if header.rtcp_type() == RtcpType::PayloadSpecificFeedback {
-                            if let Ok(remb) = Remb::try_from(buf) {
-                                return Ok(Rtcp::Remb(remb));
+                            if buf.get(8..12) == Some(b"REMB") {
+                                // Pion counts the whole RTCP packet, including its header.
+                                // A malformed REMB must not fall through to generic feedback.
+                                let count = *buf.get(12).ok_or("Missing REMB SSRC count")?;
+                                if header.length_words() != 5 + usize::from(count) {
+                                    return Err("REMB SSRC count differs from packet length");
+                                }
+                                return Remb::try_from(buf).map(Rtcp::Remb);
                             }
                             // Not REMB — parse as generic application-specific feedback
                             if let Ok(fb) = AppSpecificFeedback::try_from(buf) {
@@ -544,6 +550,18 @@ mod test {
 
     use super::twcc::{Delta, PacketChunk, PacketStatus};
     use super::*;
+
+    #[test]
+    fn remb_requires_exact_ssrc_count() {
+        let mut wire = [
+            0x8f, 206, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 1, 26, 32, 223, 0, 0, 0, 2,
+        ];
+        assert!(matches!(Rtcp::try_from(&wire[..]), Ok(Rtcp::Remb(_))));
+        for count in [0, 2] {
+            wire[16] = count;
+            assert!(Rtcp::try_from(&wire[..]).is_err());
+        }
+    }
 
     #[test]
     fn zero_report_count_skips_extensions_and_missing_blocks_are_rejected() {
