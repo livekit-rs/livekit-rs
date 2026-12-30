@@ -742,6 +742,9 @@ pub struct ParticipantInfo {
     pub attributes: BTreeMap<String, String>,
     pub joined_at_ms: i64,
     pub version: u32,
+    /// Whether the participant snapshot carries the permission submessage.
+    /// Reconnect replay rows have no grants, even when local defaults are permissive.
+    pub permission_present: bool,
     pub permission: ParticipantPermission,
     pub region: String,
     pub is_publisher: bool,

@@ -2957,6 +2957,7 @@ fn resume_preserves_original_capabilities_for_disconnected_updates_and_keeps_rec
             assert_eq!(replayed[0].version, told_version);
             assert_eq!(replayed[0].identity.as_str(), "gone");
             assert_eq!(replayed[0].tracks.len(), 0);
+            assert!(!replayed[0].permission_present);
             assert_eq!(replayed[0].joined_at_ms, 0);
             assert_eq!(replayed[0].client_protocol, 0);
         }

@@ -259,7 +259,7 @@ pub fn participant_info_to_proto(p: &ParticipantInfo) -> pb::ParticipantInfo {
         joined_at_ms: p.joined_at_ms,
         name: p.name.clone(),
         version: p.version,
-        permission: Some(permission_to_proto(&p.permission)),
+        permission: p.permission_present.then(|| permission_to_proto(&p.permission)),
         region: p.region.clone(),
         is_publisher: p.is_publisher,
         kind: participant_kind_to_proto(p.kind),
@@ -299,6 +299,7 @@ pub fn participant_info_from_proto(p: &pb::ParticipantInfo) -> ParticipantInfo {
         attributes: attributes_from_proto(&p.attributes),
         joined_at_ms,
         version: p.version,
+        permission_present: p.permission.is_some(),
         permission: p
             .permission
             .as_ref()
@@ -767,6 +768,7 @@ mod tests {
             attributes,
             joined_at_ms: 1_700_000_000_123,
             version: 7,
+            permission_present: true,
             permission: ParticipantPermission {
                 can_publish_sources: vec![TrackSource::Microphone],
                 hidden: true,
@@ -971,6 +973,7 @@ mod tests {
             attributes: Default::default(),
             joined_at_ms: 0,
             version: 0,
+            permission_present: true,
             permission: Default::default(),
             region: String::new(),
             is_publisher: false,

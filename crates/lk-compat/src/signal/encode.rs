@@ -1777,6 +1777,7 @@ mod room_moved_tests {
             attributes: Default::default(),
             joined_at_ms: 0,
             version: 1,
+            permission_present: true,
             permission: ParticipantPermission::default(),
             region: String::new(),
             is_publisher: false,
@@ -1785,6 +1786,40 @@ mod room_moved_tests {
             disconnect_reason: DisconnectReason::Unknown,
             client_protocol: 0,
             capabilities: vec![],
+        }
+    }
+
+    #[test]
+    fn replay_disconnect_preserves_absent_permission_on_the_wire() {
+        let stub = pb::ParticipantInfo {
+            sid: "PA_off".into(),
+            identity: "offline".into(),
+            version: 7,
+            state: pb::participant_info::State::Disconnected as i32,
+            ..Default::default()
+        };
+        let full = pb::ParticipantInfo {
+            joined_at_ms: 1_700_000_000_000,
+            joined_at: 1_700_000_000,
+            permission: Some(pb::ParticipantPermission {
+                can_publish: true,
+                can_subscribe: true,
+                ..Default::default()
+            }),
+            ..stub.clone()
+        };
+        let client = ClientMeta::default();
+        for expected in [stub, full] {
+            let event = SignalEvent::ParticipantUpdate(vec![
+                convert::participant_info_from_proto(&expected),
+            ]);
+            let Some(Resp::Update(update)) =
+                encode_signal(event, &EncodeCtx { client: &client }, &mut RequestCache::default())
+                    .and_then(|r| r.message)
+            else {
+                panic!("disconnect must encode as a participant update");
+            };
+            assert_eq!(update.participants, vec![expected]);
         }
     }
 

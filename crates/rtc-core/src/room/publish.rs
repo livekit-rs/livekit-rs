@@ -1611,6 +1611,7 @@ fn webhook_participant(p: &ParticipantInfo) -> ParticipantInfo {
         attributes: Default::default(),
         joined_at_ms: 0,
         version: 0,
+        permission_present: p.permission_present,
         permission: p.permission.clone(),
         region: String::new(),
         is_publisher: false,

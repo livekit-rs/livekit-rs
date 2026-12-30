@@ -157,6 +157,7 @@ mod tests {
             attributes: Default::default(),
             joined_at_ms: 0,
             version: 1,
+            permission_present: true,
             permission: ParticipantPermission::default(),
             region: String::new(),
             is_publisher: false,

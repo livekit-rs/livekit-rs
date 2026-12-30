@@ -23,8 +23,7 @@ fn disconnected_stub(sid: &ParticipantSid, seen: &UpdateInfo) -> ParticipantInfo
         attributes: Default::default(),
         joined_at_ms: 0,
         version: seen.version,
-        // Go's stub has `Permission == nil`. The engine model cannot represent an absent permission, so
-        // this row carries an all-default one; the field *values* are parity, the presence is not.
+        permission_present: false,
         permission: Default::default(),
         region: String::new(),
         is_publisher: false,
@@ -145,6 +144,7 @@ impl Room {
             attributes: params.attributes.clone(),
             joined_at_ms: crate::util::unix_ms(),
             version: 0,
+            permission_present: true,
             permission,
             region: self.policy.region.clone(),
             is_publisher: false,
