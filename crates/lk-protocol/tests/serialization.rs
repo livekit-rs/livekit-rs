@@ -91,3 +91,19 @@ fn mismatched_dialect_conversion_returns_an_error_instead_of_empty_defaults() {
     };
     assert!(lk_protocol::to_twirp_json::<_, twirp::DataPacket>(&room).is_err());
 }
+
+#[test]
+fn worker_and_recording_fields_decode_go_wire_bytes() {
+    use lk_protocol::rpc;
+    // Marshalled with github.com/livekit/protocol at 74479d5d92ba.
+    let info = rpc::GetIngressInfoResponse::decode(&b"\x3a\x09\x0a\x05local\x10\x01"[..]).unwrap();
+    let start = rpc::StartIngressRequest::decode(&b"\x32\x09\x0a\x05local\x10\x01"[..]).unwrap();
+    assert_eq!(info.observability, start.observability);
+    let obs = info.observability.unwrap();
+    assert_eq!((obs.destination.as_str(), obs.lifetime_days), ("local", 1));
+    let sip = rpc::SipCallObservability::decode(&b"\x32\x04+123"[..]).unwrap();
+    assert_eq!(sip.phone_number, "+123");
+    let header = pb::MetricsRecordingHeader::decode(&b"\x5a\x02ok"[..]).unwrap();
+    assert_eq!(header.session_summary, "ok");
+    assert_eq!(header.encode_to_vec(), b"\x5a\x02ok");
+}

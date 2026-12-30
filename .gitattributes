@@ -1,5 +1,6 @@
 # Pinned upstream schemas are retained byte-for-byte for source hash checks.
 crates/lk-protocol/protos/*.proto whitespace=-blank-at-eol,-blank-at-eof
+crates/lk-protocol/protos/rpc/*.proto whitespace=-blank-at-eol,-blank-at-eof
 # Unified-diff blank context lines contain a required prefix space. These are
 # byte-locked reconstruction inputs; source/hunk validation is done by the vendor
 # reconstruction checkers, rather than trimming and corrupting patch data.

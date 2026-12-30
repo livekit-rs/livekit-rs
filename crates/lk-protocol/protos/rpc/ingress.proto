@@ -22,6 +22,7 @@ import "options.proto";
 import "livekit_ingress.proto";
 import "google/protobuf/empty.proto";
 import "logger/options.proto";
+import "rpc/io.proto";
 
 service IngressInternal {
   rpc StartIngress(StartIngressRequest) returns (livekit.IngressInfo) {
@@ -66,14 +67,14 @@ message ListActiveIngressResponse {
 
 message DeleteWHIPResourceRequest {
   string resource_id = 1 [(logger.name) = "resourceID"];
-  string stream_key = 2;
+  string stream_key = 2 [(logger.sensitivity) = SENSITIVITY_SECRET];
 }
 
 message ICERestartWHIPResourceRequest {
   string resource_id = 1 [(logger.name) = "resourceID"];
-  string stream_key = 2;
+  string stream_key = 2 [(logger.sensitivity) = SENSITIVITY_SECRET];
   string user_fragment = 3;
-  string password = 4;
+  string password = 4 [(logger.sensitivity) = SENSITIVITY_SECRET];
   repeated string candidates = 5;
   string raw_trickle_ice_sdpfrag = 6;
   string if_match = 7;
@@ -93,10 +94,12 @@ message WHIPRTCConnectionNotifyRequest {
 
 message StartIngressRequest {
   livekit.IngressInfo info = 1;
-  string token = 2;
+  string token = 2 [(logger.sensitivity) = SENSITIVITY_SECRET];
   string ws_url = 3;
   map<string, string> logging_fields = 4;
   map<string, string> feature_flags = 5;
+  // Used in Cloud only
+  IngressObservability observability = 6;
 }
 
 message IngressSession {

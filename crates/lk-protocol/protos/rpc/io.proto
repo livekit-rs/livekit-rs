@@ -75,16 +75,24 @@ message CreateIngressResponse {
 // Query an ingress info from an ingress ID or stream key
 message GetIngressInfoRequest {
   string ingress_id = 1 [(logger.name) = "ingressID"];
-  string stream_key = 2;
+  string stream_key = 2 [(logger.sensitivity) = SENSITIVITY_SECRET];
 }
 
 message GetIngressInfoResponse {
   livekit.IngressInfo info = 1;
-  string token = 2;
+  string token = 2 [(logger.sensitivity) = SENSITIVITY_SECRET];
   string ws_url = 3;
   string project_id = 6 [(logger.name) = "projectID"];
   map<string, string> logging_fields = 4;
   map<string, string> feature_flags = 5;
+  // Used in Cloud only
+  IngressObservability observability = 7;
+}
+
+// Where an ingress session's observability data goes. Used in Cloud only.
+message IngressObservability {
+  string destination = 1;
+  uint32 lifetime_days = 2;
 }
 
 // Request to store an update to the ingress state ingress -> service
@@ -161,7 +169,7 @@ message EvaluateSIPDispatchRulesRequest {
   string src_address = 4 [deprecated = true];
 
   // What pin has been entered if any
-  string pin = 5;
+  string pin = 5 [(logger.sensitivity) = SENSITIVITY_SECRET];
 
   // Caller rejected pin prompt, only try public rooms
   bool no_pin = 6;
@@ -274,6 +282,9 @@ message SIPCallObservability {
   string carrier_id = 3;
   string country_code = 4;
   livekit.PhoneNumberType number_type = 5;
+  // In E.164. For outbound calls, this should be the true `From` 
+  // number even when the From header shows another caller ID.
+  string phone_number = 6;
 }
 
 message UpdateSIPCallStateRequest {
