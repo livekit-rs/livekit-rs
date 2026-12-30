@@ -884,6 +884,32 @@ impl Session {
             || media.video_feedback.iter().any(|f| f.pt == pt && f.transport_cc)
     }
 
+    // Go's unbound repair writer reads the TWCC ID installed on its
+    // primary video buffer, including the primary codec's feedback gate.
+    fn fec_transport_sequence(
+        media: Option<&Media>,
+        active_pt: Option<Pt>,
+        session_exts: &ExtensionMap,
+        header: &RtpHeader,
+        buf: &[u8],
+    ) -> Option<u16> {
+        let Some(media) = media.filter(|m| !m.video_feedback.is_empty()) else {
+            // Direct API streams do not have an SDP feedback table.
+            return header.ext_vals.transport_cc;
+        };
+        if !media.video_feedback.iter().any(|f| {
+            f.transport_cc && active_pt.is_none_or(|pt| pt == f.pt)
+        }) {
+            return None;
+        }
+        let map = media.remote_extmap();
+        let id = map.id_of(Extension::TransportSequenceNumber)?;
+        if session_exts.id_of(Extension::TransportSequenceNumber) == Some(id) {
+            return header.ext_vals.transport_cc;
+        }
+        RtpHeader::parse(buf, map)?.ext_vals.transport_cc
+    }
+
     // A regular padding source needs feedback for its actual payload type;
     // the SSRC 0 fallback can use any eligible payload type on this media.
     fn probe_pt(media: &Media, codecs: &CodecConfig, padding_pt: Option<Pt>) -> Option<Pt> {
@@ -1090,8 +1116,14 @@ impl Session {
         // Authenticated arrivals on a bound repair stream still contribute
         // transport feedback even when the decoder rejects the payload type.
         if self.enable_twcc_feedback
-            && let Some(transport_cc) = header.ext_vals.transport_cc
             && let Some(profile) = &mut self.livekit_publisher_twcc
+            && let Some(transport_cc) = Self::fec_transport_sequence(
+                self.medias.iter().find(|m| m.mid() == primary.mid()),
+                primary.receive_traffic.active_payload_type(),
+                &self.exts,
+                &header,
+                buf,
+            )
         {
             profile.record(
                 &mut self.twcc_rx_register,

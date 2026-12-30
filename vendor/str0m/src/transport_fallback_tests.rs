@@ -733,6 +733,40 @@ fn late_rtx_fills_the_publisher_hole_once_after_the_nack_window() {
 }
 
 #[test]
+fn fec_twcc_uses_the_primary_mids_extension_and_codec_feedback() {
+    let mut leg = RepairLeg::with_publisher(true, true);
+    leg.session.enable_twcc_feedback = true;
+    leg.session.enable_livekit_publisher_twcc();
+    leg.media(100);
+    leg.session.fec.take();
+    let mut map = ExtensionMap::empty();
+    map.set(7, Extension::TransportSequenceNumber);
+    let media = &mut leg.session.medias[0];
+    media.set_remote_extmap(map);
+    media.video_feedback.push(crate::media::VideoFeedback {
+        pt: leg.media_pt.into(),
+        nack: true,
+        pli: true,
+        fir: false,
+        remb: false,
+        transport_cc: true,
+    });
+
+    // ID 3 belongs to the session map, but this video receiver uses 7.
+    for (seq, id, allowed) in [(1u16, 3u8, false), (2, 7, true), (3, 7, false)] {
+        leg.session.medias[0].video_feedback[0].transport_cc = seq != 3;
+        let before = leg.session.twcc_rx_register.max_seq();
+        let mut bytes = leg.bytes_for(901, 119, seq, &[0; 20]);
+        bytes[16] = (id << 4) | 1;
+        let header = RtpHeader::parse(&bytes, &leg.exts).unwrap();
+        let wire = leg.tx.protect_rtp(&bytes, &header, u64::from(seq));
+        leg.session.handle_rtp_receive(leg.now, &wire);
+        assert_eq!(leg.session.twcc_rx_register.max_seq() != before, allowed, "seq={seq}");
+        assert_eq!(leg.session.fec.take().len(), 1);
+    }
+}
+
+#[test]
 fn fec_feedback_requires_a_current_primary_receiver() {
     let mut leg = RepairLeg::with_publisher(true, true);
     leg.session.enable_twcc_feedback = true;
