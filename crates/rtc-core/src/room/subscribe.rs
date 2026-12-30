@@ -107,7 +107,6 @@ impl Room {
                 return;
             };
             if !subscriber.info.permission.can_subscribe
-                || owner == sid
                 || !self.media_permission(owner, track_sid, sid, &subscriber.info.identity)
                 || !self.within_subscription_limits(sid, track_sid)
             {
@@ -212,10 +211,6 @@ impl Room {
             self.missing_subscription_source(sid, track_sid, desired_since, now);
             return;
         };
-        if &publisher == sid {
-            return;
-        }
-
         // Go installs the removal observer before checking capacity or publisher permission.
         if let Some(p) = self.participants.get_mut(sid)
             && !p.capabilities.one_shot
@@ -617,7 +612,6 @@ impl Room {
         let subscribers: Vec<(ParticipantSid, Identity)> = self
             .participants
             .iter()
-            .filter(|(s, _)| *s != publisher)
             .map(|(s, p)| (s.clone(), p.info.identity.clone()))
             .collect();
         for track in tracks {

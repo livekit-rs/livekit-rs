@@ -390,3 +390,21 @@ fn recorder_promotion_retries_denied_media_without_a_new_request() {
     assert!(subscribed(&effects, &sub.sid, &track));
     assert_eq!(allowed_updates(&effects, &sub.sid), vec![true]);
 }
+
+#[test]
+fn explicit_media_self_subscription_obeys_publisher_permissions() {
+    let (mut r, at) = room();
+    let (publisher, track) = publisher_with_audio(&mut r, at);
+    assert!(!r.participants[&publisher.sid]
+        .subscriptions
+        .contains_key(&track));
+    request_media(&mut r, &publisher, &track, at);
+    assert!(subscribed(&r.take_effects(), &publisher.sid, &track));
+    r.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::SubscriptionPermission(denial()),
+        at + Duration::from_millis(1),
+    );
+    assert!(revoked(&r.take_effects(), &publisher.sid, &track));
+}
