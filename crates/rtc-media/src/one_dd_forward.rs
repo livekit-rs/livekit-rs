@@ -507,6 +507,7 @@ impl MediaEngine {
                 rewritten = down.vp8_dd_payload(
                     &packet.payload,
                     header,
+                    Some(temporal),
                     temporal <= layer,
                     down.av1_packet_sequences.has_gap(sequence),
                     late,
@@ -516,15 +517,20 @@ impl MediaEngine {
                 // Another RID retired DD for this subscriber. This receiver
                 // still delivers original packets, so use their VP8 S/Y bits
                 // and keep rewriting identifiers across filtered pictures.
-                let Some((_, tid, sync)) = *vp8_fields.get_or_init(|| {
+                let Some((_, wire_tid, sync)) = *vp8_fields.get_or_init(|| {
                     crate::temporal_packet::vp8_packet_fields(&packet.payload)
                 }) else {
                     continue;
                 };
+                // The subscriber may have stopped forwarding DD while this
+                // upstream encoding still provides the authoritative TID.
+                let descriptor_tid = parsed.as_ref().map(PacketParsed::temporal);
+                let tid = descriptor_tid.unwrap_or(wire_tid);
                 let layer = down.select_vp8_packet(tid, sync, key, cap, packet.header.marker);
                 rewritten = down.vp8_dd_payload(
                     &packet.payload,
                     header,
+                    descriptor_tid,
                     tid <= layer,
                     down.av1_packet_sequences.has_gap(sequence),
                     late,

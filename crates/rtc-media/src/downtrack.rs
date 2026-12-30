@@ -1230,6 +1230,7 @@ impl DownTrack {
         &mut self,
         payload: &std::sync::Arc<[u8]>,
         header: &str0m::rtp::Vp8Descriptor,
+        descriptor_tid: Option<u8>,
         admitted: bool,
         gap: bool,
         late: bool,
@@ -1293,7 +1294,8 @@ impl DownTrack {
         if !has_picture
             && header.tl0_pic_idx().is_none()
             && header.key_idx().is_none()
-            && (!temporal || payload[2] & 0x1f == 0)
+            && (!temporal || (payload[2] & 0x1f == 0
+                && descriptor_tid.is_none_or(|tid| tid == payload[2] >> 6)))
         {
             return Some(payload.clone());
         }
@@ -1313,7 +1315,14 @@ impl DownTrack {
             pos += 1;
         }
         if temporal || header.key_idx().is_some() {
-            let layer = if temporal { payload[pos] & 0xe0 } else { 0 };
+            // BufferBase copies the DD temporal ID into the VP8 header.
+            // Preserve the publisher's Y bit and never synthesize a T field.
+            let layer = if temporal {
+                let tid = descriptor_tid.unwrap_or(payload[pos] >> 6);
+                (tid << 6) | (payload[pos] & 0x20)
+            } else {
+                0
+            };
             output.push(layer | header.key_idx().map_or(0, |_| key));
             pos += 1;
         }
@@ -1905,7 +1914,7 @@ mod tests {
         for (id, base, tid, expected) in [(10, 4, 0, Some(10)), (11, 5, 1, None), (12, 6, 0, Some(11))] {
             let payload = std::sync::Arc::<[u8]>::from([0x90, 0xf0, id, base, tid << 6 | 3, 0x55]);
             let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
-            let out = down.vp8_dd_payload(&payload, &header, tid == 0, false, false);
+            let out = down.vp8_dd_payload(&payload, &header, None, tid == 0, false, false);
             assert_eq!(out.map(|bytes| bytes[2]), expected);
         }
         // NewVP8FromOther + SetLast starts a fresh translation on ID 13.
@@ -1951,12 +1960,29 @@ mod tests {
     }
 
     #[test]
+    fn vp8_dd_overrides_wire_tid_without_changing_sync_or_key_index() {
+        let mut down = video(Instant::now());
+        let mut send = |raw: &[u8], tid| {
+            let header = str0m::rtp::Vp8Descriptor::parse(raw).unwrap();
+            down.vp8_dd_payload(&raw.into(), &header, Some(tid), true, false, false)
+                .unwrap()
+        };
+        // The incoming TID is zero. Preserve Y and KEYIDX while forwarding T2.
+        let numbered = send(&[0x90, 0xb0, 7, 0x25, 0x55], 2);
+        assert_eq!(&*numbered, &[0x90, 0xb0, 7, 0xa5, 0x55]);
+        // A continuation can omit all counters and still carry a T field.
+        let plain = send(&[0x80, 0x20, 0x80, 0x55], 1);
+        assert_eq!(&*plain, &[0x80, 0x20, 0x40, 0x55]);
+        assert_eq!(&*send(&[0x10, 0x55], 2), &[0x10, 0x55]);
+    }
+
+    #[test]
     fn vp8_dd_late_packet_must_match_the_extended_missing_picture() {
         let mut d = video(Instant::now());
         let send = |d: &mut DownTrack, id: u8, gap, late| {
             let bytes = std::sync::Arc::<[u8]>::from([0x90, 0x80, id, 0x55]);
             let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
-            d.vp8_dd_payload(&bytes, &header, true, gap, late)
+            d.vp8_dd_payload(&bytes, &header, None, true, gap, late)
         };
         send(&mut d, 10, false, false).unwrap();
         send(&mut d, 12, true, false).unwrap();
@@ -1975,7 +2001,7 @@ mod tests {
             let payload = std::sync::Arc::<[u8]>::from([0x90, flags, 0xff, 0x55]);
             let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
             let sent = down
-                .vp8_dd_payload(&payload, &header, true, false, false)
+                .vp8_dd_payload(&payload, &header, None, true, false, false)
                 .unwrap();
             assert_eq!(&*sent, &[0x90, flags, expected, 0x55]);
             let blank = down.vp8_blank_frame(true);
@@ -1995,7 +2021,7 @@ mod tests {
                     [0x10, 0x55].into()
                 };
                 let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
-                down.vp8_dd_payload(&payload, &header, true, false, false)
+                down.vp8_dd_payload(&payload, &header, None, true, false, false)
                     .unwrap();
             }
             let blank = down.vp8_blank_frame(true);
@@ -2045,7 +2071,7 @@ mod tests {
                 let bytes = wire(input);
                 let header = str0m::rtp::Vp8Descriptor::parse(&bytes).unwrap();
                 assert_eq!(
-                    packets.vp8_dd_payload(&bytes, &header, true, false, false),
+                    packets.vp8_dd_payload(&bytes, &header, None, true, false, false),
                     Some(wire(expected))
                 );
             }
@@ -2057,7 +2083,7 @@ mod tests {
         let mut down = video(Instant::now());
         let send = |d: &mut DownTrack, bytes: &[u8]| {
             let header = str0m::rtp::Vp8Descriptor::parse(bytes).unwrap();
-            d.vp8_dd_payload(&bytes.into(), &header, true, false, false).unwrap()
+            d.vp8_dd_payload(&bytes.into(), &header, None, true, false, false).unwrap()
         };
         let first = [0x90, 0xf0, 7, 254, 0x3e, 0x55];
         assert_eq!(&*send(&mut down, &first), &first);
@@ -2075,7 +2101,7 @@ mod tests {
         let send = |d: &mut DownTrack, id: u8, base: u8, key: u8, admit, gap, late| {
             let payload = std::sync::Arc::<[u8]>::from([0x90, 0xf0, id, base, 0xa0 | key, 0x55]);
             let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
-            d.vp8_dd_payload(&payload, &header, admit, gap, late)
+            d.vp8_dd_payload(&payload, &header, None, admit, gap, late)
         };
         let first = send(&mut down, 126, 255, 31, true, false, false).unwrap();
         assert_eq!(&*first, &[0x90, 0xf0, 126, 255, 0xbf, 0x55]);
