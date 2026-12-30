@@ -168,6 +168,9 @@ pub struct MediaEgressStats {
     pub loss: Option<f32>,
     /// Primary loss after reported RTX repairs, when both streams have deltas.
     pub repaired_loss: Option<f32>,
+    /// Unique delivered repairs in this stats period. The primary report
+    /// covering the same media may arrive in a different period.
+    pub delivered_repairs: u64,
     /// Timestamp when this event was generated
     pub timestamp: Instant,
     /// Stats provided by the remote peer via ReceiverReports

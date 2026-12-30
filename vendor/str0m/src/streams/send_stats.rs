@@ -146,6 +146,7 @@ impl StreamTxStats {
                 nacks: self.nacks,
                 rtt: self.rtt,
                 loss,
+                delivered_repairs: self.repairs.repairs.saturating_sub(self.repairs.repair_loss),
                 repaired_loss: self.repairs.finish(),
                 timestamp: now,
                 remote: self

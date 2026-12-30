@@ -42,31 +42,54 @@ pub(crate) struct SenderFeedback {
     streaming_since: Option<Instant>,
     last_report: Option<Instant>,
     sent: bool,
-    reported_packets: u64,
-    lost: f64,
+    // Extended highest sequence number and signed 24-bit cumulative loss.
+    baseline: Option<(u32, u32)>,
+    latest: Option<(u32, u32)>,
+    repairs: u64,
 }
 
 impl SenderFeedback {
-    pub(crate) fn observe(&mut self, packets: u64, loss: Option<f32>, report: Option<Instant>) {
+    pub(crate) fn observe(
+        &mut self,
+        packets: u64,
+        report: Option<(Instant, u32, u32)>,
+        delivered_repairs: u64,
+    ) {
         self.sent |= packets > 0;
-        self.last_report = report;
-        if let Some(loss) = loss {
-            self.reported_packets += packets;
-            self.lost += f64::from(loss.clamp(0.0, 1.0)) * packets as f64;
+        self.repairs = self.repairs.saturating_add(delivered_repairs);
+        let Some((at, sequence, lost)) = report else { return };
+        if self.last_report.is_some_and(|last| at <= last)
+            || self.latest.is_some_and(|(prev, _)| sequence.wrapping_sub(prev) > i32::MAX as u32)
+        {
+            return;
         }
+        self.last_report = Some(at);
+        self.baseline.get_or_insert((sequence, lost));
+        self.latest = Some((sequence, lost));
     }
 
     pub(crate) fn update(&mut self, scorer: &mut Scorer, now: Instant) -> f64 {
-        let packets = std::mem::take(&mut self.reported_packets);
-        let lost = std::mem::take(&mut self.lost);
+        let previous = self.baseline;
+        self.baseline = self.latest;
+        let repairs = std::mem::take(&mut self.repairs);
         if !std::mem::take(&mut self.sent) {
             self.streaming_since = None;
             return scorer.score();
         }
         let started = *self.streaming_since.get_or_insert(now);
         let marker = self.last_report.unwrap_or(started).max(started);
-        if packets > 0 && self.last_report.is_some_and(|at| at >= started) {
-            scorer.add_sample(packets, Some((lost / packets as f64) as f32), now);
+        // Go RTPStatsSender uses the receiver's sequence span, never the
+        // traffic sent during the poll that happened to collect the report.
+        if let (Some((base, old_loss)), Some((end, new_loss))) = (previous, self.latest)
+            && self.last_report.is_some_and(|at| at >= started)
+            && let packets @ 1..=65536 = end.wrapping_sub(base)
+        {
+            // Late arrivals can reduce cumulative loss. Clamp once per scoring
+            // window so they also cancel losses from earlier polls.
+            let change = new_loss.wrapping_sub(old_loss) & 0xff_ffff;
+            let lost = if change >= 0x80_0000 { 0 } else { change.min(packets) };
+            let net = u64::from(lost).saturating_sub(repairs);
+            scorer.add_sample(u64::from(packets), Some(net as f32 / packets as f32), now);
         } else if now.saturating_duration_since(marker) > Duration::from_secs(30) {
             // Go updateScoreWithAggregate(nil) scores an empty window with
             // no sender-report timestamp, producing POOR rather than LOST.
@@ -336,27 +359,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sender_feedback_uses_the_reported_sequence_span() {
+        let start = Instant::now();
+        for (lost, repairs, expected) in [(45, 0, 64.0), (0, 0, 100.0), (45, 5, 68.0)] {
+            let mut scorer = Scorer::started("video/VP8", start);
+            let mut feedback = SenderFeedback::default();
+            let base = u32::MAX - 500;
+            feedback.observe(100, Some((start, base, 0)), 0);
+            feedback.update(&mut scorer, start);
+            // Receiver spans 900 then 100, local sends 10 then 990.
+            let at = |s| start + Duration::from_secs(s);
+            feedback.observe(10, Some((at(2), base.wrapping_add(900), 45)), 0);
+            feedback.observe(990, None, repairs);
+            feedback.observe(0, Some((at(4), base.wrapping_add(1000), lost)), 0);
+            let score = feedback.update(&mut scorer, start + QUALITY_WINDOW);
+            assert!((score - expected).abs() < 0.001, "{score}");
+        }
+    }
+
+    #[test]
     fn sender_feedback_distinguishes_idle_from_unreported_media() {
         let start = Instant::now();
         let mut scorer = Scorer::started("video/VP8", start);
         let mut feedback = SenderFeedback::default();
-        let mut tick = |seconds, packets, loss, report: Option<u64>| {
+        let mut tick = |seconds, packets, sequence, report: Option<u64>| {
             let at = start + Duration::from_secs(seconds);
-            let rr = report.map(|s| start + Duration::from_secs(s));
-            feedback.observe(packets, loss, rr);
+            let rr = report.map(|s| (start + Duration::from_secs(s), sequence, 0));
+            feedback.observe(packets, rr, 0);
             feedback.update(&mut scorer, at)
         };
-        assert_eq!(tick(5, 0, None, None), MAX_SCORE);
-        assert_eq!(tick(10, 50, None, None), MAX_SCORE);
-        assert_eq!(tick(40, 50, None, None), MAX_SCORE);
-        assert_eq!(tick(45, 50, None, None), POOR_SCORE);
-        assert_eq!(tick(50, 0, None, None), POOR_SCORE);
-        assert_eq!(tick(55, 50, Some(0.0), Some(54)), POOR_SCORE);
-        let recovered = tick(60, 50, Some(0.0), Some(59));
+        assert_eq!(tick(5, 0, 0, None), MAX_SCORE);
+        assert_eq!(tick(10, 50, 0, None), MAX_SCORE);
+        assert_eq!(tick(40, 50, 0, None), MAX_SCORE);
+        assert_eq!(tick(45, 50, 0, None), POOR_SCORE);
+        assert_eq!(tick(50, 0, 0, None), POOR_SCORE);
+        assert_eq!(tick(55, 50, 100, Some(54)), POOR_SCORE);
+        let recovered = tick(60, 50, 150, Some(59));
         assert!(recovered > POOR_SCORE);
-        assert_eq!(tick(65, 50, None, Some(64)), recovered);
-        assert_eq!(tick(94, 50, None, Some(64)), recovered);
-        assert_eq!(tick(95, 50, None, Some(64)), POOR_SCORE);
+        assert_eq!(tick(65, 50, 150, Some(64)), recovered);
+        assert_eq!(tick(94, 50, 150, Some(64)), recovered);
+        assert_eq!(tick(95, 50, 150, Some(64)), POOR_SCORE);
     }
 
     #[test]
