@@ -408,3 +408,26 @@ fn explicit_media_self_subscription_obeys_publisher_permissions() {
     );
     assert!(revoked(&r.take_effects(), &publisher.sid, &track));
 }
+
+#[test]
+fn explicit_media_self_subscription_reports_bind_timeout() {
+    let (mut r, at) = room();
+    let (publisher, track) = publisher_with_audio(&mut r, at);
+    request_media(&mut r, &publisher, &track, at);
+    r.handle_media_event(
+        MediaEvent::SubscriptionPrepared {
+            subscriber: publisher.sid.clone(),
+            track_sid: track.clone(),
+        },
+        at,
+    );
+    r.take_effects();
+    for (seconds, expected) in [(15, false), (16, true)] {
+        r.supervise_errors(at + Duration::from_secs(seconds));
+        let effects = r.take_effects();
+        let notified = signals_to(&effects, &publisher.sid).iter().any(|event| {
+            matches!(event, SignalEvent::SubscriptionResponse { track_sid, .. } if track_sid == &track)
+        });
+        assert_eq!(notified, expected);
+    }
+}

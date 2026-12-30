@@ -188,20 +188,16 @@ impl Room {
             let Some(sub) = p.subscriptions.get(track) else {
                 continue;
             };
-            // A historical media failure is not the current retry cause after
-            // unpublication or authorization changes. Fixed Go reconcile resolves
-            // track/permission again before classifying a subscription failure.
+            // Explicit subscriptions can target the subscriber's own publication.
+            // Recorder exemption bypasses only the publisher's permission check.
             let eligible = p.info.permission.can_subscribe
-                // Go re-resolves through the same exempt-aware resolver before it
-                // classifies a subscription failure, so a recorder stays eligible.
-                && (p.is_recorder()
-                    || self.track_owner.get(track).is_some_and(|owner| {
-                        owner != sid
-                            && self.participants.get(owner).is_some_and(|publisher| {
-                                publisher.published(track).is_some()
-                                    && publisher.allows_subscriber(track, sid, &p.info.identity)
-                            })
-                    }));
+                && self.track_owner.get(track).is_some_and(|owner| {
+                    self.participants.get(owner).is_some_and(|publisher| {
+                        publisher.published(track).is_some()
+                            && (p.is_recorder()
+                                || publisher.allows_subscriber(track, sid, &p.info.identity))
+                    })
+                });
             if !eligible {
                 watch.failed = None;
                 watch.notified_at = None;
