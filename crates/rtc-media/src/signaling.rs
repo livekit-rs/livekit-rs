@@ -2020,6 +2020,11 @@ impl MediaEngine {
         let sdp = sdp_munge::map_sections(&offer_text, |mid_str, sec| {
             let mid = Mid::from(mid_str?);
             let d = downs.get(*down_by_mid.get(&(tid, mid))?)?;
+            if !matches!(sdp_munge::section_direction(sec), Some("sendonly" | "sendrecv")) {
+                return None;
+            }
+            let identity = sdp_munge::rewrite_msid(sec, &d.spec.stream_id, d.spec.track_sid.as_str());
+            let sec = identity.as_str();
             if d.is_video() && protect_video {
                 let mut previous = t
                     .fec_send_offers
@@ -2045,7 +2050,7 @@ impl MediaEngine {
                 }
             }
             let stereo = !d.is_video() && d.sender_stereo;
-            stereo.then(|| sdp_munge::add_opus_sprop_stereo(sec))
+            Some(if stereo { sdp_munge::add_opus_sprop_stereo(sec) } else { identity })
         });
         for (mid, decl) in fec_declared {
             if t.fec_send_offers.get(&mid).is_some_and(|old| *old != decl) {

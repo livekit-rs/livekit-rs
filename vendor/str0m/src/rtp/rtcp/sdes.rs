@@ -46,6 +46,8 @@ pub enum SdesType {
     RtpStreamId = 12,
     /// Repaired rtp stream ID.
     RepairedRtpStreamId = 13,
+    /// Media identification (MID).
+    Mid = 15,
     /// Who knows
     Unknown,
 }
@@ -152,6 +154,7 @@ impl From<u8> for SdesType {
             8 => PRIV,
             12 => RtpStreamId,
             13 => RepairedRtpStreamId,
+            15 => Mid,
             _ => Unknown,
         }
     }

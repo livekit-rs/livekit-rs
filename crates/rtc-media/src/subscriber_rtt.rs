@@ -19,6 +19,7 @@ impl MediaEngine {
         let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
             return;
         };
+        stream.bind_subscription_sdes(&d.spec.stream_id);
         d.reset_report_source(Some(stream.reset_receiver_report_source()));
         // StreamAllocator.AddTrack installs its feedback listener on video only.
         if d.is_video() {

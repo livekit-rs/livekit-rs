@@ -595,9 +595,12 @@ fn has_key(params: &str, key: &str) -> bool {
 }
 
 /// Rewrite the identity of a send section: `a=msid:<stream> <track>` (inserted after
-/// the direction attribute when absent) and every `a=ssrc:<n> msid:` line.
+/// the direction attribute when absent) and Pion WithMediaSource fields for
+/// primary and RTX. FlexFEC copies the primary source after this rewrite.
 pub(crate) fn rewrite_msid(section: &str, stream_id: &str, track_id: &str) -> String {
     let msid = format!("{stream_id} {track_id}");
+    let nl = eol(section);
+    let mut sources = Vec::new();
     let mut had_msid = false;
     let out = map_lines(section, |l| {
         if l.starts_with("a=msid:") {
@@ -606,16 +609,22 @@ pub(crate) fn rewrite_msid(section: &str, stream_id: &str, track_id: &str) -> St
         }
         if let Some(v) = l.strip_prefix("a=ssrc:")
             && let Some((ssrc, rest)) = v.split_once(' ')
-            && rest.starts_with("msid:")
+            && matches!(rest.split(':').next().unwrap_or_default(), "cname" | "msid" | "mslabel" | "label")
+            && let Ok(id) = ssrc.parse::<u32>()
         {
-            return Some(format!("a=ssrc:{ssrc} msid:{msid}"));
+            if sources.contains(&id) {
+                return None;
+            }
+            sources.push(id);
+            return Some(format!(
+                "a=ssrc:{id} cname:{stream_id}{nl}a=ssrc:{id} msid:{msid}{nl}a=ssrc:{id} mslabel:{stream_id}{nl}a=ssrc:{id} label:{track_id}"
+            ));
         }
         Some(l.to_string())
     });
     if had_msid {
         return out;
     }
-    let nl = eol(section);
     let mut inserted = false;
     let mut res = String::with_capacity(out.len() + msid.len() + 10);
     for line in out.split_inclusive('\n') {
@@ -870,7 +879,9 @@ a=ssrc-group:FID 1234 5678\r\n";
         });
         assert!(out.contains("a=msid:PA_a|TR_b TR_b\r\n"));
         assert!(out.contains("a=ssrc:1234 msid:PA_a|TR_b TR_b\r\n"));
-        assert!(out.contains("a=ssrc:1234 cname:foo\r\n"));
+        assert!(out.contains("a=ssrc:1234 cname:PA_a|TR_b\r\n"));
+        assert!(out.contains("a=ssrc:1234 mslabel:PA_a|TR_b\r\n"));
+        assert!(out.contains("a=ssrc:1234 label:TR_b\r\n"));
         assert!(!out.contains("rnd1"));
         // audio section untouched
         assert!(out.contains("a=msid:x y\r\n"));

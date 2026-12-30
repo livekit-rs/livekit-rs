@@ -69,6 +69,25 @@ fn payload_at(raw: &[u8]) -> usize {
         .consumed
 }
 
+fn assert_sender_identity(section: &str) {
+    let (stream, track) = section.lines()
+        .find_map(|line| line.strip_prefix("a=msid:"))
+        .unwrap().split_once(' ').unwrap();
+    let sources = crate::sdp_munge::section_ssrcs(section);
+    assert!(sources.len() >= 2);
+    for id in sources {
+        for field in [
+            format!("cname:{stream}"),
+            format!("msid:{stream} {track}"),
+            format!("mslabel:{stream}"),
+            format!("label:{track}"),
+        ] {
+            let expected = format!("a=ssrc:{id} {field}");
+            assert_eq!(section.lines().filter(|line| *line == expected).count(), 1, "{expected}");
+        }
+    }
+}
+
 /// Answer a subscriber offer the way a WebRTC client that accepted the offered repair codec does.
 /// str0m has no flexfec-03 codec slot, so it drops the type from its own answer; the payload type
 /// goes back onto the m-line with its `a=rtpmap:` line, which is what
@@ -91,6 +110,7 @@ fn answer_with_fec_mapping(
         unreachable!()
     };
     engine.events.extend(events);
+    assert_sender_identity(&answer_section(&sdp, *mid).unwrap());
     let answer = client
         .sdp_api()
         .accept_offer(str0m::change::SdpOffer::from_sdp_string(&sdp).unwrap())
@@ -1244,6 +1264,7 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
     let section =
         answer_section(&answer, down_mid).expect("the answer keeps the subscribed section");
 
+    assert_sender_identity(&section);
     let vp8 = section
         .lines()
         .find_map(|line| {

@@ -160,6 +160,7 @@ pub struct StreamTx {
 
     /// Set on first handle_timeout.
     cname: Option<String>,
+    subscription_sdes: bool,
 
     /// The last main payload clock rate that was sent.
     clock_rate: Option<Frequency>,
@@ -489,6 +490,7 @@ impl StreamTx {
             midrid,
             kind: None,
             cname: None,
+            subscription_sdes: false,
             clock_rate: None,
             seq_no: SeqNo::default(),
             seq_no_rtx: Self::initial_downtrack_sequence(),
@@ -2118,14 +2120,23 @@ impl StreamTx {
         }
     }
 
+    /// Match LiveKit DownTrack.CreateSourceDescriptionChunks for a bound sender.
+    pub fn bind_subscription_sdes(&mut self, stream_id: &str) {
+        self.subscription_sdes = true;
+        // Each SDES item has an octet length. Never wrap an oversized name.
+        self.cname = (stream_id.len() <= u8::MAX as usize).then(|| stream_id.to_owned());
+    }
+
     fn create_sdes(&self) -> Option<Descriptions> {
-        // CNAME is set on first handle_timeout. No SDES before that.
         let cname = self.cname.as_ref()?;
         let mut s = Sdes {
             ssrc: self.ssrc,
             values: ReportList::new(),
         };
         s.values.push((SdesType::CNAME, cname.to_string()));
+        if self.subscription_sdes {
+            s.values.push((SdesType::Mid, self.mid().to_string()));
+        }
 
         let mut d = Descriptions {
             reports: Box::new(ReportList::new()),
@@ -2380,7 +2391,9 @@ impl StreamTx {
     fn on_first_timeout(&mut self, media: &Media, config: &CodecConfig) {
         // Always set on first timeout.
         self.kind = Some(media.kind());
-        self.cname = Some(media.cname().to_string());
+        if !self.subscription_sdes {
+            self.cname = Some(media.cname().to_string());
+        }
 
         // Set on first timeout, if not set already by configuration.
         if self.unpaced.is_none() {
@@ -2451,6 +2464,9 @@ impl StreamTx {
 
     /// Release the previous downtrack while preserving RTP sequence and SRTP state.
     pub fn retire_subscription(&mut self) {
+        if self.subscription_sdes {
+            self.cname = None;
+        }
         self.send_queue.retire_subscription();
         self.reset_receiver_report_source();
         self.flush_receiver_restart_history();
@@ -3981,6 +3997,17 @@ mod test {
             assert_eq!(matches!(feedback.front(), Some(Rtcp::SenderReport(_))), send, "{ms}");
             assert_eq!(stream.last_sender_report, at + elapsed);
         }
+    }
+
+    #[test]
+    fn bound_sender_sdes_uses_livekit_stream_and_mid_until_retirement() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("7"), None), false, 1200);
+        stream.bind_subscription_sdes("PA_a|TR_b");
+        let ds = stream.create_sdes().unwrap();
+        assert_eq!(ds.reports[0].values[0], (SdesType::CNAME, "PA_a|TR_b".into()));
+        assert_eq!(ds.reports[0].values[1], (SdesType::from(15), "7".into()));
+        stream.retire_subscription();
+        assert!(stream.create_sdes().is_none());
     }
 
     #[test]
