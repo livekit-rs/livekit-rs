@@ -648,6 +648,11 @@ impl MediaEngine {
         }
         rtc.set_ice_selected_receive_timeout(Some(Duration::from_secs(15)));
         rtc.set_video_packet_events(true);
+        rtc.set_vp9_admission(Some(|header, payload| {
+            // With a dependency descriptor the frame data may be opaque.
+            header.ext_vals.user_values.get::<crate::av1::RawDescriptor>().is_some()
+                || crate::dd_fallback::vp9(payload).is_some()
+        }));
         rtc.set_livekit_red_recovery(true);
         // VP8 and H.26x need original packet sizes even for incomplete frames.
         rtc.set_all_video_packet_events(

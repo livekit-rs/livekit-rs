@@ -1544,6 +1544,12 @@ impl Rtc {
         self.session.video_packet_events = enabled;
     }
 
+    /// Check non-padding VP9 packets before SFU activity tracking, including FEC repairs.
+    /// With no callback all VP9 packets are admitted.
+    pub fn set_vp9_admission(&mut self, admit: Option<fn(&crate::rtp::RtpHeader, &[u8]) -> bool>) {
+        self.session.vp9_admission = admit;
+    }
+
     /// Declare a LiveKit upstream FlexFEC-03 repair flow: the repair SSRC, the media SSRC it
     /// protects and the payload type the publisher sends repairs with. Go records the same pair
     /// on the buffer factory from the offer's `a=ssrc-group:FEC-FR` lines

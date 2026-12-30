@@ -23,6 +23,7 @@ enum ReportProfile {
     AssembledVp8,
     InvalidHevc,
     InvalidVp8,
+    InvalidVp9(u8),
     H26x { codec: Codec, complete: bool },
     MissingDd,
     MissingAv1Dd,
@@ -42,10 +43,10 @@ fn report_after(
     let layered = profile == ReportProfile::LayeredVp9;
     let invalid_hevc = profile == ReportProfile::InvalidHevc;
     let invalid_vp8 = profile == ReportProfile::InvalidVp8;
-    let invalid = invalid_hevc || invalid_vp8;
+    let invalid = invalid_hevc || invalid_vp8 || matches!(profile, ReportProfile::InvalidVp9(_));
     let h26x = invalid_hevc || matches!(profile, ReportProfile::H26x { .. });
     let unassembled = matches!(profile, ReportProfile::H26x { complete: false, .. }) || matches!(profile, ReportProfile::UnassembledVp9 | ReportProfile::PartialVp9Key | ReportProfile::UnassembledVp8);
-    let assembled = invalid_vp8 || h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
+    let assembled = invalid || h26x || unassembled || matches!(profile, ReportProfile::AssembledVp9 | ReportProfile::AssembledVp8);
     let late_av1 = profile == ReportProfile::LateAv1Dd;
     let missing_av1 = late_av1 || profile == ReportProfile::MissingAv1Dd;
     let missing_dd = missing_av1 || profile == ReportProfile::MissingDd;
@@ -380,6 +381,10 @@ fn report_after(
                     _ => vec![0x04],
                 };
                 end_payload.resize(90, 0);
+                if let ReportProfile::InvalidVp9(layer) = profile {
+                    start_payload[..4].copy_from_slice(&[0x28, layer, 0, 1]);
+                    end_payload[..4].copy_from_slice(&[0x24, layer, 0, 1]);
+                }
                 if invalid_vp8 {
                     // TL0PICIDX without TID is rejected by codec.VP8.Unmarshal.
                     start_payload[..3].copy_from_slice(&[0x90, 0x40, 0]);
@@ -1034,4 +1039,17 @@ fn invalid_vp8_descriptor_cannot_activate_a_polled_tracker() {
         report_after(engine, TrackSource::Camera, now, ReportProfile::InvalidVp8),
         [None; 3],
     );
+}
+
+#[test]
+fn out_of_range_vp9_layers_cannot_activate_a_polled_tracker() {
+    for layer in [0x80, 0x06] { // T4 or S3
+        let now = Instant::now();
+        let mut engine = engine(now);
+        engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)); 3];
+        assert_eq!(
+            report_after(engine, TrackSource::Camera, now, ReportProfile::InvalidVp9(layer)),
+            [None; 3],
+        );
+    }
 }
