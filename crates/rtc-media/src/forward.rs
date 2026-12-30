@@ -103,6 +103,7 @@ enum LayerChange {
     AwaitSample,
     Optimal,
     Resume,
+    Upgrade(allocator::LayerGrant),
     Lower(allocator::LayerGrant),
 }
 
@@ -2431,7 +2432,7 @@ impl MediaEngine {
                 if grant.above(current) {
                     list.insert(di, LayerChange::Lower(current));
                 } else if current.above(grant) {
-                    changes = None;
+                    list.insert(di, LayerChange::Upgrade(current));
                 }
             }
         }
@@ -3305,7 +3306,11 @@ impl MediaEngine {
             && let Some(budget) = t.recovery_capacity()
         {
             for (index, di) in video.iter().enumerate() {
-                if matches!(changes.get(di), Some(LayerChange::Resume)) && !fixed_grants[index].valid() {
+                if let Some(&LayerChange::Upgrade(target)) = changes.get(di) {
+                    allocator::cooperative_upgrade(
+                        &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause, target,
+                    );
+                } else if matches!(changes.get(di), Some(LayerChange::Resume)) && !fixed_grants[index].valid() {
                     allocator::cooperative_resume(
                         &tracks, &mut fixed_grants, index, budget, t.spec.allow_pause,
                     );
@@ -3314,9 +3319,10 @@ impl MediaEngine {
         }
         // A dry donor returns its reservation but keeps the locked layer
         // for opportunistic forwarding when the source starts sending again.
-        if matches!(pass, AllocationPass::Cooperative(_)) {
+        if let AllocationPass::Cooperative(changes) = pass {
             for (index, (&di, grant)) in video.iter().zip(&mut fixed_grants).enumerate() {
-                if grant.valid() {
+                // An unaffordable upgrade is a bandwidth pause, not a dry donor.
+                if grant.valid() || matches!(changes.get(&di), Some(LayerChange::Upgrade(_))) {
                     continue;
                 }
                 let Some(d) = downs.get(di) else { continue };

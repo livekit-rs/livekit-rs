@@ -721,7 +721,27 @@ pub(crate) fn cooperative_resume(
     let Some(base) = next_boost_layer(&track.bitrates, LayerGrant::PAUSED, cap) else {
         return;
     };
-    let spare = capacity.saturating_sub(AllocationPlan::video_cost(tracks, grants));
+    cooperative_upgrade(tracks, grants, index, capacity, allow_pause, base);
+}
+
+/// A pending downgrade can lose its target sample while the higher
+/// layer is still locked. Go allocateTrack prices the replacement without
+/// this track, then asks donors only for the incremental cost.
+pub(crate) fn cooperative_upgrade(
+    tracks: &[AllocTrack],
+    grants: &mut [LayerGrant],
+    index: usize,
+    capacity: u64,
+    allow_pause: bool,
+    target: LayerGrant,
+) {
+    let from = grants[index];
+    let previous = tracks[index].cost(from);
+    let track = tracks[index].for_recovery();
+    let cap = track.cap();
+    let required = track.cost(target).saturating_sub(previous);
+    let peers_cost = AllocationPlan::video_cost(tracks, grants).saturating_sub(previous);
+    let spare = capacity.saturating_sub(peers_cost);
     if spare > 0 {
         // ProvisionalAllocate credits the previous provisional layer at each step.
         let mut best = LayerGrant::PAUSED;
@@ -743,7 +763,9 @@ pub(crate) fn cooperative_resume(
             }
         }
         if best.valid() {
-            grants[index] = best;
+            if best.above(from) {
+                grants[index] = best;
+            }
             return;
         }
     }
@@ -757,26 +779,28 @@ pub(crate) fn cooperative_resume(
                 .total_cmp(&recovery_distance(&tracks[b], grants[b]))
         })
     });
-    // Go asks donors for the full transition delta. An incomplete set of
-    // offers must never degrade a peer, even when pausing is disabled.
+    // Commit donor changes together only when they cover the delta.
     let mut offers = Vec::new();
     let mut acquired = 0_u64;
     for i in peers {
         if let Some((layer, saving)) = weighted_offer(&tracks[i], grants[i]) {
             offers.push((i, layer));
             acquired = acquired.saturating_add(saving);
-            if acquired >= track.cost(base) {
-                for (peer, grant) in offers {
-                    grants[peer] = grant;
-                }
-                grants[index] = base;
-                return;
+            if acquired >= required {
+                break;
             }
         }
     }
-    if !allow_pause {
-        grants[index] = base;
+    if acquired >= required {
+        for (peer, grant) in offers {
+            grants[peer] = grant;
+        }
     }
+    grants[index] = if !allow_pause || acquired >= required {
+        target
+    } else {
+        LayerGrant::PAUSED
+    };
 }
 
 #[cfg(test)]
@@ -1155,6 +1179,24 @@ mod tests {
         assert!(probe_with_state(&tracks, &plan, stable, |_, _| true).is_none());
         catch_up_with_state(&tracks, &mut grants, 800, stable);
         assert_eq!(grants, [low]);
+    }
+
+    #[test]
+    fn cooperative_upgrade_credits_old_target_and_only_borrows_the_delta() {
+        let low = LayerGrant { spatial: 0, temporal: 0 };
+        let high = LayerGrant { spatial: 1, temporal: 0 };
+        let mut receiver = track(PRIORITY_DEFAULT, 1, [0, 500, 0]);
+        receiver.bitrates = [[0; 4], [500, 0, 0, 0], [0; 4]];
+        receiver.recovery = recovery_target(receiver.cap(), Some(0), &receiver.bitrates, [false, true, false]);
+        receiver.price_allocation(Some((low, 300)));
+        let mut donor = track(PRIORITY_DEFAULT, 1, [200, 400, 0]);
+        donor.bitrates = [[200; 4], [400; 4], [0; 4]];
+        let tracks = [receiver, donor];
+        for (capacity, expected) in [(900, high), (700, low)] {
+            let mut grants = [low, high];
+            cooperative_upgrade(&tracks, &mut grants, 0, capacity, true, high);
+            assert_eq!(grants, [high, expected]);
+        }
     }
 
     #[test]
