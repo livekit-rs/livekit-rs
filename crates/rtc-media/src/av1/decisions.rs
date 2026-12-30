@@ -27,13 +27,7 @@ impl Decisions {
         if self.base.is_none() {
             return u64::from(raw);
         }
-        let mut value = (self.last & !65535) | u64::from(raw);
-        if value + 32768 < self.last {
-            value += 65536;
-        } else if value > self.last + 32768 && value >= 65536 {
-            value -= 65536;
-        }
-        value
+        super::packet_receiver::extend(raw, self.last, false).0
     }
     fn slot(&self, frame: u64) -> usize {
         ((frame - self.base.unwrap()) % 256) as usize

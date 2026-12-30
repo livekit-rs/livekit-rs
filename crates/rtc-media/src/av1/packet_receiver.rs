@@ -31,18 +31,19 @@ pub(crate) struct Receiver {
     generation: u64,
     integrity: Integrity,
 }
-pub(super) fn extend(raw: u16, highest: Option<u64>) -> u64 {
-    let Some(last) = highest else {
-        return u64::from(raw);
-    };
-    let mut frame = (last & !65535) | u64::from(raw);
-    if frame + 32768 < last {
-        frame += 65536;
-    } else if frame > last + 32768 && frame >= 65536 {
-        frame -= 65536;
+// Go WrapAround.UpdateWithOrderKnown uses the unsigned forward distance.
+// Exactly half a cycle is in order, including when the raw number decreases.
+pub(super) fn extend(raw: u16, highest: u64, restarted: bool) -> (u64, bool) {
+    let gap = raw.wrapping_sub(highest as u16);
+    if restarted || gap <= 1 << 15 {
+        return (highest + u64::from(gap), true);
     }
-    frame
+    // A packet preceding cycle zero keeps its raw value for this lookup
+    // only. It must not advance the clock used by the next packet.
+    let back = (1 << 16) - u64::from(gap);
+    (highest.checked_sub(back).unwrap_or(u64::from(raw)), false)
 }
+
 #[derive(Debug, Default)]
 pub(super) struct FrameClock {
     highest: Option<u64>,
@@ -57,11 +58,12 @@ impl FrameClock {
             now.saturating_duration_since(last) > Duration::from_secs(30)
         });
         self.last_at = clock;
-        let mut frame = extend(number, self.highest);
-        if restarted && self.highest.is_some_and(|old| frame < old) {
-            frame = frame.saturating_add(65536);
+        let (frame, in_order) = self.highest.map_or((u64::from(number), true), |last| {
+            extend(number, last, restarted)
+        });
+        if in_order {
+            self.highest = Some(frame);
         }
-        self.highest = Some(self.highest.map_or(frame, |last| last.max(frame)));
         (frame, restarted)
     }
 }
@@ -340,5 +342,29 @@ mod tests {
             vec![(0, 0)],
             "the packet is charged once for that cell"
         );
+    }
+}
+
+#[test]
+fn dd_half_cycle_and_early_reordering_follow_go_frame_order() {
+    for (first, second, third, expected) in [
+        (32769, 1, 2, [32769, 65537, 65538]),
+        (50, 65535, 51, [50, 65535, 51]),
+    ] {
+        let mut receiver = Receiver::default();
+        for (i, number) in [first, second, third].into_iter().enumerate() {
+            let [hi, lo] = u16::to_be_bytes(number);
+            let bytes = if i == 0 {
+                vec![192, hi, lo, 128, 1, 186, 32]
+            } else {
+                vec![193, hi, lo]
+            };
+            let mut values = ExtensionValues::default();
+            values.user_values.set(RawDescriptor(bytes.into()));
+            let parsed = receiver
+                .parse(&values, i as u64 + 1, Instant::now(), true)
+                .unwrap();
+            assert_eq!(parsed.frame, expected[i]);
+        }
     }
 }
