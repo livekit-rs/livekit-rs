@@ -402,6 +402,12 @@ impl Streams {
         stream
     }
 
+    pub(crate) fn release_rtx_source(&mut self, repair: Ssrc) {
+        for stream in self.streams_rx.values_mut() {
+            stream.release_rtx(repair);
+        }
+    }
+
     pub fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
         let stream = self.streams_rx.remove(&ssrc);
         let existed = stream.is_some();

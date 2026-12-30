@@ -1479,6 +1479,18 @@ fn sync_receive_sources(session: &mut Session, m: &MediaLine) {
         session.streams.update_video_nack(mid, video_nack);
     }
 
+    // FlexFEC has its own receiver. A repair SSRC may have been a
+    // primary or RTX source before this offer, even with simulcast.
+    let fec_repairs: Vec<_> = m.attrs.iter().filter_map(|attr| match attr {
+        MediaAttribute::SsrcGroup { semantics, ssrcs }
+            if semantics == "FEC-FR" && ssrcs.len() == 2 => Some(ssrcs[1]),
+        _ => None,
+    }).collect();
+    for &repair in &fec_repairs {
+        session.remove_stream_rx(repair);
+        session.streams.release_rtx_source(repair);
+    }
+
     // Only use pre-communicated SSRC if we are running without simulcast.
     // We found a bug in FF where the order of the simulcast lines does not
     // correspond to the order of the simulcast declarations. In this case
@@ -1487,7 +1499,8 @@ fn sync_receive_sources(session: &mut Session, m: &MediaLine) {
         return;
     }
 
-    let infos = m.ssrc_info();
+    let mut infos = m.ssrc_info();
+    infos.retain(|info| !fec_repairs.contains(&info.ssrc));
     let main = infos.iter().filter(|i| i.repairs.is_none());
 
     for i in main {
@@ -2311,6 +2324,40 @@ mod test {
             mid_screen,
             "New screen-share should be at position 3"
         );
+    }
+
+    #[test]
+    fn fec_repair_ssrc_excludes_primary_and_rtx_routes() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut local = Rtc::new(now);
+        let mut remote = Rtc::new(now);
+        let mut change = local.sdp_api();
+        let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        let base = offer.to_sdp_string().lines()
+            .filter(|line| !line.starts_with("a=ssrc"))
+            .collect::<Vec<_>>().join("\r\n");
+        let offer = |primary, repair| {
+            let sdp = format!("{base}\r\na=ssrc-group:FID {primary} {repair}\r\n\
+                a=ssrc:{primary} cname:camera\r\na=ssrc:{repair} cname:camera\r\n");
+            SdpOffer::from_sdp_string(&sdp).unwrap()
+        };
+        remote.sdp_api().accept_offer(offer(103, 201)).unwrap();
+        let streams = &mut remote.session.streams;
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 103.into()), Some((mid, 103.into())));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 201.into()), Some((mid, 103.into())));
+        let sdp = format!("{base}\r\na=ssrc-group:FID 102 202\r\n\
+            a=ssrc:102 cname:camera\r\na=ssrc:202 cname:camera\r\n\
+            a=ssrc:101 cname:camera\r\na=ssrc-group:FEC-FR 102 101\r\n\
+            a=ssrc-group:FEC-FR 103 201\r\na=ssrc:201 cname:camera\r\na=ssrc:103 cname:camera\r\n");
+        remote.sdp_api().accept_offer(SdpOffer::from_sdp_string(&sdp).unwrap()).unwrap();
+        let streams = &mut remote.session.streams;
+        for id in [101, 201] {
+            assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, id.into()), None);
+        }
+        assert!(streams.has_stream_rx(103.into()));
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, 202.into()), Some((mid, 102.into())));
     }
 
     #[test]
