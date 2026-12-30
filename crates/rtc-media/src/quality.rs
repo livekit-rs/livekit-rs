@@ -42,7 +42,7 @@ pub(crate) struct SenderFeedback {
     streaming_since: Option<Instant>,
     last_report: Option<Instant>,
     sent: bool,
-    // Extended highest sequence number and signed 24-bit cumulative loss.
+    // Report time, cumulative sequence span, signed 24-bit loss and padding.
     baseline: Option<(Instant, u32, u32, u64)>,
     latest: Option<(Instant, u32, u32, u64)>,
     repairs: u64,
@@ -64,25 +64,26 @@ impl SenderFeedback {
             return;
         }
         self.last_report = Some(at);
-        self.baseline.get_or_insert(sample);
         self.latest = Some(sample);
     }
 
     pub(crate) fn update(&mut self, scorer: &mut Scorer, now: Instant) -> f64 {
-        let previous = self.baseline;
-        self.baseline = self.latest;
-        let repairs = std::mem::take(&mut self.repairs);
         if !std::mem::take(&mut self.sent) {
             self.streaming_since = None;
             return scorer.score();
         }
         let started = *self.streaming_since.get_or_insert(now);
+        // Go only takes a sender snapshot when media is flowing. The first
+        // measured span starts at the first packet, not the first report.
+        let previous = self.baseline.unwrap_or((started, 0, 0, 0));
+        self.baseline = self.latest;
+        let repairs = std::mem::take(&mut self.repairs);
         let marker = self.last_report.unwrap_or(started).max(started);
         // Go RTPStatsSender uses the receiver's sequence span, never the
         // traffic sent during the poll that happened to collect the report.
         let mut report_duration = Duration::ZERO;
-        if let (Some((from, base, old_loss, old_pad)), Some((to, end, new_loss, new_pad))) =
-            (previous, self.latest)
+        let (from, base, old_loss, old_pad) = previous;
+        if let Some((to, end, new_loss, new_pad)) = self.latest
             && self.last_report.is_some_and(|at| at >= started)
             && let packets @ 1..=65536 = end.wrapping_sub(base)
         {
@@ -374,6 +375,19 @@ pub(crate) fn mos(score: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_feedback_first_report_after_streaming_counts_initial_loss() {
+        let start = Instant::now();
+        let mut scorer = Scorer::started("video/VP8", start);
+        let mut feedback = SenderFeedback::default();
+        feedback.observe(500, None, 0);
+        feedback.update(&mut scorer, start);
+        let end = start + QUALITY_WINDOW;
+        feedback.observe(500, Some((end, 1000, 45, 0)), 0);
+        let score = feedback.update(&mut scorer, end);
+        assert!((score - 64.0).abs() < 0.001, "{score}");
+    }
 
     #[test]
     fn sender_feedback_uses_covered_padding_and_report_time() {

@@ -140,7 +140,11 @@ impl Tracker {
             self.padding_pending.pop_first();
             self.padding_reported += 1;
         }
-        self.quality_report = Some((now, reported as u32, rr.packets_lost, self.padding_reported));
+        // Go seeds the receiver snapshot at the first media sequence minus
+        // one. Export the inclusive span so the first RR can report loss even
+        // when the sender started near a sequence rollover.
+        let covered = (reported - first).wrapping_add(1) as u32;
+        self.quality_report = Some((now, covered, rr.packets_lost, self.padding_reported));
         let Some((ntp, sent_at)) = self.marker else {
             return;
         };

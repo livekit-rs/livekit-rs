@@ -152,7 +152,7 @@ pub struct MediaEgressStats {
     pub packets: u64,
     /// Original media packets sent, excluding retransmissions.
     pub primary_packets: u64,
-    /// Accepted primary RR time, extended sequence, cumulative loss and covered padding.
+    /// Accepted primary RR time, cumulative sequence span (mod 2^32), loss and covered padding.
     pub quality_report: Option<(Instant, u32, u32, u64)>,
     /// Receipt time of the latest RTCP report for this stream, even if its
     /// sequence number did not advance enough to produce a loss fraction.
