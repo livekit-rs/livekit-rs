@@ -4607,6 +4607,8 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
     e.probe_ping(due - Duration::from_millis(1));
     assert!(e.dirty.is_empty());
     assert_eq!(probe_rate(&e), None);
+    assert_eq!(e.next_probe_deadline(), None);
+    assert_eq!(e.next_probe_wakeup(), Some(due));
     assert!(!e.allocator_ping_due(due - Duration::from_millis(1)));
     assert!(e.allocator_ping_due(due));
     e.probe_ping(due);

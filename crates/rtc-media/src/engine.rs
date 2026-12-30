@@ -1056,12 +1056,24 @@ impl MediaEngine {
         }).flatten().min()
     }
 
+    /// Go's allocator ticker also runs between clusters. A busy packet batch
+    /// must yield for a ping that can start a probe or settle a finished one.
+    pub fn next_probe_wakeup(&self) -> Option<Instant> {
+        self.next_probe_deadline()
+            .into_iter()
+            .chain(self.allocator_ping_deadlines())
+            .min()
+    }
+
+    fn allocator_ping_deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.transports.values()
+            .filter(|t| t.has_bwe && t.sends_media() && t.usable())
+            .filter_map(|t| t.allocator_ping_at)
+    }
+
     /// A burst must not delay the allocator that can settle or cancel it.
     pub fn allocator_ping_due(&self, now: Instant) -> bool {
-        self.transports.values().any(|t| {
-            t.has_bwe && t.sends_media() && t.usable()
-                && t.allocator_ping_at.is_some_and(|at| at <= now)
-        })
+        self.allocator_ping_deadlines().any(|at| at <= now)
     }
 
     /// Keep probe output moving during long inbound batches without running

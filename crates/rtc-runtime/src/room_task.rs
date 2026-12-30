@@ -676,7 +676,7 @@ impl RoomTask {
                     let mut batch = 1;
                     // Go runs Prober.run independently. A busy packet queue can
                     // span several probe ticks before the next room timeout.
-                    let mut probe_at = self.engine.next_probe_deadline();
+                    let mut probe_at = self.engine.next_probe_wakeup();
                     for _ in 0..PACKET_BATCH {
                         if let Some(at) = probe_at {
                             let now = tokio::time::Instant::now().into_std();
@@ -685,7 +685,7 @@ impl RoomTask {
                                     break;
                                 }
                                 self.engine.service_due_probes(now);
-                                probe_at = self.engine.next_probe_deadline();
+                                probe_at = self.engine.next_probe_wakeup();
                             }
                         }
                         match self.packets.try_recv() {
