@@ -344,6 +344,28 @@ fn case(codec: Codec, timing_enabled: bool, startup_missing: bool, require_origi
                     "every accepted original packet must reach authenticated receiver before next source phase; triggering missingDD alone drops"
                 );
             }
+            if !require_original && codec == Codec::Av1 && (3..=5).contains(&sent) {
+                // Without DD, Go's Null selector follows the target on each
+                // selected packet, even when no fresh keyframe is available.
+                for (_, down) in engine.downs.iter_mut() {
+                    if sent > 3 {
+                        let expected = if sent == 4 { 0 } else { 2 };
+                        let up = engine.ups.get(down.up).unwrap();
+                        let grant = crate::allocator::LayerGrant {
+                            spatial: down.current,
+                            temporal: expected,
+                        };
+                        assert_eq!(down.current_layer(up), grant);
+                        assert!(down.grant_locked(grant, up));
+                        if sent == 5 {
+                            continue;
+                        }
+                    }
+                    down.alloc_temporal_cap = if sent == 3 { 0 } else { 2 };
+                    down.subscriber_temporal_limit = 2;
+                    down.last_grant.temporal = i32::from(down.alloc_temporal_cap);
+                }
+            }
             if sent == 6 {
                 engine.handle_command(
                     MediaCommand::UnpublishTrack {

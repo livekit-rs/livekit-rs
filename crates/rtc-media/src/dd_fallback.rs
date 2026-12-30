@@ -661,6 +661,13 @@ impl MediaEngine {
                             .csrc(&packet.header.csrc[..packet.header.csrc_count])
                             .nackable(nackable),
                         );
+                        if codec == Codec::Av1 && !blank {
+                            // Go switches to Null.SelectTemporal after DD loss.
+                            // Commit the target on admitted media, never on
+                            // the missing-DD trigger or a padded sequence gap.
+                            d.commit_av1_packet_selection(d.current, max_temporal, max_temporal);
+                            changed |= before.1 != max_temporal;
+                        }
                         if info.key {
                             // Go DownTrack.WriteRTP: a forwarded keyframe packet ends
                             // the FlagStopRTXOnPLI throttle.
