@@ -4436,6 +4436,33 @@ fn data_track_batch_announces_each_new_handle() {
         .unwrap();
         assert_eq!(handle_counts(&mut room), expected);
     }
+
+    // A cancellation superseded before reconciliation must not recycle the
+    // route or consume another handle, even at the session handle limit.
+    let mut cancel = updates.clone();
+    for update in &mut cancel {
+        update.subscribe = false;
+    }
+    let track = &updates[0].track_sid;
+    let original = room.participants[&sub.sid].data_subscriptions[track].handle;
+    assert!(original.is_some());
+    room.participants.get_mut(&sub.sid).unwrap().next_data_handle = u16::MAX;
+    room.handle_request(
+        &sub.sid,
+        sub.generation,
+        SessionRequest::DataSubscription(vec![cancel[0].clone(), updates[0].clone()]),
+        now,
+    );
+    assert_eq!(room.participants[&sub.sid].data_subscriptions[track].handle, original);
+    assert!(handle_counts(&mut room).is_empty());
+
+    room.handle_request(
+        &sub.sid,
+        sub.generation,
+        SessionRequest::DataSubscription(cancel),
+        now,
+    );
+    assert_eq!(handle_counts(&mut room), vec![0, 0]);
 }
 
 #[test]

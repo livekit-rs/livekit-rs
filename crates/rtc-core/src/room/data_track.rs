@@ -282,7 +282,6 @@ impl Room {
         let Some(p) = self.participants.get_mut(sid) else {
             return;
         };
-        let mut removed = false;
         for update in updates {
             let Some(sub) = p.data_subscription_entry(update.track_sid, now) else {
                 continue;
@@ -294,15 +293,27 @@ impl Room {
             } else {
                 // Room.onUpdateDataSubscriptions clears options even when there
                 // was no route. keepForSubscribe holds the entry for one minute.
-                removed |= sub.handle.take().is_some();
                 sub.target_fps = None;
                 sub.keep_until = Some(now + std::time::Duration::from_secs(60));
             }
         }
-        self.reconcile_data_subscriptions(now);
-        if removed {
-            self.send_data_handles(sid);
+        // A later update in this batch can cancel an unsubscribe. Preserve
+        // the live route until the final desired state is known.
+        let closed = p
+            .data_subscriptions
+            .values_mut()
+            .filter(|sub| sub.keep_until.is_some())
+            .filter_map(|sub| sub.handle.take())
+            .count();
+        if closed != 0 {
+            // Go sends a snapshot per close, excluding every undesired track.
+            let handles = self.data_handles(sid);
+            for _ in 1..closed {
+                self.signal(sid, SignalEvent::DataTrackSubscriberHandles(handles.clone()));
+            }
+            self.signal(sid, SignalEvent::DataTrackSubscriberHandles(handles));
         }
+        self.reconcile_data_subscriptions(now);
     }
 
     pub(super) fn reconcile_data_subscriptions(&mut self, now: Instant) {
@@ -532,7 +543,7 @@ impl Room {
         }
     }
 
-    pub(super) fn send_data_handles(&mut self, sid: &ParticipantSid) {
+    fn data_handles(&self, sid: &ParticipantSid) -> BTreeMap<u32, DataTrackHandleInfo> {
         let mut handles = BTreeMap::new();
         if let Some(p) = self.participants.get(sid) {
             for (track, sub) in &p.data_subscriptions {
@@ -553,7 +564,11 @@ impl Room {
                 }
             }
         }
-        self.signal(sid, SignalEvent::DataTrackSubscriberHandles(handles));
+        handles
+    }
+
+    pub(super) fn send_data_handles(&mut self, sid: &ParticipantSid) {
+        self.signal(sid, SignalEvent::DataTrackSubscriberHandles(self.data_handles(sid)));
     }
 
     pub(super) fn data_track_received(&mut self, sid: &ParticipantSid, payload: &[u8]) {
