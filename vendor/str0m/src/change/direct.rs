@@ -72,6 +72,12 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.set_send_transport_cc(enabled);
     }
 
+    /// Mark TWCC as supplied by an interceptor rather than the pacer.
+    /// Keep the wire extension but do not use it to authorize RTX probes.
+    pub fn set_interceptor_twcc(&mut self, enabled: bool) {
+        self.rtc.session.interceptor_twcc = enabled;
+    }
+
     /// Limit frame assembly to negotiated primary SSRCs. An empty list
     /// enables source discovery for RID and undeclared receivers.
     pub fn set_depayload_sources(&mut self, mid: Mid, sources: &[u32]) {

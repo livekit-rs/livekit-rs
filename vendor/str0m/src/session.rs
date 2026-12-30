@@ -164,6 +164,7 @@ pub(crate) struct Session {
 
     enable_twcc_feedback: bool,
     send_transport_cc: bool,
+    pub(crate) interceptor_twcc: bool,
     pub(crate) send_abs_time: bool,
     pub(crate) twcc_send_clock: Option<fn() -> Instant>,
     pub(crate) abs_send_time_clock: Option<fn() -> Instant>,
@@ -327,6 +328,7 @@ impl Session {
             bwe_last_event: None,
             enable_twcc_feedback: false,
             send_transport_cc: true,
+            interceptor_twcc: false,
             send_abs_time: true,
             twcc_send_clock: None,
             abs_send_time_clock: None,
@@ -429,8 +431,10 @@ impl Session {
                 // timing-extension check when RTX is not negotiated. Primary
                 // padding still needs a receiver report and a safe boundary.
                 let exts = media.remote_extmap();
+                // A TWCC extension added by the interceptor after pacing
+                // is not DownTrack.WriteProbePackets' transportWideExtID.
                 let stamped = (self.send_abs_time && exts.id_of(Extension::AbsoluteSendTime).is_some())
-                    || (self.send_transport_cc
+                    || (self.send_transport_cc && !self.interceptor_twcc
                         && exts.id_of(Extension::TransportSequenceNumber).is_some());
                 if media.kind() == crate::media::MediaKind::Audio
                     || !stream.has_receiver_report(self.receiver_report_rtt_enabled)

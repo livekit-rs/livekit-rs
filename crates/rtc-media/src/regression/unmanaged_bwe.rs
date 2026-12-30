@@ -374,7 +374,7 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
                         }
                     }
                 }
-                if native {
+                if native || mode == FeedbackMode::InterceptorEstimate {
                     if tick == 2600 {
                         break;
                     }
@@ -468,6 +468,22 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
             peer.is_connected() && sent,
             "actual ICE/DTLS handshake and RTP write required"
         );
+        if mode == FeedbackMode::InterceptorEstimate && probe {
+            let packet = received.iter().find(|p| p.header.ssrc == camera_ssrc).unwrap();
+            assert!(packet.header.ext_vals.transport_cc.is_some());
+            assert_eq!(packet.header.ext_vals.abs_send_time.is_some(), offer_ast);
+            let t = engine.transports.get_mut(&tid).unwrap();
+            let mut api = t.rtc.direct_api();
+            assert!(api.stream_tx_by_mid(camera_mid, None).unwrap().rtx().is_some());
+            let at = start + Duration::from_millis(2600);
+            let burst = api.request_receiver_probe(1100, Duration::from_millis(100), at, None);
+            if offer_ast {
+                assert!(api.cancel_padding(burst.unwrap()));
+            } else {
+                assert_eq!(burst, Err(str0m::PaddingRequestError::NoSource));
+            }
+            break;
+        }
         if native && probe {
             let due = start + Duration::from_secs(5);
             let t = engine.transports.get_mut(&tid).unwrap();
@@ -737,6 +753,13 @@ fn interceptor_estimate_keeps_pacer_abs_send_time_and_pion_twcc_on_single_pc() {
 #[test]
 fn interceptor_twcc_alone_does_not_delay_paused_reset() {
     controlled_consumer_with_extensions(FeedbackMode::InterceptorEstimate, false, false);
+}
+
+#[test]
+fn interceptor_rtx_probe_requires_a_pacer_stamp_after_rr() {
+    for ast in [true, false] {
+        controlled_consumer_with_extensions(FeedbackMode::InterceptorEstimate, true, ast);
+    }
 }
 
 #[test]

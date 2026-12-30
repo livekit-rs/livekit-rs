@@ -681,6 +681,7 @@ impl MediaEngine {
             // Native SendSideBWE stamps only TWCC, even on a single PC offering both.
             api.set_send_abs_time(mode != FeedbackMode::NativeSendSide);
             api.set_send_transport_cc(mode != FeedbackMode::ReceiverEstimate);
+            api.set_interceptor_twcc(mode == FeedbackMode::InterceptorEstimate);
             api.set_remote_feedback_meter(true);
             if mode == FeedbackMode::ReceiverEstimate {
                 // A queued datagram's arrival time is not the outgoing send time.
