@@ -18,10 +18,44 @@ where
     Input: Stream<Token = char>,
     Input::Error: ParseError<Input::Token, Input::Range, Input::Position>,
 {
-    (session_parser(), many::<Vec<_>, _, _>(media_parser())).map(|(session, media)| Sdp {
-        session,
-        media_lines: media,
-    })
+    (session_parser(), many::<Vec<_>, _, _>(media_parser())).and_then(
+        |(session, mut media_lines)| {
+            // Pion getPeerDirection searches media first, then session, then
+            // defaults to sendrecv. Store one effective direction per RTP MID
+            // so later renegotiation and serialization see the same value.
+            let default = session.attrs.iter().find_map(|attr| {
+                let SessionAttribute::Unused(name) = attr else { return None };
+                match name.as_str() {
+                    "sendrecv" => Some(MediaAttribute::SendRecv),
+                    "sendonly" => Some(MediaAttribute::SendOnly),
+                    "recvonly" => Some(MediaAttribute::RecvOnly),
+                    "inactive" => Some(MediaAttribute::Inactive),
+                    _ => None,
+                }
+            }).unwrap_or(MediaAttribute::SendRecv);
+            for media in &mut media_lines {
+                if media.proto == Proto::Srtp {
+                    let mut found = false;
+                    media.attrs.retain(|attr| {
+                        if !attr.is_direction() {
+                            return true;
+                        }
+                        let first = !found;
+                        found = true;
+                        first
+                    });
+                    if !found {
+                        media.attrs.push(default.clone());
+                    }
+                }
+                if let Some(err) = media.check_consistent() {
+                    warn!("{:?}", err);
+                    return Err(StreamErrorFor::<Input>::message_format(err));
+                }
+            }
+            Ok(Sdp { session, media_lines })
+        },
+    )
 }
 
 // /////////////////////////////////////////////////// Session description
@@ -251,20 +285,13 @@ where
         optional(bandwidth_line()),             // b=AS:2500
         many::<Vec<_>, _, _>(media_attribute_line()),
     )
-        .and_then(|((typ, port, proto, pts), _, bw, attrs)| {
-            let m = MediaLine {
-                typ,
-                disabled: port == "0",
-                proto,
-                pts,
-                bw,
-                attrs,
-            };
-            if let Some(err) = m.check_consistent() {
-                warn!("{:?}", err);
-                return Err(StreamErrorFor::<Input>::message_format(err));
-            }
-            Ok(m)
+        .map(|((typ, port, proto, pts), _, bw, attrs)| MediaLine {
+            typ,
+            disabled: port == "0",
+            proto,
+            pts,
+            bw,
+            attrs,
         })
 }
 

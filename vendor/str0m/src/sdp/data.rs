@@ -1770,7 +1770,31 @@ mod test {
         use super::*;
 
         #[test]
-        fn parse_error() {
+        fn rtp_direction_inherits_first_session_default_per_mid() {
+            use Direction::*;
+            for (session, media, expected) in [
+                ("", "", SendRecv),
+                ("a=inactive\r\n", "", Inactive),
+                ("a=recvonly\r\n", "", RecvOnly),
+                ("a=inactive\r\n", "a=sendonly\r\n", SendOnly),
+                ("a=inactive\r\na=sendonly\r\n", "", Inactive),
+                ("a=sendrecv\r\n", "a=inactive\r\na=sendonly\r\n", Inactive),
+            ] {
+                let input = format!(
+                    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                     a=group:BUNDLE 0 1\r\n{session}\
+                     m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=mid:0\r\n{media}\
+                     m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=mid:1\r\na=sendrecv\r\n"
+                );
+                let sdp = Sdp::parse(&input).unwrap();
+                sdp.assert_consistency().unwrap();
+                assert_eq!(sdp.media_lines[0].direction(), expected);
+                assert_eq!(sdp.media_lines[1].direction(), SendRecv);
+            }
+        }
+
+        #[test]
+        fn parse_error_missing_mid() {
             let input = "v=0\r\n\
         o=mozilla...THIS_IS_SDPARTA-99.0 7710052215259647220 2 IN IP4 0.0.0.0\r\n\
         s=-\r\n\
@@ -1783,7 +1807,7 @@ mod test {
         m=audio 0 UDP/TLS/RTP/SAVPF 0\r\n\
         c=IN IP4 0.0.0.0\r\n\
         a=setup:actpass\r\n\
-        a=mid:1\r\n\
+        a=sendrecv\r\n\
         a=rtpmap:0 PCMU/8000\r\n\
         ";
 
@@ -1792,10 +1816,7 @@ mod test {
             match sdp {
                 Err(SdpError::ParseError(out)) => {
                     assert!(out.starts_with(&"Parse error at ".to_string()));
-                    assert!(out.contains(
-                        &"Expected exactly one of a=sendrecv, a=sendonly, a=recvonly, a=inactive for mid: 1"
-                            .to_string()
-                    ));
+                    assert!(out.contains("Media is missing a=mid"));
                 }
                 _ => panic!(),
             }
