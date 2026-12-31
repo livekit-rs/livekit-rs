@@ -7900,6 +7900,41 @@ fn update_audio_owner_request(
 }
 
 #[test]
+fn update_audio_duplicate_features_before_media_arrives() {
+    let (mut room, now) = room();
+    let owner = room.join(params("alice", 16, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
+    let kind = TrackKind::Audio;
+    let sid = update_audio_owner_track(&mut room, now, &owner, transport, kind, false);
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::AddTrack(add_track("audio-owner-update", kind, TrackSource::Unknown)),
+        now,
+    );
+    room.take_effects();
+    update_audio_owner_request(&mut room, &owner, &sid, &[1, 1], now);
+    let p = room.participants.get_mut(&owner.sid).unwrap();
+    let mut pending = p.pending_declarations_mut();
+    let (_, head) = pending.next().unwrap();
+    assert!(head.disable_dtx);
+    assert_eq!(head.audio_features, [AudioFeature::Stereo]);
+    let spec = super::publish::published_spec(head, "audio-owner-update");
+    assert!(spec.stereo && !spec.disable_dtx);
+    let (_, next) = pending.next().unwrap();
+    assert!(super::publish::published_spec(next, "audio-owner-update").disable_dtx);
+    drop(pending);
+    assert!(room.take_effects().iter().any(|e| matches!(
+        e,
+        Effect::Media(MediaCommand::UpdateOpusOptions {
+            stereo: true,
+            disable_dtx: false,
+            ..
+        })
+    )));
+}
+
+#[test]
 fn update_audio_duplicate_features_with_queued_replacement() {
     let (mut room, now) = room();
     let owner = room.join(params("alice", 16, true), now).unwrap();

@@ -1477,7 +1477,7 @@ impl Room {
         features.dedup();
         let mut opus_stereo = features.contains(&AudioFeature::Stereo);
         let stereo = opus_stereo || features.len() < original_len;
-        let mut audio_changed = false;
+        let mut opus_update = None;
         let published;
         let disable_dtx = features.contains(&AudioFeature::NoDtx);
         {
@@ -1508,9 +1508,8 @@ impl Room {
                         features.sort_by_key(|feature| feature.as_i32());
                         opus_stereo = true;
                     }
-                    if !matched && !live_audio {
-                        audio_changed = info.audio_features != features[..len]
-                            || info.disable_dtx != disable_dtx;
+                    if !matched && !live_audio && info.audio_features != features[..len] {
+                        opus_update = Some(opus_options(&features[..len]));
                     }
                     info.audio_features.clear();
                     info.audio_features.extend_from_slice(&features[..len]);
@@ -1527,7 +1526,7 @@ impl Room {
                         || track.stereo != stereo
                         || track.disable_dtx != disable_dtx)
                 {
-                    audio_changed = true;
+                    opus_update = Some(opus_options(&features));
                     track.stereo = stereo;
                     track.disable_dtx = disable_dtx;
                     track.audio_features = features;
@@ -1541,10 +1540,10 @@ impl Room {
                 return false;
             }
         }
-        if audio_changed {
+        if let Some((stereo, disable_dtx)) = opus_update {
             self.media(MediaCommand::UpdateOpusOptions {
                 track_sid: track_sid.clone(),
-                stereo: opus_stereo,
+                stereo,
                 disable_dtx,
             });
         }
@@ -1667,7 +1666,17 @@ fn webhook_participant(p: &ParticipantInfo) -> ParticipantInfo {
     }
 }
 
+// Go rewrites Opus fmtp from the selected declaration's AudioFeatures.
+// Legacy flags can disagree after compacting a shared update slice.
+fn opus_options(features: &[AudioFeature]) -> (bool, bool) {
+    (
+        features.contains(&AudioFeature::Stereo),
+        features.contains(&AudioFeature::NoDtx),
+    )
+}
+
 pub(super) fn published_spec(track: &TrackInfo, cid: &str) -> PublishedTrackSpec {
+    let (stereo, disable_dtx) = opus_options(&track.audio_features);
     PublishedTrackSpec {
         dimensions: (track.width, track.height),
         backup_codec_policy: track.backup_codec_policy,
@@ -1677,10 +1686,8 @@ pub(super) fn published_spec(track: &TrackInfo, cid: &str) -> PublishedTrackSpec
         cid: cid.to_string(),
         layers: track.layers.clone(),
         codecs: track.codecs.clone(),
-        // Go SDP reads AudioFeatures, not the legacy Compact-tail flag.
-        // AddTrack already folds legacy stereo into the feature list.
-        stereo: track.audio_features.contains(&AudioFeature::Stereo),
-        disable_dtx: track.disable_dtx || track.audio_features.contains(&AudioFeature::NoDtx),
+        stereo,
+        disable_dtx,
         disable_red: track.disable_red,
         encrypted: track.encryption != EncryptionType::None,
         muted: track.muted,
