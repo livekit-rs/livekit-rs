@@ -80,14 +80,19 @@ impl RtxBudget {
     }
 
     fn on_media_sent(&mut self, size: usize) {
-        self.media_bytes = self.media_bytes.saturating_add(size as u64);
+        self.media_bytes = self.media_bytes.wrapping_add(size as u64);
     }
 
     /// Refill from the media bytes sent since the last check, capped at the burst.
     fn allow(&mut self) -> bool {
-        let delta = self.media_bytes.saturating_sub(self.media_bytes_seen);
+        let delta = self.media_bytes.wrapping_sub(self.media_bytes_seen);
         self.media_bytes_seen = self.media_bytes;
-        self.tokens = (self.tokens + self.ratio * delta as f64).min(self.burst);
+        // Go's min propagates NaN, including infinity times a zero delta.
+        // f64::min would instead grant a fresh burst on every such check.
+        self.tokens += self.ratio * delta as f64;
+        if self.tokens > self.burst {
+            self.tokens = self.burst;
+        }
         self.tokens > 0.0
     }
 
@@ -4178,6 +4183,31 @@ mod test {
         );
     }
 
+    #[test]
+    fn rtx_budget_refill_preserves_nonfinite_results_and_counter_wrap() {
+        for (ratio, expected) in [
+            (f64::NAN, [false, false, false]),
+            (f64::INFINITY, [true, false, false]),
+            (0.5, [true, true, true]),
+        ] {
+            let mut budget = RtxBudget::new(ratio, 0).unwrap();
+            budget.on_media_sent(200);
+            let first = budget.allow();
+            budget.spend(100);
+            let second = budget.allow();
+            budget.on_media_sent(800);
+            assert_eq!([first, second, budget.allow()], expected);
+        }
+
+        let mut budget = RtxBudget::new(0.5, 0).unwrap();
+        budget.media_bytes = u64::MAX - 10;
+        assert!(budget.allow());
+        budget.spend(1508);
+        budget.on_media_sent(20);
+        assert!(budget.allow());
+        assert_eq!(budget.tokens, 2.0);
+    }
+
     /// Mirrors upstream `TestRTXBudget` (`pkg/sfu/rtxbudget_test.go`) on the ported bucket.
     #[test]
     fn rtx_budget_is_a_ratio_refilled_token_bucket_with_a_one_packet_floor() {
@@ -4315,6 +4345,14 @@ mod test {
         }
         assert_eq!(repaired, vec![7, 8, 9]);
         assert_eq!(plain.rtx_capped(), [0, 0]);
+
+        let mut invalid = nacked_stream(now, None);
+        invalid.set_rtx_budget(f64::NAN, 64000);
+        assert_eq!(
+            next_repair(&mut invalid, now, &exts, params, &mut twcc, &mut buf),
+            None
+        );
+        assert_eq!(invalid.rtx_capped(), [0, 3]);
 
         // 1000-byte repairs against the one-packet burst floor: the third is already over budget.
         let mut capped = nacked_stream(now, None);
