@@ -75,9 +75,14 @@ impl Payloader {
             rtp_time,
             data,
             start_of_talk_spurt,
-            ext_vals,
+            mut ext_vals,
             ..
         } = to_payload;
+
+        let h26x = ext_vals.user_values.get::<crate::media::H26xForwarding>().is_some();
+        if h26x {
+            ext_vals.user_values.remove::<crate::media::H26xForwarding>();
+        }
 
         let fragments = ext_vals.user_values.get::<crate::media::Vp8Fragments>();
         let mut sources = Vec::new();
@@ -103,6 +108,12 @@ impl Payloader {
                 fragments,
                 &mut sources,
             )?
+        } else if h26x {
+            match &mut self.pack {
+                CodecPacketizer::H264(p) => p.packetize_units(mtu, data.as_ref(), true)?,
+                CodecPacketizer::H265(p) => p.packetize_units(mtu, data.as_ref(), true)?,
+                other => other.packetize(mtu, data.as_ref())?,
+            }
         } else {
             self.pack.packetize(mtu, data.as_ref())?
         };
@@ -302,6 +313,44 @@ mod frame_custom_tests {
             self.0.push(packet);
         }
     }
+    #[test]
+    fn h26x_forwarding_keeps_standalone_parameter_sets_on_their_own_timestamp() {
+        for (codec, units) in [
+            (Codec::H264, [0x67, 0x68, 0x65]),
+            (Codec::H265, [0x42, 0x44, 0x26]),
+        ] {
+            let spec = CodecSpec {
+                codec,
+                clock_rate: Frequency::NINETY_KHZ,
+                channels: None,
+                format: FormatParams::default(),
+            };
+            let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
+            let mut sink = Sink::default();
+            for (i, unit) in units.into_iter().enumerate() {
+                let mut values = ExtensionValues::default();
+                values.user_values.set(crate::media::H26xForwarding);
+                payloader.push_sample(ToPayload {
+                    pt: Pt::new_with_value(96),
+                    rid: None,
+                    wallclock: Instant::now(),
+                    rtp_time: MediaTime::from_millis(10 + i as u64),
+                    not_before: None,
+                    start_of_talk_spurt: false,
+                    source_sequence: None,
+                    sequence_gap: 0,
+                    dropped_slot: None,
+                    data: vec![0, 0, 0, 1, unit, 1, 2].into(),
+                    ext_vals: values,
+                }, 1200, &mut sink).unwrap();
+                assert_eq!(sink.0.len(), i + 1, "{codec:?}");
+                assert_eq!(sink.0[i].payload, [unit, 1, 2]);
+                assert_eq!(sink.0[i].rtp_time, 900 + i as u32 * 90);
+                assert!(sink.0[i].marker);
+            }
+        }
+    }
+
     #[test]
     fn vp9_forwarding_tags_each_fragment_with_its_rtx_layer() {
         let spec = CodecSpec {

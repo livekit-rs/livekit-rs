@@ -118,8 +118,13 @@ impl H264Packetizer {
         (-1, -1)
     }
 
-    fn emit(&mut self, nalu: &[u8], mtu: usize, payloads: &mut Vec<Vec<u8>>) {
+    fn emit(&mut self, forwarding: bool, nalu: &[u8], mtu: usize, payloads: &mut Vec<Vec<u8>>) {
         if nalu.is_empty() {
+            return;
+        }
+
+        if forwarding {
+            Self::emit_unit(nalu, mtu, payloads);
             return;
         }
 
@@ -231,9 +236,13 @@ impl H264Packetizer {
     }
 }
 
-impl Packetizer for H264Packetizer {
-    /// Payload fragments a H264 packet across one or more byte arrays
-    fn packetize(&mut self, mtu: usize, payload: &[u8]) -> Result<Vec<Vec<u8>>, PacketError> {
+impl H264Packetizer {
+    pub(super) fn packetize_units(
+        &mut self,
+        mtu: usize,
+        payload: &[u8],
+        forwarding: bool,
+    ) -> Result<Vec<Vec<u8>>, PacketError> {
         if payload.is_empty() || mtu == 0 {
             return Ok(vec![]);
         }
@@ -242,7 +251,7 @@ impl Packetizer for H264Packetizer {
 
         let (mut next_ind_start, mut next_ind_len) = H264Packetizer::next_ind(payload, 0);
         if next_ind_start == -1 {
-            self.emit(payload, mtu, &mut payloads);
+            self.emit(forwarding, payload, mtu, &mut payloads);
         } else {
             while next_ind_start != -1 {
                 let prev_start = (next_ind_start + next_ind_len) as usize;
@@ -252,18 +261,26 @@ impl Packetizer for H264Packetizer {
                 next_ind_len = next_ind_len2;
                 if next_ind_start != -1 {
                     self.emit(
+                        forwarding,
                         &payload[prev_start..next_ind_start as usize],
                         mtu,
                         &mut payloads,
                     );
                 } else {
                     // Emit until end of stream, no end indicator found
-                    self.emit(&payload[prev_start..], mtu, &mut payloads);
+                    self.emit(forwarding, &payload[prev_start..], mtu, &mut payloads);
                 }
             }
         }
 
         Ok(payloads)
+    }
+}
+
+impl Packetizer for H264Packetizer {
+    /// Payload fragments a H264 packet across one or more byte arrays
+    fn packetize(&mut self, mtu: usize, payload: &[u8]) -> Result<Vec<Vec<u8>>, PacketError> {
+        self.packetize_units(mtu, payload, false)
     }
 
     fn is_marker(&mut self, _data: &[u8], _previous: Option<&[u8]>, last: bool) -> bool {

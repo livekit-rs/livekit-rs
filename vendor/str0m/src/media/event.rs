@@ -271,6 +271,11 @@ pub(crate) struct Vp8Fragment {
     pub temporal: Option<(u8, bool)>,
 }
 
+/// Forward H.26x parameter sets with their source timestamp, without
+/// retaining them for a later frame or a different simulcast source.
+#[derive(Clone, Copy, Debug)]
+pub struct H26xForwarding;
+
 /// VP8 payload descriptor fields carried from the first input packet to
 /// the outgoing frame. Absent extensions stay absent, including TID zero
 /// versus no temporal field. This metadata is local to the frame writer.

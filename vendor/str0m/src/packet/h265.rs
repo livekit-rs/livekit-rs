@@ -353,8 +353,13 @@ impl H265Packetizer {
     ///     ├─ Single NALU  → RTP payload = NAL header + payload
     ///     ├─ Large NALU   → Fragmentation Units (Type 49)
     ///     └─ VPS/SPS/PPS → Aggregation Packet (Type 48)
-    fn emit_nalu(&mut self, nalu: &[u8], mtu: usize, out: &mut Vec<Vec<u8>>) {
+    fn emit_nalu(&mut self, forwarding: bool, nalu: &[u8], mtu: usize, out: &mut Vec<Vec<u8>>) {
         if mtu == 0 || nalu.len() < H265NALU_HEADER_SIZE {
+            return;
+        }
+
+        if forwarding {
+            self.emit_unit(nalu, mtu, out);
             return;
         }
 
@@ -525,8 +530,13 @@ impl H265Packetizer {
     }
 }
 
-impl Packetizer for H265Packetizer {
-    fn packetize(&mut self, mtu: usize, payload: &[u8]) -> Result<Vec<Vec<u8>>, PacketError> {
+impl H265Packetizer {
+    pub(super) fn packetize_units(
+        &mut self,
+        mtu: usize,
+        payload: &[u8],
+        forwarding: bool,
+    ) -> Result<Vec<Vec<u8>>, PacketError> {
         if payload.is_empty() {
             return Ok(vec![]);
         }
@@ -566,7 +576,7 @@ impl Packetizer for H265Packetizer {
         // If no Annex-B start codes are present, treat as a single NAL unit.
         let (mut next_start, mut next_len) = Self::next_start_code(payload, 0);
         if next_start == -1 {
-            self.emit_nalu(payload, mtu, &mut packets);
+            self.emit_nalu(forwarding, payload, mtu, &mut packets);
             return Ok(packets);
         }
 
@@ -579,13 +589,24 @@ impl Packetizer for H265Packetizer {
 
             if next_start != -1 {
                 let nalu_end = next_start as usize;
-                self.emit_nalu(&payload[nalu_start..nalu_end], mtu, &mut packets);
+                self.emit_nalu(
+                    forwarding,
+                    &payload[nalu_start..nalu_end],
+                    mtu,
+                    &mut packets,
+                );
             } else {
-                self.emit_nalu(&payload[nalu_start..], mtu, &mut packets);
+                self.emit_nalu(forwarding, &payload[nalu_start..], mtu, &mut packets);
             }
         }
 
         Ok(packets)
+    }
+}
+
+impl Packetizer for H265Packetizer {
+    fn packetize(&mut self, mtu: usize, payload: &[u8]) -> Result<Vec<Vec<u8>>, PacketError> {
+        self.packetize_units(mtu, payload, false)
     }
 
     fn is_marker(&mut self, _data: &[u8], _previous: Option<&[u8]>, last: bool) -> bool {
