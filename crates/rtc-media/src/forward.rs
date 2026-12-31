@@ -1027,11 +1027,11 @@ impl MediaEngine {
                     t.rtc
                         .direct_api()
                         .stream_rx_by_mid(data.mid, data.rid)
-                        .map(|stream| stream.media_packets_received())
+                        .map(|stream| (*stream.ssrc(), stream.media_packets_received()))
                 })
             {
                 let spatial = up.tracker_spatial(data.rid);
-                up.observe_layer_count(spatial, count, now);
+                up.observe_stream_count(spatial, count, now);
             }
             let spatial = if is_video {
                 up.spatial_for_rid(data.rid)
@@ -2115,11 +2115,11 @@ impl MediaEngine {
                     .rtc
                     .direct_api()
                     .stream_rx_by_mid(mid, rid)
-                    .map(|stream| stream.media_packets_received())
+                    .map(|stream| (*stream.ssrc(), stream.media_packets_received()))
                 else {
                     continue;
                 };
-                up.observe_layer_count(spatial, count, now);
+                up.observe_stream_count(spatial, count, now);
             }
         }
     }

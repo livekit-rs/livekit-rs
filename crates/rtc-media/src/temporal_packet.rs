@@ -686,9 +686,17 @@ mod receiver_domain_tests {
         up.renegotiate_receiver(vec!["q".into(), "h".into(), "f".into()], false, now);
         assert_eq!(up.source_rates.test_source_ids(), [Some(10), None, None]);
         assert_eq!(up.available(now), [true, false, false]);
+        // Polling the moved f stream must not replay its previous packets.
+        up.observe_layer_count(2, 7, now);
+        assert_eq!(up.available(now), [true, false, false]);
         // Even the same cumulative count belongs to a different encoding.
         up.observe_layer_count(1, 7, now);
         assert_eq!(up.available(now), [true, true, false]);
+        up.observe_layer_count(2, 8, now);
+        assert_eq!(up.available(now), [true; 3]);
+        up.reset_stream_trackers();
+        up.observe_stream_count(2, (42, 8), now);
+        assert_eq!(up.available(now), [false, false, true]);
     }
 
     #[test]

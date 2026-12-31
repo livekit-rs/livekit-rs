@@ -326,14 +326,14 @@ impl MediaEngine {
             t.rtc
                 .direct_api()
                 .stream_rx_by_mid(data.mid, data.rid)
-                .map(|stream| stream.media_packets_received())
+                .map(|stream| (*stream.ssrc(), stream.media_packets_received()))
         });
         let Some(up) = self.ups.get_mut(ui) else {
             return;
         };
         if let Some(count) = arrivals.filter(|_| up.packet_tracking_eligible()) {
             let spatial = up.tracker_spatial(data.rid);
-            up.observe_layer_count(spatial, count, now);
+            up.observe_stream_count(spatial, count, now);
         }
         let mut seed = false;
         let observed = up.one_dd.observe(

@@ -1615,11 +1615,11 @@ impl MediaEngine {
                         t.rtc
                             .direct_api()
                             .stream_rx_by_mid(mid, rid)
-                            .map(|stream| stream.media_packets_received())
+                            .map(|stream| (*stream.ssrc(), stream.media_packets_received()))
                     })
                 {
                     let spatial = up.tracker_spatial(rid);
-                    up.observe_layer_count(spatial, count, now);
+                    up.observe_stream_count(spatial, count, now);
                 }
                 // Descriptor-driven SVC can claim the tracker on this very
                 // packet. Its availability takes precedence over frame mode.

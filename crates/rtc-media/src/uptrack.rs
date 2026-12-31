@@ -144,8 +144,8 @@ pub(crate) struct UpTrack {
     /// Descriptor-driven sources keep their own availability path: fixed Go uses
     /// StreamTrackerDependencyDescriptor for them, not the packet tracker.
     packet_tracked: bool,
-    /// Last received media packet count per layer stream and the last poll.
-    tracker_counts: [Option<u64>; 3],
+    /// Last polled (primary SSRC, cumulative media packets) per layer.
+    tracker_counts: [Option<(u32, u64)>; 3],
     /// Configured packet tracker per layer (`None`: no tracker for that layer).
     tracker_specs: Option<rtc_core::config::VideoStreamTrackers>,
     tracker_polled_at: Option<Instant>,
@@ -664,6 +664,7 @@ impl UpTrack {
             // An additional simulcast encoding does not replace its siblings.
             // Never carry a clock or DD parser into a newly occupied slot.
             if !new_receiver && !self.sdp_rids.is_empty() && self.rate_is_per_encoding(None) {
+                let counts = self.tracker_counts;
                 for slot in 0..3 {
                     if previous[slot].is_empty() || previous[slot] != next[slot] {
                         // Don't advertise a new RID before its first packet or
@@ -672,7 +673,11 @@ impl UpTrack {
                             self.layer_change_at.get_or_insert(now);
                         }
                         self.stats[slot] = Default::default();
-                        self.tracker_counts[slot] = None;
+                        // StreamRx keeps counting when a retained RID moves.
+                        // Carry only its baseline, never its active status.
+                        self.tracker_counts[slot] = previous.iter()
+                            .position(|rid| !rid.is_empty() && rid == &next[slot])
+                            .and_then(|old| counts[old]);
                         self.trackers[slot].reset();
                         if let Some(tracker) = &mut self.frame_trackers[slot] {
                             tracker.reset();
@@ -1470,15 +1475,19 @@ impl UpTrack {
             .map(Some)
     }
 
-    /// `StreamTracker.Observe` for the media packets a layer stream received
-    /// since the previous poll (`count` is the stream's cumulative counter).
+    #[cfg(test)]
     pub(crate) fn observe_layer_count(&mut self, spatial: i32, count: u64, now: Instant) {
+        self.observe_stream_count(spatial, (0, count), now);
+    }
+
+    /// StreamRx counts survive timestamp restarts, but a replacement SSRC
+    /// has its own counter even when its first sample equals the old total.
+    pub(crate) fn observe_stream_count(&mut self, spatial: i32, sample: (u32, u64), now: Instant) {
         let i = spatial.clamp(0, 2) as usize;
-        let previous = self.tracker_counts[i].replace(count);
-        let delta = match previous {
-            Some(p) if count >= p => count - p,
-            Some(_) => count, // stream restarted
-            None => count,
+        let (ssrc, count) = sample;
+        let delta = match self.tracker_counts[i].replace(sample) {
+            Some((source, p)) if source == ssrc && count >= p => count - p,
+            _ => count,
         };
         if delta == 0 || self.muted {
             return;
