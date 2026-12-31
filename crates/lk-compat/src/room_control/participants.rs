@@ -16,10 +16,9 @@ impl RoomControl {
     pub async fn worker_room_sid(&self, name: &str) -> Result<String, RpcError> {
         self.allocator
             .catalog
-            .load(name)
-            .await
-            .map(|room| room.room.message.sid)
-            .map_err(RpcError::from)
+            .public_room_sid(name)
+            .await?
+            .ok_or_else(|| RpcError::from(catalog::CatalogError::NotFound))
     }
     pub async fn update_participant(
         &self,

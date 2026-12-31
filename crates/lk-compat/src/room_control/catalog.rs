@@ -219,18 +219,20 @@ impl RoomCatalog {
         })
     }
     pub async fn public_room_exists(&self, name: &str) -> Result<bool, CatalogError> {
+        Ok(self.public_room_sid(name).await?.is_some())
+    }
+
+    // RedisStore.LoadRoom(includeInternal=false) decodes the public room
+    // even when the caller only needs its SID. Do not read owner-only state.
+    pub(super) async fn public_room_sid(&self, name: &str) -> Result<Option<String>, CatalogError> {
         let mut connection = self.lease();
         let raw: Option<Vec<u8>> = redis::cmd("HGET")
             .arg("rooms")
             .arg(name)
             .query_async(&mut connection)
             .await?;
-        if let Some(raw) = raw {
-            self.decode::<pb::Room>(&raw)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        raw.map(|bytes| self.decode::<pb::Room>(&bytes).map(|room| room.message.sid))
+            .transpose()
     }
     pub async fn store(&self, room: &SharedRoom) -> Result<(), CatalogError> {
         let raw = room.room.encode();

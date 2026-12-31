@@ -479,6 +479,50 @@ async fn catalog_existing_room_rehydrates_without_relaunching_create_only_compos
         .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
         .await
         .unwrap();
+    // A worker resolving a room by name needs no internal recording policy.
+    // Keep full owner loads strict, and still reject an invalid public record.
+    let name = rtc_core::ids::new_sid("egress-lookup-");
+    let mut probe = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let room = pb::Room {
+        name: name.clone(),
+        sid: "RM_current".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        control.worker_room_sid(&name).await.unwrap_err().code,
+        "not_found"
+    );
+    redis::pipe()
+        .hset("rooms", &name, prost::Message::encode_to_vec(&room))
+        .ignore()
+        .hset("room_internal", &name, vec![0xffu8])
+        .ignore()
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+    assert!(control.allocator.catalog.load(&name).await.is_err());
+    assert_eq!(control.worker_room_sid(&name).await.unwrap(), room.sid);
+    redis::cmd("HSET")
+        .arg("rooms")
+        .arg(&name)
+        .arg(vec![0xffu8])
+        .query_async::<usize>(&mut probe)
+        .await
+        .unwrap();
+    assert!(control.worker_room_sid(&name).await.is_err());
+    redis::pipe()
+        .hdel("rooms", &name)
+        .ignore()
+        .hdel("room_internal", &name)
+        .ignore()
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+
     let retained_name = rtc_core::ids::new_sid("retained-composite-");
     let (stored, _) = control
         .allocator
