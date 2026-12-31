@@ -208,6 +208,8 @@ struct SourceHistory {
     prior_padding: u64,
     retired_through: Option<u64>,
     sample_padding: u64,
+    // (rate, bucket head) before the first frame supplies the buffer policy.
+    pending_growth: Vec<(u64, u64)>,
     bucket_head: u64,
     slots: u64,
     audio: bool,
@@ -228,6 +230,19 @@ impl SourceHistory {
         };
         let requested = pps.min(limit).max(1);
         self.slots = self.slots.max(requested.div_ceil(step).saturating_mul(step));
+    }
+
+    fn observe_rate(&mut self, pps: u64) {
+        if self.slots != 0 {
+            self.grow(pps);
+            return;
+        }
+        // Only record peaks that could grow either kind of bucket. The
+        // one-cycle sample limit bounds this even if no frame ever completes.
+        let peak = self.pending_growth.last().map_or(70, |&(rate, _)| rate);
+        if pps.div_ceil(70) > peak.div_ceil(70) || pps.div_ceil(300) > peak.div_ceil(300) {
+            self.pending_growth.push((pps, self.bucket_head));
+        }
     }
 
     fn ordinal(&self, sn: u64) -> Option<u64> {
@@ -297,14 +312,14 @@ impl SourceHistory {
         // including losses, less padding. A late repair adds no new span.
         let (at, start) = *self.sample.get_or_insert((now, sn));
         let elapsed = now.saturating_duration_since(at);
-        if elapsed >= Duration::from_secs(1) && self.slots > 0 {
+        if elapsed >= Duration::from_secs(1) {
             let next = self.head.unwrap().saturating_add(1);
             let expected = next.saturating_sub(start);
             // Go discards an ambiguous snapshot beyond one full RTP cycle.
             if expected <= 1 << 16 {
                 let media = expected.saturating_sub(self.sample_padding);
                 let pps = u128::from(media) * 1_000_000_000 / elapsed.as_nanos();
-                self.grow(pps as u64);
+                self.observe_rate(pps as u64);
             }
             self.sample = Some((now, next));
             self.sample_padding = 0;
@@ -322,6 +337,12 @@ impl SourceHistory {
         if self.slots == 0 {
             self.limit = max_packets as u64;
             self.grow(u64::from(bitrate) / 8 / 1200);
+            // Go inserts the triggering packet before growing. Replaying the
+            // pre-growth floor prevents late binding from reviving old packets.
+            for (pps, head) in std::mem::take(&mut self.pending_growth) {
+                self.floor.fetch_max(head.saturating_sub(self.slots - 1), Ordering::Relaxed);
+                self.grow(pps);
+            }
             let floor = self.bucket_head.saturating_sub(self.slots - 1);
             self.floor.fetch_max(floor, Ordering::Relaxed);
         }
@@ -511,6 +532,47 @@ mod source_history_tests {
         assert_eq!(history.ordinal(2), Some(1));
         assert!(history.window(500, 0, 2).readable());
         assert_eq!(history.ordinal(202), Some(101));
+    }
+
+    #[test]
+    fn source_history_grows_before_first_forwarded_frame_without_reviving_evictions() {
+        let now = Instant::now();
+        for (audio, step, limit) in [(false, 300, 512), (true, 70, 128)] {
+            let mut history = SourceHistory::default();
+            history.observe(now, 100, false);
+            history.observe(now + Duration::from_secs(1), 480, false);
+            // A slow interval after the burst must not dilute the peak.
+            history.observe(now + Duration::from_secs(3), 480 + step / 2, false);
+            let first = if audio {
+                history.audio_window(limit, 480)
+            } else {
+                history.window(limit, 0, 480)
+            };
+            assert_eq!(history.slots, 2 * step);
+            assert!(first.readable());
+            assert!(first.earlier(step as usize - 1).readable());
+            assert!(!first.earlier(step as usize).readable());
+        }
+    }
+
+    #[test]
+    fn detected_restart_before_first_frame_keeps_peak_without_old_sequence_floor() {
+        let now = Instant::now();
+        let mut stream = StreamRx::new(
+            7.into(),
+            MidRid("mid".into(), None),
+            false,
+            Duration::from_millis(1500),
+        );
+        stream.history.observe(now, 60000, false);
+        stream.history.observe(now + Duration::from_secs(1), 60400, false);
+        stream.reset_detected_source();
+        stream.history.observe(now + Duration::from_secs(2), 10, false);
+        let fresh = stream.history.window(500, 0, 10);
+        stream.history.observe(now + Duration::from_secs(2), 609, false);
+        assert!(fresh.readable());
+        stream.history.observe(now + Duration::from_secs(2), 610, false);
+        assert!(!fresh.readable());
     }
 
     #[test]
@@ -1758,7 +1820,14 @@ impl StreamRx {
     pub(crate) fn reset_detected_source(&mut self) {
         // BufferBase restarts the same bucket with ResyncOnNextPacket.
         // Keep its allocation, but start fresh sequence, padding and rate state.
+        // Before binding, only the peak survives, never the old sequence floor.
+        let mut pending_growth = std::mem::take(&mut self.history.pending_growth);
+        if let Some((peak, _)) = pending_growth.pop() {
+            pending_growth.clear();
+            pending_growth.push((peak, 0));
+        }
         self.reset_source_recovery(SourceHistory {
+            pending_growth,
             slots: self.history.slots,
             limit: self.history.limit,
             audio: self.history.audio,
