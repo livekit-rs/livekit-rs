@@ -35,6 +35,7 @@ pub(crate) struct Selector {
     valid: bool,
     target_layers: Vec<(u8, u8)>,
     active_targets: u32,
+    selected_targets: Option<((u8, u8), u32)>,
     decodable: u8,
     marker_timestamp: u64,
     wrapper: FrameNumberWrapper,
@@ -78,6 +79,7 @@ impl Selector {
         self.decodable = 0;
         self.target_layers.clear();
         self.active_targets = 0;
+        self.selected_targets = None;
         self.marker_timestamp = 0;
         self.state = Default::default();
         self.valid = false;
@@ -177,12 +179,22 @@ impl Selector {
             return None;
         }
         let (selected_spatial, selected_temporal) = *self.state.selected_layers.get(&dd.frame)?;
-        let mut active = 0u32;
-        for (target, &(s, t)) in self.target_layers.iter().enumerate() {
-            if s <= selected_spatial && t <= selected_temporal {
-                active |= 1u32 << target;
+        // Go updates the outgoing mask on layer switches. A new source
+        // structure at the same layer updates decoding state independently.
+        let layer = (selected_spatial, selected_temporal);
+        let active = match self.selected_targets {
+            Some((previous, mask)) if previous == layer && current >= 0 => mask,
+            _ => {
+                let mut mask = 0u32;
+                for (target, &(s, t)) in self.target_layers.iter().enumerate() {
+                    if s <= selected_spatial && t <= selected_temporal {
+                        mask |= 1u32 << target;
+                    }
+                }
+                self.selected_targets = Some((layer, mask));
+                mask
             }
-        }
+        };
         let frame = self.wrapper.update(parsed.frame, parsed.structure_updated);
         let active = if dd.attached.is_some() {
             dd.active.unwrap_or(parsed.active)
@@ -470,5 +482,31 @@ fn delayed_frame_uses_subscriber_templates_after_target_count_changes() {
             assert_eq!(&*late.unwrap().descriptor, &[0xc0, 0, 2, 0x66, 0x80]);
         }
         assert!(selector.select(&next, 1, 0, true, 0, 9000).is_some());
+    }
+}
+
+#[test]
+fn same_layer_structure_change_preserves_selected_target_mask() {
+    use super::{PacketReceiver, RawDescriptor};
+    let mut rx = PacketReceiver::default();
+    let mut selector = Selector::default();
+    let now = std::time::Instant::now();
+    // Go DependencyDescriptor.Select, S0T0 throughout. The second structure
+    // advertises two switch targets at the same layer instead of one.
+    for (i, raw) in [
+        &[0xc0, 0, 1, 0x80, 0, 0xe0][..],
+        &[0xc0, 0, 2, 0x80, 1, 0xe8, 0],
+        &[0xc0, 0, 3],
+        &[0xc0, 0, 4],
+    ].into_iter().enumerate() {
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(RawDescriptor(Arc::from(raw)));
+        let parsed = rx.parse(&ext, i as u64 + 1, now, false).unwrap();
+        let selected = selector.select(&parsed, 0, 0, true, 0, (i as u64 + 1) * 3000).unwrap();
+        if i < 2 {
+            assert_eq!(&*selected.descriptor, raw);
+        } else {
+            assert_eq!(&*selected.descriptor, &[0xc0, 0, raw[2], 0x42]);
+        }
     }
 }
