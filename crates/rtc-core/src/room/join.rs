@@ -166,7 +166,12 @@ impl Room {
             auto_subscribe: params.auto_subscribe,
             auto_subscribe_data_track: params.auto_subscribe_data_track,
             data_subscriptions: BTreeMap::new(),
-            next_data_handle: 0,
+            // Go seeds each session in [0, 255] and increments before allocation.
+            next_data_handle: {
+                let mut seed = [0u8; 1];
+                crate::util::fill_random(&mut seed);
+                u16::from(seed[0])
+            },
             data_track_demand: BTreeMap::new(),
             data_blobs: Vec::new(),
             adaptive_stream: params.adaptive_stream,

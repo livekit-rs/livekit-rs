@@ -4615,8 +4615,9 @@ fn data_track_update_scope_preserves_request_order_and_unrelated_waiters() {
     let later = now + Duration::from_secs(61);
     room.update_data_subscriptions(&sub.sid, updates.clone(), later);
     let routes = &room.participants[&sub.sid].data_subscriptions;
-    assert_eq!(routes[&updates[0].track_sid].handle, Some(1));
-    assert_eq!(routes[&updates[1].track_sid].handle, Some(2));
+    let first = routes[&updates[0].track_sid].handle.unwrap();
+    assert!((1..=256).contains(&first));
+    assert_eq!(routes[&updates[1].track_sid].handle, Some(first + 1));
     assert!(routes.contains_key(&missing));
     // Publication and publisher permission notifications target only the
     // relevant track IDs. A different participant's grant is local to them.
@@ -5029,6 +5030,16 @@ fn fast_start_subscribes_existing_data_independently_of_media() {
         };
         let early = handle(&room);
         assert_eq!(early.is_some(), single || fast);
+        assert!(!room.participants[&sid].is_active());
+        room.take_effects();
+        room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &data_packet(1));
+        let sent = room.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::Media(MediaCommand::SendDataTrack { to, payload }) if to == sid => {
+                Some(u16::from_be_bytes([payload[2], payload[3]]))
+            }
+            _ => None,
+        });
+        assert_eq!(sent, early, "dispatch follows the binding before ACTIVE");
         activate_data_participant(&mut room, &sid, now);
         let bound = handle(&room).unwrap();
         assert_eq!(early.unwrap_or(bound), bound);

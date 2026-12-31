@@ -674,7 +674,9 @@ impl Room {
             .participants
             .iter()
             .filter(|(subscriber, p)| {
-                p.is_active()
+                // A fast-start binding can precede ACTIVE. DataDownTrack sends
+                // as soon as bound and lets the transport check channel readiness.
+                !p.is_disconnected()
                     && p.info.permission.can_subscribe
                     // Membership of a Go DataTrack's subscribedTracks is what gates
                     // forwarding, and an exempt subscriber is never revoked from it.
