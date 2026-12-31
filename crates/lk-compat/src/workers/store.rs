@@ -613,7 +613,7 @@ fn parse_ended(value: &[u8]) -> Result<(&[u8], i64), IoError> {
         .ok_or_else(|| IoError::ordinary("invalid egressEnded value"))?;
     let room = &value[..separator];
     let raw = &value[separator + 1..];
-    let timestamp = std::str::from_utf8(raw).map_err(|_| {
+    let invalid = |reason: &str| {
         let mut quoted = String::new();
         for chunk in raw.utf8_chunks() {
             let valid = crate::twirp::error::go_quote(chunk.valid());
@@ -622,21 +622,32 @@ fn parse_ended(value: &[u8]) -> Result<(&[u8], i64), IoError> {
                 quoted.push_str(&format!("\\x{byte:02x}"));
             }
         }
-        IoError::ordinary(format!(
-            "strconv.ParseInt: parsing \"{quoted}\": invalid syntax"
-        ))
-    })?;
-    let at = timestamp.parse::<i64>().map_err(|error| {
-        use std::num::IntErrorKind;
-        let reason = match error.kind() {
-            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
-            _ => "invalid syntax",
-        };
-        IoError::ordinary(format!(
-            "strconv.ParseInt: parsing {}: {reason}",
-            crate::twirp::error::go_quote(timestamp)
-        ))
-    })?;
+        IoError::ordinary(format!("strconv.ParseInt: parsing \"{quoted}\": {reason}"))
+    };
+
+    // strconv.ParseInt parses the unsigned magnitude before checking the
+    // signed range. A bad suffix wins over signed (but not unsigned) overflow.
+    let (negative, digits) = match raw {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, raw),
+    };
+    if digits.is_empty() {
+        return Err(invalid("invalid syntax"));
+    }
+    let mut magnitude = 0u64;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return Err(invalid("invalid syntax"));
+        }
+        magnitude = magnitude
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u64::from(digit - b'0')))
+            .ok_or_else(|| invalid("value out of range"))?;
+    }
+    let n = i128::from(magnitude);
+    let at =
+        i64::try_from(if negative { -n } else { n }).map_err(|_| invalid("value out of range"))?;
     Ok((room, at))
 }
 #[cfg(test)]
@@ -719,6 +730,18 @@ mod tests {
         assert_eq!(
             parse_ended(b"room|\xff").unwrap_err().message,
             r#"strconv.ParseInt: parsing "\xff": invalid syntax"#
+        );
+        assert_eq!(parse_ended(b"r|+42").unwrap().1, 42);
+        assert_eq!(parse_ended(b"r|-9223372036854775808").unwrap().1, i64::MIN);
+        assert_eq!(
+            parse_ended(b"r|9223372036854775808x").unwrap_err().message,
+            r#"strconv.ParseInt: parsing "9223372036854775808x": invalid syntax"#
+        );
+        assert_eq!(
+            parse_ended(b"r|18446744073709551616\xff")
+                .unwrap_err()
+                .message,
+            r#"strconv.ParseInt: parsing "18446744073709551616\xff": value out of range"#
         );
         assert!(parse_ended(b"").is_err());
     }
