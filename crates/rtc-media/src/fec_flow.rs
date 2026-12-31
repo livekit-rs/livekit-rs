@@ -19,6 +19,8 @@ use crate::flexfec::{FecStats, FlexFecDecoder, MediaPacketLookup, split_recovere
 
 // BufferBase starts with one video allocation before the first rate estimate.
 const INITIAL_MEDIA_PACKETS: usize = 300;
+// A Go RTP bucket slot includes the uint16 packet length.
+const MAX_BUFFERED_RTP_BYTES: usize = 1500 - 2;
 
 /// What a declared pair says about its protected stream, resolved from the offer's media section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +99,10 @@ impl MediaStore {
                 }
             }
         }
+        // Oversized arrivals still advance publisher sequence tracking and
+        // reach DecodeFEC, but never advance the bucket or count as padding.
         if let Some(raw) = wire
+            && raw.len() <= MAX_BUFFERED_RTP_BYTES
             && let Some(index) = self.ordinal(sn)
         {
             self.bucket_head = self.bucket_head.max(index);
@@ -374,6 +379,29 @@ mod tests {
             assert!(store.lookup(400, &mut dst).is_none());
             assert!(store.lookup(402, &mut dst).is_some());
         }
+    }
+
+    #[test]
+    fn oversized_media_advances_publisher_without_evicting_fec_history() {
+        let mut f = flow();
+        let mut totals = FecStats::default();
+        for (seq, len) in [(100, 1498), (400, 1499), (401, 1500)] {
+            f.ingest(
+                &FecInput::Media {
+                    ssrc: 99u32.into(),
+                    wire: media_packet(seq, &vec![1; len - 12]),
+                },
+                &mut totals,
+            );
+        }
+        let mut dst = [0; 1500];
+        assert_eq!(f.media.head, Some(401));
+        assert_eq!(f.media.lookup(100, &mut dst), Some(1498));
+        assert_eq!(f.media.lookup(400, &mut dst), None);
+        assert_eq!(f.media.lookup(401, &mut dst), None);
+        assert_eq!(f.media.ordinal(401), Some(401));
+        f.media.insert(402, media_packet(402, b"next"));
+        assert_eq!(f.media.lookup(100, &mut dst), None);
     }
 
     #[test]
