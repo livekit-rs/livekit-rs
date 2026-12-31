@@ -227,9 +227,8 @@ fn scan_root(
 /// `proto.Unmarshal`/`proto.Marshal` round trip (which keeps `XXX_unrecognized`
 /// bytes and re-emits them). Unknown occurrences include field numbers absent
 /// from the descriptor and known numbers carried on a wrong wire type (Go's
-/// "unknown" rule). Child messages are matched to their original occurrence in
-/// order, so repeated/oneof ordering is preserved; a child dropped from the
-/// typed output also loses its unknowns, exactly as Go omits an absent message.
+/// "unknown" rule). Repeated children match in order. Singular messages
+/// merge across occurrences until a different member of their oneof is set.
 /// Field order within a message is protobuf-irrelevant, so restored unknowns are
 /// appended after the retained known fields.
 pub fn preserve_unknown_bytes(name: &str, original: &[u8], mutated: &[u8]) -> Result<Vec<u8>> {
@@ -358,6 +357,16 @@ fn merge(
         let wire = (tag & 7) as u8;
         let payload = skip(original, &mut at, number, wire, depth)?;
         let field = desc.get_field(number).filter(|f| accepted(f, wire));
+        // A valid oneof change discards the prior message, even if the
+        // original member appears again later. Wrong-wire tags do not count.
+        if !orig_children.is_empty()
+            && !orig_children.contains_key(&number)
+            && let Some(group) = field.as_ref().and_then(|f| f.containing_oneof())
+        {
+            for member in group.fields() {
+                orig_children.remove(&member.number());
+            }
+        }
         match field {
             // A retained child message may itself carry discarded unknowns.
             Some(f) if wire == 2 && matches!(f.kind(), Kind::Message(_)) => {
@@ -383,21 +392,31 @@ fn merge(
         let payload = skip(mutated, &mut at, number, wire, depth)?;
         let end = at;
         let child = if wire == 2 {
-            match desc.get_field(number).map(|f| f.kind()) {
-                Some(Kind::Message(child)) => Some(child),
+            desc.get_field(number).and_then(|f| match f.kind() {
+                Kind::Message(child) => Some((child, f.is_list() || f.is_map())),
                 _ => None,
-            }
+            })
         } else {
             None
         };
         match (child, payload) {
-            (Some(child), Some(range)) => {
+            (Some((child, repeated)), Some(range)) => {
                 out.extend_from_slice(&mutated[start..start + varint_len(tag)]);
-                let merged = match orig_children.get_mut(&number).and_then(|q| q.pop_front()) {
-                    Some(orig_range) => {
-                        merge(&child, &original[orig_range], &mutated[range], depth - 1)?
+                let merged = match orig_children.get_mut(&number) {
+                    Some(parts) if !repeated && parts.len() > 1 => {
+                        // Concatenating message bodies implements protobuf merge
+                        // recursively, including oneof changes across fragments.
+                        let mut body = Vec::new();
+                        for part in parts.drain(..) {
+                            body.extend_from_slice(&original[part]);
+                        }
+                        merge(&child, &body, &mutated[range], depth - 1)?
                     }
-                    None => mutated[range].to_vec(),
+                    Some(parts) if !parts.is_empty() => {
+                        let part = parts.pop_front().unwrap();
+                        merge(&child, &original[part], &mutated[range], depth - 1)?
+                    }
+                    _ => mutated[range].to_vec(),
                 };
                 put_varint(&mut out, merged.len() as u64);
                 out.extend(merged);
@@ -764,6 +783,38 @@ mod preserve_tests {
         // Known payload value survives and framing stays valid for typed consumers.
         let back = pb::DataPacket::decode(preserved.as_slice()).unwrap();
         assert!(matches!(back.value, Some(pb::data_packet::Value::User(u)) if u.payload == b"x"));
+    }
+
+    #[test]
+    fn split_user_packet_preserves_only_the_current_oneof_members_unknowns() {
+        // Go proto.Unmarshal/Marshal, protocol 74479d5d92ba. An actual
+        // RpcAck replaces User, but a wrong-wire RpcAck is just unknown.
+        let first = [0x12, 3, 0xa0, 6, 1];
+        let last = [0x12, 3, 0xa8, 6, 2];
+        let merged = [0x12, 6, 0xa0, 6, 1, 0xa8, 6, 2];
+        for (middle, expected) in [
+            (&[][..], merged.to_vec()),
+            (&[0x5a, 0][..], last.to_vec()),
+            (&[0x58, 1][..], [&merged[..], &[0x58, 1]].concat()),
+        ] {
+            let raw = [&first[..], middle, &last[..]].concat();
+            let typed = decode::<pb::DataPacket>(&raw).unwrap().encode_to_vec();
+            let out = preserve_unknown_bytes("livekit.DataPacket", &raw, &typed).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn split_transcription_keeps_unknowns_on_separate_repeated_segments() {
+        let raw = [
+            0x3a, 5, 0x22, 3, 0xa0, 6, 1,
+            0x3a, 5, 0x22, 3, 0xa8, 6, 2,
+        ];
+        let typed = decode::<pb::DataPacket>(&raw).unwrap().encode_to_vec();
+        assert_eq!(
+            preserve_unknown_bytes("livekit.DataPacket", &raw, &typed).unwrap(),
+            [0x3a, 10, 0x22, 3, 0xa0, 6, 1, 0x22, 3, 0xa8, 6, 2]
+        );
     }
 
     #[test]
