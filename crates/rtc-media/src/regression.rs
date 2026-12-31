@@ -2518,7 +2518,7 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
             strip_packet_trailer: false,
             subscriber: "PA_test".into(),
             publisher: "PA_test".into(),
-            track_sid: track,
+            track_sid: track.clone(),
             stream_id: "PA_test|TR_congestion".into(),
             settings: TrackSettings::default(),
             adaptive_stream: true,
@@ -2536,10 +2536,12 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
     let mut primary = None;
     let mut frames_before = 0;
     let mut frames_recovered = 0;
-    let mut paused = false;
+    let mut paused_at = None;
+    let mut resumed_at = None;
+    let mut events = Vec::new();
     let mut dropped = 0;
     let mut throttled_ticks = 0;
-    let mut lowest_budget = u64::MAX;
+
     // Synthetic VP8 keyframe body. Endpoints validate RTP framing/feedback, not
     // video pixels; decoded browser video has its separate official-SDK gate.
     let mut keyframe = vec![0u8; 2200];
@@ -2611,7 +2613,29 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
             }
         }
         engine.handle_timeout(now);
-        engine.drain_events(&mut vec![]);
+        engine.drain_events(&mut events);
+        let transport = &engine.transports[&sub_tid];
+        for event in events.drain(..) {
+            if let MediaEvent::StreamState { track_sid, state, .. } = event
+                && track_sid == track
+            {
+                match state {
+                    rtc_core::model::StreamState::Paused => {
+                        assert_eq!(transport.paused_video_tracks, 1);
+                        if paused_at.is_none() {
+                            assert!(transport.estimator_congested());
+                            assert!(matches!(transport.capacity(), Some(1..500_000)));
+                            paused_at = Some(tick);
+                        }
+                    }
+                    rtc_core::model::StreamState::Active if paused_at.is_some() => {
+                        assert_eq!(transport.paused_video_tracks, 0);
+                        resumed_at.get_or_insert(tick);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let capacity: u64 = if (5000..25000).contains(&tick) {
             100_000
         } else {
@@ -2658,15 +2682,18 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
                 ))
                 .unwrap();
         }
-        if (10000..25000).contains(&tick) {
-            let t = &engine.transports[&sub_tid];
-            paused |= t.paused_video_tracks > 0;
-            lowest_budget = lowest_budget.min(t.capacity().unwrap_or(u64::MAX));
+        // A cold zero is not a capacity measurement. Go can enter
+        // Congested on the last queued feedback after the link opens.
+        // Demand an immediate pause on the first constrained estimate.
+        if paused_at.is_none() && transport.estimator_congested()
+            && transport.capacity().is_some_and(|bps| bps < 500_000)
+        {
+            panic!("low capacity without a pause notification at {tick}ms");
         }
     }
     let stats = engine.stats();
     eprintln!(
-        "bounded-link frames before={frames_before}, recovered={frames_recovered}, throttled={throttled_ticks}, drops={dropped}, min_capacity={lowest_budget}, final_capacity={:?}, probes={}/{}/{}",
+        "bounded-link frames before={frames_before}, recovered={frames_recovered}, throttled={throttled_ticks}, drops={dropped}, paused={paused_at:?}, resumed={resumed_at:?}, final_capacity={:?}, probes={}/{}/{}",
         engine.transports[&sub_tid].capacity(),
         stats.probe_attempts,
         stats.probe_successes,
@@ -2690,15 +2717,13 @@ fn bandwidth_limited_webrtc_link_pauses_and_recovers_video() {
         frames_before > 30,
         "initial media did not flow: {frames_before}"
     );
-    assert!(
-        throttled_ticks > 0 && lowest_budget < 500_000,
-        "link impairment not observed: throttled={throttled_ticks}, dropped={dropped}, budget={lowest_budget}, probes={}",
-        stats.probe_attempts
-    );
-    assert!(
-        paused,
-        "video never paused under 100kbps capacity: budget={lowest_budget}"
-    );
+    assert!(throttled_ticks > 0 && dropped > 0);
+    // Queue budget is capacity / 32 bytes (250 ms at capacity), plus
+    // one 50 ms TWCC interval for its final loss indications.
+    let pause = paused_at.expect("no bandwidth pause on the bounded link");
+    assert!((5000..=25_300).contains(&pause), "pause at {pause}ms");
+    let resume = resumed_at.expect("no active notification after pause");
+    assert!(resume > pause && resume < 45_000, "resume at {resume}ms");
     assert!(
         stats.probe_attempts > 0,
         "no real TWCC probe demand was issued"
