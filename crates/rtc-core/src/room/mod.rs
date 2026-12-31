@@ -68,6 +68,18 @@ fn next_room_tick(due: Instant, now: Instant, period: Duration) -> Instant {
 const JOIN_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a transport failure the participant is closed unless it resumes.
 const DISCONNECT_CLEANUP: Duration = Duration::from_secs(5);
+
+// Go arms independent timers. A delayed room tick must honor whichever
+// deadline came first. Preserve join verification priority on an exact tie.
+fn close_deadline(p: &Participant) -> Option<(Instant, DisconnectReason)> {
+    let cleanup = p.transport_failed_at.map(|at| at + DISCONNECT_CLEANUP);
+    if !p.ever_active && cleanup.is_none_or(|at| p.join_deadline <= at) {
+        Some((p.join_deadline, DisconnectReason::JoinFailure))
+    } else {
+        cleanup.map(|at| (at, DisconnectReason::ConnectionTimeout))
+    }
+}
+
 const MAX_PENDING_TRACKS: usize = 20;
 const MAX_QUEUED_PER_CID: usize = 3;
 const MAX_DATA_TRACK_DESCRIPTION_BYTES: usize = 4096;
@@ -602,13 +614,10 @@ impl Room {
         // Join verification and post-failure cleanup.
         let mut to_close = Vec::new();
         for p in self.participants.values() {
-            if !p.ever_active && now >= p.join_deadline {
-                to_close.push((p.sid().clone(), DisconnectReason::JoinFailure, true));
-            } else if p
-                .transport_failed_at
-                .is_some_and(|t| now >= t + DISCONNECT_CLEANUP)
+            if let Some((at, reason)) = close_deadline(p)
+                && now >= at
             {
-                to_close.push((p.sid().clone(), DisconnectReason::ConnectionTimeout, false));
+                to_close.push((p.sid().clone(), reason, reason == DisconnectReason::JoinFailure));
             }
         }
         for (sid, reason, send_leave) in to_close {
@@ -680,11 +689,8 @@ impl Room {
             }) {
                 next = next.min(p.next_subscription_reconcile);
             }
-            if !p.ever_active {
-                next = next.min(p.join_deadline);
-            }
-            if let Some(t) = p.transport_failed_at {
-                next = next.min(t + DISCONNECT_CLEANUP);
+            if let Some((at, _)) = close_deadline(p) {
+                next = next.min(at);
             }
         }
         next

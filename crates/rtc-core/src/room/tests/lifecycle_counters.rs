@@ -251,18 +251,38 @@ fn cancellation_uses_source_close_reason_and_short_signal_lifetime() {
     }
 }
 
-/// The failure bucket must not drag the neighbouring accounting with it: Go reads the
-/// same `IsConnectionCanceled` for both, Rust historically gated pending-publish cancels on
-/// the broader list, and this batch's constraint is that those counts do not move.
 #[test]
-fn failure_classification_leaves_publish_cancel_accounting_untouched() {
-    // `(reason, track_publish_cancels)`. The first two rows are the reasons this batch
-    // moves out of the cancellation bucket: their publish-cancel accounting must stay where
-    // it was. The third was never inside either gate's whitelist, so it stays at zero.
+fn delayed_close_uses_first_deadline_for_aborted_session() {
+    for (failure_at, expected) in [
+        (54, DisconnectReason::ConnectionTimeout),
+        (56, DisconnectReason::JoinFailure),
+    ] {
+        let (mut room, now) = room();
+        let joined = room.join(params("alice", 17, true), now).unwrap();
+        let transport = room.participants[&joined.sid].primary;
+        room.handle_media_event(MediaEvent::TransportFailed {
+            participant: joined.sid.clone(),
+            transport,
+            recovery_epoch: 0,
+        }, now + Duration::from_secs(failure_at));
+        room.take_effects();
+        room.tick(now + Duration::from_secs(62));
+        let reasons: Vec<_> = room.take_effects().into_iter().filter_map(|e| match e {
+            Effect::Event(EngineEvent::ParticipantConnectionAborted { reason, .. }) => Some(reason),
+            _ => None,
+        }).collect();
+        assert_eq!(reasons, [expected]);
+    }
+}
+
+#[test]
+fn pending_publish_classification_matches_rtc_close_outcome() {
     for (reason, cancels) in [
-        (DisconnectReason::RoomDeleted, 1),
-        (DisconnectReason::ServerShutdown, 1),
+        (DisconnectReason::RoomDeleted, 0),
+        (DisconnectReason::ServerShutdown, 0),
         (DisconnectReason::ParticipantRemoved, 0),
+        (DisconnectReason::RoomClosed, 1),
+        (DisconnectReason::ClientInitiated, 1),
     ] {
         let (mut room, now) = room();
         let joined = room.join(params("alice", 16, true), now).unwrap();
@@ -281,17 +301,11 @@ fn failure_classification_leaves_publish_cancel_accounting_untouched() {
         let counters = room.lifecycle_counters();
         let failed = counters.pubsub_outcomes.get(&("publish", "AUDIO".into(), "failure"));
         assert_eq!(failed.map(|h| (h.count, h.sum_ms)), (cancels == 0).then_some((1, 10_000)));
-        assert_eq!(
-            counters.track_publish_cancels, cancels,
-            "{reason:?} keeps the pre-existing publish-cancel gate"
-        );
-        assert_eq!(counters.participant_rtc_canceled, 0, "{reason:?}");
-        assert!(counters.rtc_labels.canceled.is_empty(), "{reason:?}");
-        assert_eq!(
-            counters.rtc_labels.failure.values().sum::<u64>(),
-            1,
-            "{reason:?} lands on failure instead"
-        );
+        assert_eq!(counters.track_publish_cancels, cancels, "{reason:?}");
+        assert_eq!(counters.participant_rtc_canceled, cancels, "{reason:?}");
+        assert_eq!(counters.rtc_labels.failure.values().sum::<u64>(), 1 - cancels);
+        let stream = counters.stream_times.iter().find(|(k, _)| k.direction == "publish");
+        assert_eq!(stream.map(|(_, h)| h.sum_ms), (cancels == 0).then_some(10_000));
     }
 }
 

@@ -667,21 +667,8 @@ impl Room {
             return;
         }
         if let Some(p) = self.participants.get(sid) {
-            // Upstream reads one predicate (`IsConnectionCanceled`) for two decisions:
-            // the RTC outcome child (`participant.go:1652-1658`) and the pending-publish
-            // accounting (`participant.go:1712`). Rust keeps its historically broader
-            // gate for the publish side so those counts do not move, and applies
-            // upstream's own list to the outcome side only.
-            let publish_canceled = matches!(
-                reason,
-                DisconnectReason::ClientInitiated
-                    | DisconnectReason::DuplicateIdentity
-                    | DisconnectReason::RoomClosed
-                    | DisconnectReason::RoomDeleted
-                    | DisconnectReason::ServerShutdown
-                    | DisconnectReason::Migration
-            ) || (reason == DisconnectReason::SignalClose
-                && now.saturating_duration_since(p.session_started_at) < Duration::from_secs(3));
+            // Go uses IsConnectionCanceled for both RTC state and pending
+            // publication outcomes. API deletion and server shutdown fail both.
             // `participant.go:1661-1670`: RoomDeleted and ServerShutdown are absent
             // from that whitelist, and the join-deadline close is Go's `JoinTimeout`
             // (`room.go:524`) rather than `JoinFailed` (`roommanager.go:593`), which
@@ -730,7 +717,7 @@ impl Room {
                         += 1;
                 }
             }
-            let outcome = if publish_canceled {
+            let outcome = if state_canceled {
                 "cancel"
             } else {
                 "failure"
@@ -742,7 +729,7 @@ impl Room {
             );
             // A canceled publication contributes no duration. A failed close
             // charges each declaration, including siblings waiting on the same CID.
-            if !publish_canceled {
+            if !state_canceled {
                 for attempt in pending.clone().chain(p.queued.values().flatten()) {
                     self.lifecycle.record_stream_time(
                         "publish", &attempt.info, p.client.sdk, p.info.kind, 1,
