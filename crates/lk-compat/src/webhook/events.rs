@@ -289,6 +289,33 @@ mod tests {
     }
 
     #[test]
+    fn max_subscribed_quality_uses_sparse_track_and_canonical_mime() {
+        let event = crate::webhook::analytics::max_subscribed_quality(
+            rtc_core::events::MaxLayerEvent {
+                room_sid: room().sid,
+                room_name: room().name,
+                participant: participant().sid,
+                track: track().sid,
+                quality: VideoQuality::Medium,
+                width: 640,
+                height: 360,
+            },
+            "video/VP9".into(),
+        );
+        assert_eq!(event.r#type, 14);
+        assert_eq!(event.mime, "video/VP9");
+        assert_eq!(event.max_subscribed_video_quality, pb::VideoQuality::Medium as i32);
+        assert_eq!(event.participant.unwrap().identity, "");
+        assert_eq!(event.track.unwrap(), pb::TrackInfo {
+            sid: "TR_a".into(),
+            r#type: pb::TrackType::Video as i32,
+            width: 640,
+            height: 360,
+            ..Default::default()
+        });
+    }
+
+    #[test]
     fn max_layer_change_serializes_only_quality_and_dimensions() {
         let event = crate::webhook::analytics::max_layer_event(rtc_core::events::MaxLayerEvent {
             room_sid: room().sid,

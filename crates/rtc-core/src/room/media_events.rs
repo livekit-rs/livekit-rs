@@ -7,6 +7,14 @@ use crate::events::EngineEvent;
 use crate::media_api::MediaEvent;
 use crate::session::SdpType;
 
+fn video_layers<'a>(track: &'a TrackInfo, mime: &str) -> &'a [VideoLayer] {
+    track.codecs.iter()
+        .find(|c| c.mime_type.eq_ignore_ascii_case(mime))
+        .map(|c| c.layers.as_slice())
+        .filter(|layers| !layers.is_empty())
+        .unwrap_or(&track.layers)
+}
+
 impl Room {
     pub fn handle_media_event(&mut self, event: MediaEvent, now: Instant) {
         match event {
@@ -106,11 +114,7 @@ impl Room {
                 if track.kind != TrackKind::Video {
                     return;
                 }
-                let layers = track.codecs.iter()
-                    .find(|c| c.mime_type.eq_ignore_ascii_case(&mime_type))
-                    .map(|c| c.layers.as_slice())
-                    .filter(|layers| !layers.is_empty())
-                    .unwrap_or(&track.layers);
+                let layers = video_layers(track, &mime_type);
                 let quality = layers.iter()
                     .find(|l| spatial >= 0 && l.spatial_layer == spatial)
                     .map_or(VideoQuality::Off, |l| l.quality);
@@ -619,6 +623,36 @@ impl Room {
                         .get(&publisher)
                         .is_some_and(|p| !p.disable_dynacast)
                 {
+                    let p = &self.participants[&publisher];
+                    let receiver = p.published(&track_sid).or_else(|| {
+                        p.deferred_publications.iter().map(|d| &d.info).find(|t| t.sid == track_sid)
+                    });
+                    if let Some(track) = receiver.filter(|t| t.kind == TrackKind::Video) {
+                        for codec in &codecs {
+                            // The signaling adapter uses short names. Go analytics uses
+                            // the full MIME and a sparse track with top-level dimensions.
+                            let name = codec.codec.rsplit('/').next().unwrap_or_default();
+                            let mime = format!("video/{}", name.to_ascii_uppercase());
+                            let quality = codec.qualities.iter()
+                                .filter(|q| q.enabled)
+                                .map(|q| q.quality)
+                                .max()
+                                .unwrap_or(VideoQuality::Off);
+                            let (width, height) = video_layers(track, &mime).iter()
+                                .find(|layer| layer.quality == quality)
+                                .map_or((0, 0), |layer| (layer.width, layer.height));
+                            let event = crate::events::MaxLayerEvent {
+                                room_sid: self.info.sid.clone(),
+                                room_name: self.info.name.clone(),
+                                participant: publisher.clone(),
+                                track: track_sid.clone(),
+                                quality,
+                                width,
+                                height,
+                            };
+                            self.effects.push(Effect::MaxSubscribedQuality { event, mime });
+                        }
+                    }
                     self.signal(
                         &publisher,
                         SignalEvent::SubscribedQuality { track_sid, codecs },

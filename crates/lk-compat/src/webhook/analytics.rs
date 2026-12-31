@@ -96,6 +96,30 @@ pub(super) fn track_mute_event(event: rtc_core::events::TrackMuteEvent) -> Analy
     )
 }
 
+pub(super) fn max_subscribed_quality(
+    event: rtc_core::events::MaxLayerEvent,
+    mime: String,
+) -> AnalyticsEvent {
+    use lk_protocol::livekit::{TrackInfo, TrackType};
+    let mut record = track_event(
+        AnalyticsEventType::TrackMaxSubscribedVideoQuality,
+        &event.room_sid,
+        &event.room_name,
+        &event.participant,
+        None,
+        TrackInfo {
+            sid: event.track.0,
+            r#type: TrackType::Video as i32,
+            width: event.width,
+            height: event.height,
+            ..Default::default()
+        },
+    );
+    record.mime = mime;
+    record.max_subscribed_video_quality = crate::convert::video_quality_to_proto(event.quality);
+    record
+}
+
 pub(super) fn max_layer_event(event: rtc_core::events::MaxLayerEvent) -> AnalyticsEvent {
     use lk_protocol::livekit::{TrackInfo, TrackType, VideoLayer};
     track_event(

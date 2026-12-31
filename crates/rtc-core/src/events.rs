@@ -106,6 +106,8 @@ pub trait EventSink: Send + Sync + 'static {
     /// Accepted declarations, including queued replacements, before media arrives.
     fn track_publish_requested(&self, _event: TrackPublishRequestEvent) {}
     fn track_published_update(&self, _event: TrackSnapshotEvent) {}
+    /// Dynacast demand is independent of the layers currently arriving.
+    fn max_subscribed_quality(&self, _event: MaxLayerEvent, _mime: String) {}
     fn max_layer_changed(&self, _event: MaxLayerEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())

@@ -1592,6 +1592,9 @@ impl RoomTask {
             }
             Effect::TrackPublishRequested(event) => self.events.track_publish_requested(event),
             Effect::TrackPublishedUpdate(event) => self.events.track_published_update(event),
+            Effect::MaxSubscribedQuality { event, mime } => {
+                self.events.max_subscribed_quality(event, mime);
+            }
             Effect::MaxLayerChanged(event) => self.events.max_layer_changed(event),
             Effect::TrackMuteChanged(event) => self.events.track_mute_changed(event),
             Effect::Event(ev) => {

@@ -523,6 +523,10 @@ impl EventSink for RoutingEvents {
         self.downstream.track_published_update(event);
     }
 
+    fn max_subscribed_quality(&self, event: rtc_core::events::MaxLayerEvent, mime: String) {
+        self.downstream.max_subscribed_quality(event, mime);
+    }
+
     fn max_layer_changed(&self, event: rtc_core::events::MaxLayerEvent) {
         self.downstream.max_layer_changed(event);
     }

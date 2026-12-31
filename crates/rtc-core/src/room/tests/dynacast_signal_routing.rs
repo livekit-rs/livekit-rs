@@ -307,3 +307,92 @@ fn a_demand_for_a_participant_that_is_gone_is_not_signalled() {
         "no participant to address means no demand message"
     );
 }
+
+#[test]
+fn max_subscribed_quality_is_per_codec_and_respects_the_publisher_switch() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("alice", 17, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &publisher.sid, PcRole::Single);
+    let sid = video_owner_track(
+        &mut room,
+        now,
+        &publisher,
+        transport,
+        TrackKind::Video,
+        true,
+    );
+    room.take_effects();
+    let track = room
+        .participants
+        .get_mut(&publisher.sid)
+        .unwrap()
+        .published_mut(&sid)
+        .unwrap();
+    let layer = |width| VideoLayer {
+        quality: VideoQuality::High,
+        width,
+        height: 360,
+        bitrate: 0,
+        ssrc: 0,
+        spatial_layer: 0,
+        rid: String::new(),
+        repair_ssrc: 0,
+    };
+    track.layers = vec![layer(640)];
+    track.codecs = vec![TrackCodec {
+        mime_type: "video/vp8".into(),
+        mid: "0".into(),
+        cid: "a".into(),
+        sdp_cid: String::new(),
+        layers: vec![layer(720)],
+        layer_mode: Default::default(),
+    }];
+    let mut codecs = one_quality_codec();
+    codecs[0].codec = "vp8".into();
+    let mut fallback = codecs[0].clone();
+    fallback.codec = "h264".into();
+    codecs.push(fallback);
+    let mut paused = codecs[0].clone();
+    paused.codec = "av1".into();
+    paused.qualities[0].enabled = false;
+    codecs.push(paused);
+    for disabled in [false, true] {
+        room.participants
+            .get_mut(&publisher.sid)
+            .unwrap()
+            .disable_dynacast = disabled;
+        room.handle_media_event(
+            MediaEvent::SubscribedQuality {
+                publisher: publisher.sid.clone(),
+                track_sid: sid.clone(),
+                codecs: codecs.clone(),
+            },
+            now,
+        );
+        let effects = room.take_effects();
+        if disabled {
+            assert!(effects.is_empty());
+            continue;
+        }
+        let rows = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::MaxSubscribedQuality { event, mime } => {
+                    Some((mime.as_str(), event.quality, event.width, event.height))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("video/VP8", VideoQuality::High, 720, 360),
+                ("video/H264", VideoQuality::High, 640, 360),
+                ("video/AV1", VideoQuality::Off, 0, 0),
+            ]
+        );
+        assert!(matches!(effects.last(), Some(Effect::Signal {
+            event: SignalEvent::SubscribedQuality { codecs: signaled, .. }, ..
+        }) if signaled == &codecs));
+    }
+}

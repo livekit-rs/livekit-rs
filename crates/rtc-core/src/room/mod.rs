@@ -132,6 +132,10 @@ pub enum Effect {
     },
     Media(MediaCommand),
     Event(EngineEvent),
+    MaxSubscribedQuality {
+        event: crate::events::MaxLayerEvent,
+        mime: String,
+    },
     MaxLayerChanged(crate::events::MaxLayerEvent),
     TrackPublishedUpdate(crate::events::TrackSnapshotEvent),
     TrackPublishRequested(crate::events::TrackPublishRequestEvent),
