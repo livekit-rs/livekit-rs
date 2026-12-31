@@ -192,8 +192,11 @@ impl Selector {
             Some((previous, mask)) if previous == layer && current >= 0 => mask,
             _ => {
                 let mut mask = 0u32;
-                for (target, &(s, t)) in self.target_layers.iter().enumerate() {
-                    if s <= selected_spatial && t <= selected_temporal {
+                // Go computes the switch mask from ddwdt.DecodeTargets.
+                // A late packet may predate the subscriber's current templates.
+                for target in 0..parsed.structure.targets {
+                    let (s, t) = parsed.target_max_layer(target);
+                    if s <= usize::from(selected_spatial) && t <= usize::from(selected_temporal) {
                         mask |= 1u32 << target;
                     }
                 }
@@ -458,7 +461,7 @@ fn mismatched_chain_count_drops_only_the_incompatible_frame() {
 }
 
 #[test]
-fn delayed_frame_uses_subscriber_templates_after_target_count_changes() {
+fn delayed_frame_uses_subscriber_templates_and_packet_switch_targets() {
     use super::{PacketReceiver, RawDescriptor};
     let now = std::time::Instant::now();
     let parse = |rx: &mut PacketReceiver, raw: &[u8], generation| {
@@ -488,6 +491,25 @@ fn delayed_frame_uses_subscriber_templates_after_target_count_changes() {
             assert_eq!(&*late.unwrap().descriptor, &[0xc0, 0, 2, 0x66, 0x80]);
         }
         assert!(selector.select(&next, 1, 0, true, 0, 9000).is_some());
+    }
+
+    // Go Select after a pause. Both generations reuse keyframe 1, but
+    // target 1 was S1 on the delayed packet and is now S0.
+    let mut selector = Selector::default();
+    let mut old = PacketReceiver::default();
+    let mut current = PacketReceiver::default();
+    let key = parse(&mut old, two, 1);
+    let delayed = parse(&mut old, &[0xc0, 0, 2], 1);
+    let restart = parse(&mut current, &[0xc0, 0, 1, 0x80, 1, 0xe8, 0], 2);
+    let next = parse(&mut current, &[0xc0, 0, 3], 2);
+    for (packet, layer, time, expected) in [
+        (&key, -1, 3000, two),
+        (&restart, 0, 6000, &[0xc0, 0, 1, 0x80, 1, 0xe8, 0]),
+        (&delayed, -1, 9000, &[0xc0, 0, 2, 0x42]),
+        (&next, 0, 12000, &[0xc0, 0, 3, 0x42]),
+    ] {
+        let out = selector.select(packet, 0, 0, true, layer, time).unwrap();
+        assert_eq!(&*out.descriptor, expected);
     }
 }
 
