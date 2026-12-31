@@ -219,7 +219,8 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     };
     let delete = |through_launch_id| AgentWorkEvent::DeleteDispatch {
         through_launch_id,
-        job_ids: vec![],
+        pending_launches: HashSet::from([through_launch_id]),
+        job_ids: vec![if through_launch_id == 1 { "AJ_first" } else { "AJ_new" }.into()],
         key: key.clone(),
         room_sid: room.sid.clone(),
         dispatch_id: "AD_reuse".into(),
@@ -268,6 +269,26 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     let (jobs, _) = bridge.cleanup_queue.pop_front().unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].0, "AJ_new");
+
+    // Direct replacement has no intervening delete. The earlier launch
+    // must neither delay the replacement's drain nor be terminated by it.
+    bridge.runtime_event(launch(3));
+    let previous = bridge.queue.pop_front().unwrap();
+    bridge.committed(assigned(previous.clone(), "AJ_previous"), Some(0));
+    bridge.runtime_event(launch(4));
+    let replacement = bridge.queue.pop_front().unwrap();
+    bridge.committed(assigned(replacement, "AJ_new"), Some(0));
+    bridge.runtime_event(delete(4));
+    assert!(!bridge.cancelled(&previous));
+    bridge.reap_tombstones();
+    let (jobs, _) = bridge.cleanup_queue.pop_front().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, "AJ_new");
+    bridge.committed(assigned(previous, "AJ_previous_late"), Some(1));
+    bridge.reap_tombstones();
+    assert!(bridge.cleanup_queue.is_empty());
+    assert!(bridge.owned.contains_key("AJ_previous"));
+    assert!(bridge.owned.contains_key("AJ_previous_late"));
     state.agents.shutdown().await;
     state.manager.close_all().await;
     net.shutdown();
@@ -556,6 +577,7 @@ async fn participant_left_only_terminates_the_selected_job_even_during_commit() 
     bridge.committed(current, Some(0));
     drop(context);
     bridge.runtime_event(AgentWorkEvent::EvictFinishedDispatch {
+        job_ids: vec!["AJ_superseded".into()],
         room_sid: room.sid.clone(),
         dispatch_id: "AD_live".into(),
     });
@@ -590,6 +612,7 @@ async fn delete_remote_dispatch_uses_stored_jobs_even_without_live_workers() {
     let ids = ["AJ_pending", "AJ_finished", "AJ_cancelled"];
     bridge.runtime_event(AgentWorkEvent::DeleteDispatch {
         through_launch_id: 3,
+        pending_launches: HashSet::new(),
         key: RoomKey::new(ProjectId::local(), "stored"),
         room_sid: "RM_stored".into(),
         dispatch_id: "AD_stored".into(),

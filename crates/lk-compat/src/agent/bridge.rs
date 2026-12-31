@@ -226,10 +226,9 @@ impl Bridge {
     }
     fn cancelled(&self, context: &Launch) -> bool {
         self.closed.contains(&context.room_sid)
-            || self
-                .deleted
-                .get(&(context.room_sid.clone(), context.job.dispatch_id.clone()))
-                .is_some_and(|last| context.launch_id <= *last)
+            || self.launch_settle_receipts
+                .get(&(context.room_sid.clone(), context.launch_id))
+                .is_some_and(|pending| pending.deleted_through.is_some())
     }
     fn runtime_event(&mut self, event: AgentWorkEvent) {
         match event {
@@ -340,35 +339,38 @@ impl Bridge {
                     }
                 }
             }
-            AgentWorkEvent::EvictFinishedDispatch {
-                room_sid,
-                dispatch_id,
-            } => {
-                // Room eviction requires all launches to have settled. A newer
-                // job can already own the old identity, so never send TerminateJob.
-                self.owned.retain(|_, owned| {
-                    owned.deleted_through.is_some() || owned.room_sid != room_sid || owned.dispatch != dispatch_id
-                });
+            AgentWorkEvent::EvictFinishedDispatch { room_sid, dispatch_id, job_ids } => {
+                for id in job_ids {
+                    if self.owned.get(&id).is_some_and(|job| {
+                        job.room_sid == room_sid && job.dispatch == dispatch_id && job.deleted_through.is_none()
+                    }) {
+                        self.owned.remove(&id);
+                    }
+                }
             }
             AgentWorkEvent::DeleteDispatch {
                 through_launch_id,
+                pending_launches,
                 room_sid,
                 dispatch_id,
                 key,
                 job_ids,
             } => {
                 self.deleted.insert((room_sid.clone(), dispatch_id.clone()), through_launch_id);
-                for ((sid, seq), pending) in &mut self.launch_settle_receipts {
-                    if *sid == room_sid && pending.dispatch_id == dispatch_id && *seq <= through_launch_id {
+                // A same-ID replacement leaves the previous dispatch's jobs and
+                // outstanding launches alive. Only drain the removed object.
+                for seq in pending_launches {
+                    if let Some(pending) = self.launch_settle_receipts.get_mut(&(room_sid.clone(), seq))
+                        && pending.dispatch_id == dispatch_id
+                    {
                         pending.deleted_through.get_or_insert(through_launch_id);
                     }
                 }
-                // Go terminates every job in the deleted dispatch, including
-                // those no longer in the live worker registry. Remote routes
-                // need only a job ID. Reuse the normal ordered drain barrier.
-                if self.registry.cluster().is_some() {
-                    for (position, id) in job_ids.into_iter().enumerate() {
-                        self.owned.entry(id).or_insert_with(|| Owned {
+                let remote = self.registry.cluster().is_some();
+                for (position, id) in job_ids.into_iter().enumerate() {
+                    // Remote jobs no longer in the live registry still route by ID.
+                    if remote {
+                        self.owned.entry(id.clone()).or_insert_with(|| Owned {
                             launch_id: through_launch_id,
                             deleted_through: Some(through_launch_id),
                             position,
@@ -380,13 +382,12 @@ impl Bridge {
                             identity: String::new(),
                         });
                     }
-                }
-                for (id, owned) in &mut self.owned {
-                    if owned.room_sid == room_sid && owned.dispatch == dispatch_id
+                    if let Some(owned) = self.owned.get_mut(&id)
+                        && owned.room_sid == room_sid && owned.dispatch == dispatch_id
                         && owned.launch_id <= through_launch_id
                     {
                         owned.deleted_through.get_or_insert(through_launch_id);
-                        self.terminate_after_launch.insert(id.clone());
+                        self.terminate_after_launch.insert(id);
                     }
                 }
             }

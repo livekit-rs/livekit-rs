@@ -147,10 +147,13 @@ pub enum AgentWorkEvent {
     EvictFinishedDispatch {
         room_sid: RoomSid,
         dispatch_id: String,
+        job_ids: Vec<String>,
     },
     DeleteDispatch {
-        /// Only launches emitted through this room sequence belong to the deletion.
+        /// Identifies this deletion batch even if the dispatch ID is reused.
         through_launch_id: u64,
+        /// Only outstanding launches of the removed dispatch can add more jobs.
+        pending_launches: std::collections::HashSet<u64>,
         /// Jobs already appended, in the order returned by ListDispatch.
         job_ids: Vec<String>,
         key: RoomKey,

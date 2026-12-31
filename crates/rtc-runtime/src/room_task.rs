@@ -1244,6 +1244,7 @@ impl RoomTask {
                 if let Ok(record) = result.as_ref() {
                     self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
                         through_launch_id: self.agent_launch_seq,
+                        pending_launches: self.agent_inflight.get(&id).cloned().unwrap_or_default(),
                         job_ids: record.jobs.iter().map(|job| job.id.clone()).collect(),
                         key: self.room.key().clone(),
                         room_sid: self.room.sid().clone(),
@@ -1297,8 +1298,9 @@ impl RoomTask {
         // A join or publication during persistence can make a candidate busy.
         let evicted = self.dispatch_eviction(&dispatch.id)?;
         if let Some(id) = &evicted {
-            self.agent_dispatches.remove(id);
+            let finished = self.agent_dispatches.remove(id).expect("selected finished dispatch");
             self.emit_agent_work(crate::api::AgentWorkEvent::EvictFinishedDispatch {
+                job_ids: finished.jobs.into_iter().map(|job| job.id).collect(),
                 room_sid: self.room.sid().clone(),
                 dispatch_id: id.clone(),
             });
@@ -2602,6 +2604,8 @@ mod tests {
     #[tokio::test]
     async fn same_id_dynamic_dispatch_replaces_without_counting_toward_cap() {
         let (manager, net) = dispatch_manager_with_limit(1).await;
+        let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
+        manager.attach_agent_events(events).unwrap();
         let key = RoomKey::new(ProjectId::local(), "replace");
         manager
             .create_room(key.clone(), Default::default())
@@ -2639,6 +2643,13 @@ mod tests {
                 .await,
             Err(ApiError::ResourceExhausted(_))
         ));
+        let (_, previous) = next_launch(&mut receiver).await;
+        let (_, replacement) = next_launch(&mut receiver).await;
+        manager.delete_agent_dispatch(&key, &default_id).await.unwrap();
+        let Some(crate::api::AgentWorkEvent::DeleteDispatch { pending_launches, .. }) =
+            receiver.recv().await else { panic!("expected dispatch deletion") };
+        assert_ne!(previous, replacement);
+        assert_eq!(pending_launches, HashSet::from([replacement]));
         manager.close_all().await;
         net.shutdown();
     }
@@ -3053,7 +3064,7 @@ mod tests {
         );
         assert!(matches!(
             receiver.recv().await,
-            Some(crate::api::AgentWorkEvent::EvictFinishedDispatch { room_sid, dispatch_id })
+            Some(crate::api::AgentWorkEvent::EvictFinishedDispatch { room_sid, dispatch_id, .. })
                 if room_sid == room.sid && dispatch_id == default_id
         ));
         manager.close_all().await;
