@@ -50,6 +50,62 @@ pub(crate) trait PacketSink {
     fn send(&mut self, packet: OutgoingPacket);
 }
 
+// Split only the source RTP packet that exceeds the subscriber budget.
+// A fragment of a FU can start/end a NAL only if the source FU did.
+fn split_h26x(payload: &[u8], hevc: bool, mtu: usize, out: &mut Vec<Vec<u8>>) -> Option<()> {
+    let first = *payload.first()?;
+    if payload.len() <= mtu {
+        out.push(payload.to_vec());
+        return Some(());
+    }
+    let kind = if hevc { (first >> 1) & 63 } else { first & 31 };
+    let header_len = if hevc { 2 } else { 1 };
+    let body = payload.get(header_len..)?;
+    if matches!((hevc, kind), (false, 24) | (true, 48)) {
+        let mut units = body;
+        while !units.is_empty() {
+            let [hi, lo, rest @ ..] = units else { return None };
+            let size = usize::from(u16::from_be_bytes([*hi, *lo]));
+            let unit = rest.get(..size)?;
+            // Aggregation packets contain only complete, non-nested NALs.
+            if size < header_len {
+                return None;
+            }
+            let nested = if hevc { (unit[0] >> 1) & 63 >= 48 } else { unit[0] & 31 >= 24 };
+            if nested {
+                return None;
+            }
+            split_h26x(unit, hevc, mtu, out)?;
+            units = &rest[size..];
+        }
+        return Some(());
+    }
+    let (indicator, flags, bytes) = match (hevc, kind) {
+        (false, 28) | (true, 49) => (first, *body.first()?, &body[1..]),
+        (false, 1..=23) => ((first & 0xe0) | 28, kind | 0xc0, body),
+        (true, 0..=47) => ((first & 0x81) | (49 << 1), kind | 0xc0, body),
+        _ => return None,
+    };
+    if mtu <= header_len + 1 || bytes.is_empty() {
+        return None;
+    }
+    let pieces = bytes.chunks(mtu - header_len - 1);
+    let count = pieces.len();
+    for (i, piece) in pieces.enumerate() {
+        let mut packet = Vec::with_capacity(header_len + 1 + piece.len());
+        packet.push(indicator);
+        if hevc {
+            packet.push(payload[1]);
+        }
+        let start = if i == 0 { flags & 0x80 } else { 0 };
+        let end = if i + 1 == count { flags & 0x40 } else { 0 };
+        packet.push((flags & 0x3f) | start | end);
+        packet.extend_from_slice(piece);
+        out.push(packet);
+    }
+    Some(())
+}
+
 impl Payloader {
     pub(crate) fn new(spec: CodecSpec, vp9_mode: Vp9PacketizerMode) -> Self {
         let mut pack = CodecPacketizer::new(spec.codec, vp9_mode);
@@ -84,16 +140,32 @@ impl Payloader {
             ext_vals.user_values.remove::<crate::media::H26xForwarding>();
         }
 
-        // Keep source packet boundaries for retransmission. Fall back to
-        // packetizing the entire frame if any source packet exceeds the MTU.
         let original = ext_vals.user_values.get::<crate::media::H26xFragments>()
-            .filter(|parts| h26x && parts.0.iter().all(|p| !p.payload.is_empty() && p.payload.len() <= mtu))
+            .filter(|_| h26x)
             .cloned();
         if h26x {
             ext_vals.user_values.remove::<crate::media::H26xFragments>();
         }
         let fragments = ext_vals.user_values.get::<crate::media::Vp8Fragments>();
         let mut sources = Vec::new();
+        let preserved = original.as_ref().and_then(|parts| {
+            let mut packets = Vec::with_capacity(parts.0.len());
+            let hevc = matches!(self.pack, CodecPacketizer::H265(_));
+            for (index, part) in parts.0.iter().enumerate() {
+                // The negotiated packetizer owns DONL and DOND insertion.
+                if part.payload.len() > mtu
+                    && matches!(&self.pack, CodecPacketizer::H265(p) if p.uses_donl())
+                {
+                    return None;
+                }
+                split_h26x(&part.payload, hevc, mtu, &mut packets)?;
+                sources.resize(packets.len(), (part.received, parts.0.len() - 1 - index));
+            }
+            Some(packets)
+        });
+        if preserved.is_none() {
+            sources.clear();
+        }
         let mut forwarding_vp9 = false;
         let chunks = if let (crate::packet::CodecPacketizer::Vp9(packetizer), Some(hint)) = (
             &mut self.pack,
@@ -116,11 +188,8 @@ impl Payloader {
                 fragments,
                 &mut sources,
             )?
-        } else if let Some(parts) = &original {
-            parts.0.iter().enumerate().map(|(index, part)| {
-                sources.push((part.received, parts.0.len() - 1 - index));
-                part.payload.to_vec()
-            }).collect()
+        } else if let Some(packets) = preserved {
+            packets
         } else if h26x {
             match &mut self.pack {
                 CodecPacketizer::H264(p) => p.packetize_units(mtu, data.as_ref(), true)?,
@@ -137,8 +206,11 @@ impl Payloader {
             let first = idx == 0;
 
             let previous_data = sink.last_packet();
-            let marker = if let Some(parts) = &original {
-                parts.0[idx].marker
+            let source = original.as_ref().and_then(|parts| {
+                sources.get(idx).map(|&(_, distance)| &parts.0[parts.0.len() - 1 - distance])
+            });
+            let marker = if let Some(part) = source {
+                part.marker && (last || sources[idx + 1].1 != sources[idx].1)
             } else {
                 self.pack.is_marker(data.as_slice(), previous_data, last)
                     || (self.pack.marks_talkspurt() && start_of_talk_spurt)
@@ -151,7 +223,9 @@ impl Payloader {
             let mut pkt_ext_vals = ext_vals.clone();
             // FlexFEC latches key status from the parameter set onward.
             // Never backdate the frame flag to earlier packets such as SEI.
-            if original.as_ref().is_some_and(|parts| !parts.0[idx].key_frame) {
+            if source.is_some_and(|part| {
+                !part.key_frame || (!first && sources[idx - 1].1 == sources[idx].1)
+            }) {
                 pkt_ext_vals.user_values.remove::<crate::FecKeyFrame>();
             }
             let mut source_at = wallclock;
@@ -162,8 +236,8 @@ impl Payloader {
                 // A frame's merged capture time can belong to its last packet.
                 // Preserve each source extension on its first outgoing piece only.
                 if first || sources[idx - 1].1 != distance {
-                    let capture = if let Some(parts) = &original {
-                        parts.0[idx].capture
+                    let capture = if let Some(part) = source {
+                        part.capture
                     } else if forwarding_vp9 {
                         ext_vals.user_values.get::<crate::media::Vp9Fragments>()
                             .and_then(|layout| layout.0.iter().rev().nth(distance))
@@ -338,6 +412,22 @@ mod frame_custom_tests {
         }
     }
     #[test]
+    fn h26x_mtu_split_preserves_fu_edges_and_aggregate_units() {
+        let mut out = Vec::new();
+        super::split_h26x(&[0x7c, 0x85, 1, 2, 3, 4], false, 4, &mut out).unwrap();
+        assert_eq!(out, [[0x7c, 0x85, 1, 2], [0x7c, 5, 3, 4]]);
+        out.clear();
+        super::split_h26x(&[98, 1, 0x53, 1, 2, 3, 4], true, 5, &mut out).unwrap();
+        assert_eq!(out, [[98, 1, 19, 1, 2], [98, 1, 0x53, 3, 4]]);
+        out.clear();
+        super::split_h26x(&[24, 0, 2, 103, 1, 0, 2, 104, 2], false, 6, &mut out).unwrap();
+        assert_eq!(out, [[103, 1], [104, 2]]);
+        out.clear();
+        super::split_h26x(&[96, 1, 0, 2, 66, 1, 0, 2, 68, 1], true, 6, &mut out).unwrap();
+        assert_eq!(out, [[66, 1], [68, 1]]);
+    }
+
+    #[test]
     fn h26x_fec_starts_at_parameter_set_not_preceding_sei() {
         for (codec, units) in [
             (Codec::H264, [0x06, 0x67, 0x65]),
@@ -352,34 +442,52 @@ mod frame_custom_tests {
             let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
             let mut sink = Sink::default();
             let now = Instant::now();
-            let parts = units.map(|unit| crate::media::H26xFragment {
-                payload: [unit, 1, 2].into(),
-                received: now,
-                capture: None,
-                marker: unit == units[2],
-                key_frame: unit == units[1],
-            });
-            let mut values = ExtensionValues::default();
-            values.user_values.set(crate::media::H26xForwarding);
-            values.user_values.set(crate::media::H26xFragments(parts.into()));
-            values.user_values.set(crate::FecKeyFrame);
-            payloader.push_sample(ToPayload {
-                pt: Pt::new_with_value(96),
-                rid: None,
-                wallclock: now,
-                rtp_time: MediaTime::from_millis(10),
-                not_before: None,
-                start_of_talk_spurt: false,
-                source_sequence: None,
-                sequence_gap: 0,
-                dropped_slot: None,
-                data: units.into_iter().flat_map(|u| [0, 0, 0, 1, u, 1, 2]).collect::<Vec<_>>().into(),
-                ext_vals: values,
-            }, 1200, &mut sink).unwrap();
-            let flags: Vec<_> = sink.0.iter().map(|packet| {
-                packet.ext_vals.user_values.get::<crate::FecKeyFrame>().is_some()
-            }).collect();
-            assert_eq!(flags, [false, true, false], "{codec:?}");
+            for (mtu, expected) in [
+                (1200, &[false, true, false][..]),
+                (7, &[false, true, false, false][..]),
+            ] {
+                sink.0.clear();
+                let parts = units.map(|unit| crate::media::H26xFragment {
+                    payload: if unit == units[2] {
+                        [unit, 1, 2, 3, 4, 5, 6, 7, 8, 9].into()
+                    } else {
+                        [unit, 1, 2].into()
+                    },
+                    received: now + std::time::Duration::from_millis(unit.into()),
+                    capture: None,
+                    marker: unit == units[2],
+                    key_frame: unit == units[1],
+                });
+                let data: Vec<_> = parts.iter().flat_map(|part| {
+                    [0, 0, 0, 1].into_iter().chain(part.payload.iter().copied())
+                }).collect();
+                let mut values = ExtensionValues::default();
+                values.user_values.set(crate::media::H26xForwarding);
+                values.user_values.set(crate::media::H26xFragments(parts.into()));
+                values.user_values.set(crate::FecKeyFrame);
+                payloader.push_sample(ToPayload {
+                    pt: Pt::new_with_value(96),
+                    rid: None,
+                    wallclock: now,
+                    rtp_time: MediaTime::from_millis(10),
+                    not_before: None,
+                    start_of_talk_spurt: false,
+                    source_sequence: None,
+                    sequence_gap: 0,
+                    dropped_slot: None,
+                    data: data.into(),
+                    ext_vals: values,
+                }, mtu, &mut sink).unwrap();
+                let flags: Vec<_> = sink.0.iter().map(|packet| {
+                    packet.ext_vals.user_values.get::<crate::FecKeyFrame>().is_some()
+                }).collect();
+                assert_eq!(flags, expected, "{codec:?} mtu={mtu}");
+                for (i, packet) in sink.0.iter().enumerate() {
+                    assert!(packet.payload.len() <= mtu);
+                    assert_eq!(packet.marker, i + 1 == expected.len());
+                    assert_eq!(packet.source_at, now + std::time::Duration::from_millis(units[i.min(2)].into()));
+                }
+            }
         }
     }
 

@@ -184,6 +184,10 @@ impl Default for H265Packetizer {
 }
 
 impl H265Packetizer {
+    pub(super) fn uses_donl(&self) -> bool {
+        self.donl.is_some()
+    }
+
     /// with_donl enables or disables DONL (Decoding Order Number) fields in RTP packets.
     /// DONL should be enabled when `sprop-max-don-diff` > 0 in the SDP (RFC 7798 §7.1).
     /// When enabled, DONL fields are included in Single NAL, FU, and AP packets.
