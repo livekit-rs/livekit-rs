@@ -633,3 +633,42 @@ fn replay_keeps_sequenced_packets_deduplicated_during_live_fanout() {
         vec![vec![1], vec![2]]
     );
 }
+
+#[test]
+fn active_one_shot_accepts_unlabeled_messages_before_reliable_replay() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("pub", 17, true), now).unwrap();
+    room.data = Arc::new(SeqData(0));
+    room.take_effects();
+    let (ordinary, _) = active_but_unreplayed_subscriber(&mut room, now);
+    let mut params = params("whip", 17, true);
+    params.capabilities.one_shot = true;
+    let whip = room.join(params, now).unwrap();
+    let primary = transport_of(&room.take_effects(), &whip.sid, PcRole::Single);
+    room.data_received(&publisher.sid, DataKind::Reliable, "", b"before");
+    assert!(bodies_for(&room.take_effects(), &whip.sid).is_empty());
+
+    room.handle_media_event(
+        MediaEvent::TransportConnected {
+            participant: whip.sid.clone(),
+            transport: primary,
+        },
+        now,
+    );
+    room.take_effects();
+    assert!(room.participants[&whip.sid].is_active());
+    assert!(!room.participants[&whip.sid].can_write_reliable);
+    for label in ["", "custom", "_reliable"] {
+        room.data_received(&publisher.sid, DataKind::Reliable, label, b"packet");
+        let effects = room.take_effects();
+        assert!(bodies_for(&effects, &ordinary).is_empty());
+        assert!(bodies_for(&effects, &publisher.sid).is_empty());
+        let packets = bodies_for(&effects, &whip.sid);
+        if label == "_reliable" {
+            assert!(packets.is_empty());
+        } else {
+            assert_eq!(packets, vec![b"packet".to_vec()]);
+        }
+        assert_eq!(queue_state(&room, &whip.sid), (0, 0));
+    }
+}

@@ -184,7 +184,7 @@ impl Room {
             return;
         }
         self.route_data(
-            Some(sid),
+            Some((sid, label)),
             kind,
             payload,
             &destination_identities,
@@ -196,13 +196,17 @@ impl Room {
     /// Deliver to every eligible participant except the sender.
     pub(super) fn route_data(
         &mut self,
-        sender: Option<&ParticipantSid>,
+        source: Option<(&ParticipantSid, &str)>,
         kind: DataKind,
         payload: Vec<u8>,
         destination_identities: &[Identity],
         destination_sids: &[ParticipantSid],
         sequence: u32,
     ) {
+        let sender = source.map(|(sid, _)| sid);
+        // Data-track frames were dispatched before packet routing. Every
+        // other nonstandard label (including the empty string) carries raw data.
+        let unlabeled = source.is_some_and(|(_, label)| !matches!(label, "_reliable" | "_lossy"));
         let sequenced = sequence != 0;
         let targeted = !destination_identities.is_empty() || !destination_sids.is_empty();
         let recipients: Vec<ParticipantSid> = self
@@ -242,7 +246,10 @@ impl Room {
             }
             if kind == DataKind::Reliable && !sequenced {
                 let p = self.participants.get_mut(&to).expect("captured recipient");
-                if !p.can_write_reliable && !p.joining_replay_in_progress {
+                // Go SendDataMessageUnlabeled checks only ACTIVE on a one-shot
+                // receiver. Its raw writer does not depend on reliable replay.
+                let raw_delivery = unlabeled && p.capabilities.one_shot;
+                if !raw_delivery && !p.can_write_reliable && !p.joining_replay_in_progress {
                     // v1.14.1 `participant.go:4612-4616`: only a server-originated message may
                     // occupy the unsequenced join queue. A publisher's forward is attributed --
                     // `room.go:2380` passes `dp.GetParticipantSid()`, which `participant.go:2693`
