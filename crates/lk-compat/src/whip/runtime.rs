@@ -271,9 +271,16 @@ impl WhipSessions {
                 })
                 .cloned()
                 .collect();
-            if !candidates.is_empty() {
+            // With PSRPC installed, reaching this handler already proves delivery.
+            // The session can close while its registered handler drains. Only
+            // the local HTTP path needs to wait for an identity topic to open.
+            let delivered = self.lifecycle.read().expect("WHIP topics lock").is_some();
+            if delivered || !candidates.is_empty() {
                 if !self.manager.room_exists(room) {
                     return Err(Failure::RoomNotFound);
+                }
+                if candidates.is_empty() {
+                    return Err(Failure::NotFound);
                 }
                 let current = tokio::time::timeout_at(
                     deadline.into(),
@@ -369,10 +376,11 @@ impl WhipSessions {
     ) -> Result<(), Failure> {
         // Only an actual registered identity topic can run DeleteSession.
         // Once reached, source accepts a stale/mismatched SID as a no-op.
-        let r = self.topic(room, identity, deadline).await?;
-        if r.sid != *sid {
-            return Ok(());
-        }
+        let r = match self.topic(room, identity, deadline).await {
+            Ok(r) if r.sid == *sid => r,
+            Ok(_) | Err(Failure::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout_at(
             deadline.into(),

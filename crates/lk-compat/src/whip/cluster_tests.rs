@@ -133,6 +133,24 @@ async fn participant_generation_retirement_preserves_replacement_and_shutdown_re
             .0,
         new
     );
+    // The topic still accepts RPCs while the participant is gone.
+    let missing = rpc.delete(&room, &identity, &old).await.unwrap_err();
+    assert!(matches!(missing, Failure::Remote(e)
+        if e.code == "not_found" && e.message == "requested room does not exist"));
+    state
+        .manager
+        .create_room(room.clone(), Default::default())
+        .await
+        .unwrap();
+    rpc.delete(&room, &identity, &old).await.unwrap();
+    let trickle = rpc
+        .trickle(&room, &identity, &old, String::new(), String::new())
+        .await;
+    let restart = rpc.restart(&room, &identity, &old, String::new()).await;
+    for error in [trickle.unwrap_err(), restart.unwrap_err()] {
+        assert!(matches!(error, Failure::Remote(e)
+            if e.code == "not_found" && e.message == "participant does not exist"));
+    }
     hook.closed(&room, &identity, &new).await;
     assert!(rpc.groups.lock().await.is_empty());
     state.manager.close_all().await;
