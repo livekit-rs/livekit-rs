@@ -1152,7 +1152,7 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
             updated_at_ns: 1,
             participant_identity: "inflight-agent".into(),
             worker_id: "AW_fixture".into(),
-            agent_id: String::new(),
+            ..Default::default()
         },
     };
     manager

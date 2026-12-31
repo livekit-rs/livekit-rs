@@ -753,7 +753,13 @@ pub(crate) fn to_proto(job: &AgentJobRecord) -> pb::Job {
             participant_identity: job.state.participant_identity.clone(),
             worker_id: job.state.worker_id.clone(),
             agent_id: job.state.agent_id.clone(),
-            ..Default::default()
+            reason: job.state.reason,
+            attempts: job.state.attempts,
+            first_started_at: job.state.first_started_at_ns,
+            agent_failed_attempts_ns: job.state.agent_failed_attempts_ns,
+            workers_asked: job.state.workers_asked,
+            join_reported_at: job.state.join_reported_at_ns,
+            join_abandoned_at: job.state.join_abandoned_at_ns,
         }),
         created_at: 0,
     }
@@ -789,6 +795,13 @@ fn to_record(job: &pb::Job) -> AgentJobRecord {
             participant_identity: state.participant_identity.clone(),
             worker_id: state.worker_id.clone(),
             agent_id: state.agent_id.clone(),
+            reason: state.reason,
+            attempts: state.attempts,
+            first_started_at_ns: state.first_started_at,
+            agent_failed_attempts_ns: state.agent_failed_attempts_ns,
+            workers_asked: state.workers_asked,
+            join_reported_at_ns: state.join_reported_at,
+            join_abandoned_at_ns: state.join_abandoned_at,
         },
     }
 }

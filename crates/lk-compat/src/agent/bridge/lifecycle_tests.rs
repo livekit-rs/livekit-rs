@@ -152,3 +152,22 @@ async fn room_sid_scoped_receipts_and_queued_fanout_do_not_cross_same_name_repla
     state.manager.close_all().await;
     net.shutdown();
 }
+
+#[test]
+fn dispatch_listing_keeps_worker_attempt_and_join_state() {
+    let job = pb::Job {
+        room: Some(pb::Room::default()),
+        state: Some(pb::JobState {
+            reason: 1,
+            attempts: 3,
+            first_started_at: 11,
+            agent_failed_attempts_ns: 22,
+            workers_asked: 5,
+            join_reported_at: 33,
+            join_abandoned_at: 44,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(to_proto(&to_record(&job)).state, job.state);
+}

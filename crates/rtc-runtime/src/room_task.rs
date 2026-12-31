@@ -2556,7 +2556,7 @@ mod tests {
                 updated_at_ns: 1,
                 participant_identity: String::new(),
                 worker_id: "AW_fixture".into(),
-                agent_id: String::new(),
+                ..Default::default()
             },
         };
         manager
@@ -2737,7 +2737,7 @@ mod tests {
                 updated_at_ns: 1,
                 participant_identity: String::new(),
                 worker_id: "AW_fixture".into(),
-                agent_id: String::new(),
+                ..Default::default()
             },
         };
         manager
@@ -2957,7 +2957,7 @@ mod tests {
                 updated_at_ns: 1,
                 participant_identity: String::new(),
                 worker_id: "AW_fixture".into(),
-                agent_id: String::new(),
+                ..Default::default()
             },
         }
     }
@@ -3557,7 +3557,7 @@ mod room_playout_consumer_tests {
                 updated_at_ns: 1,
                 participant_identity: "agent".into(),
                 worker_id: "AW_fixture".into(),
-                agent_id: String::new(),
+                ..Default::default()
             },
         };
         manager

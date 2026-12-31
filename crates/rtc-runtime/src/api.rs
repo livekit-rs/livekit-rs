@@ -83,7 +83,7 @@ pub struct AgentDispatchRecord {
 }
 
 /// Protocol-neutral worker assignment result; no protobuf types enter runtime.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentJobState {
     pub status: i32,
     pub error: String,
@@ -95,6 +95,14 @@ pub struct AgentJobState {
     pub participant_identity: String,
     pub worker_id: String,
     pub agent_id: String,
+    /// Keep the worker's numeric JobStateReason, including newer enum values.
+    pub reason: i32,
+    pub attempts: u32,
+    pub first_started_at_ns: i64,
+    pub agent_failed_attempts_ns: i64,
+    pub workers_asked: u32,
+    pub join_reported_at_ns: i64,
+    pub join_abandoned_at_ns: i64,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentJobRecord {
