@@ -549,6 +549,30 @@ fn replay_filters_later_private_packets_and_evicts_by_room_byte_budget() {
 }
 
 #[test]
+fn delayed_room_tick_preserves_subscriber_and_replay_cache_cadence() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("pub", 17, true), now).unwrap();
+    room.take_effects();
+    let (sub, primary) = active_but_unreplayed_subscriber(&mut room, now);
+    for (seq, offset) in [(1, 1), (2, 10)] {
+        room.data = Arc::new(SeqData(seq));
+        room.data_received_at(
+            &publisher.sid,
+            DataKind::Reliable,
+            "_reliable",
+            &[seq as u8],
+            now + Duration::from_secs(offset),
+        );
+    }
+    room.tick(now + Duration::from_secs(11));
+    assert_eq!(room.next_batch_flush, now + Duration::from_secs(12));
+    room.tick(now + Duration::from_secs(20));
+    room.take_effects();
+    room.primary_transport_established(&sub, primary);
+    assert_eq!(replay_bodies(&room.take_effects(), &sub), vec![vec![2]]);
+}
+
+#[test]
 fn age_prune_keeps_the_exact_ttl_boundary() {
     let (mut room, now) = room();
     let publisher = room.join(params("pub", 17, true), now).unwrap();

@@ -55,7 +55,7 @@ impl ReliableCache {
             {
                 self.pop();
             }
-            self.next_prune = now + CACHE_TTL;
+            self.next_prune = next_room_tick(self.next_prune, now, CACHE_TTL);
         }
         self.next_prune
     }

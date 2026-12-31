@@ -55,6 +55,15 @@ const UPDATE_BATCH_INTERVAL: Duration = Duration::from_secs(3);
 /// Go `roomUpdateInterval` (`pkg/rtc/room.go:68`): the shortest spacing between two room
 /// publishes, measured from the publish that last changed the object.
 const ROOM_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
+
+// Room.changeUpdateWorker uses periodic Go tickers. Skip missed ticks
+// without shifting subsequent deadlines by the worker's scheduling delay.
+fn next_room_tick(due: Instant, now: Instant, period: Duration) -> Instant {
+    let late = now.duration_since(due);
+    let phase = (late.as_nanos() % period.as_nanos()) as u64;
+    now + (period - Duration::from_nanos(phase))
+}
+
 /// A participant must reach ACTIVE within this time.
 const JOIN_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a transport failure the participant is closed unless it resumes.
@@ -544,7 +553,8 @@ impl Room {
         self.flush_due_publisher_updates(now);
         if now >= self.next_batch_flush {
             self.flush_batched_updates(now);
-            self.next_batch_flush = now + UPDATE_BATCH_INTERVAL;
+            self.next_batch_flush =
+                next_room_tick(self.next_batch_flush, now, UPDATE_BATCH_INTERVAL);
         }
         // Go's ticker branch (`protoproxy.go:143-157`): the rebuild is attempted only when the
         // ticker fires, and only while something is dirty and the window since the last changed push
