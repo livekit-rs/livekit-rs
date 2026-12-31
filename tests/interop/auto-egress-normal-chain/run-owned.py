@@ -6,6 +6,7 @@ per engine. Every leg is observed through the worker's JSONL witness, public
 RoomService/Egress Twirp reads and the captured webhooks; nothing is inferred.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import hmac
@@ -2175,19 +2176,27 @@ class Engine:
             return False
 
     # ---------- legs ------------------------------------------------------
-    def run_node(self, script, extra_env, timeout=200):
-        path = self.dir / ("out-" + Path(script).stem + "-" + str(int(time.time())) + ".jsonl")
+    def run_node(self, script, extra_env, timeout=200, *, stop=None):
+        path = self.dir / ("out-" + Path(script).stem + "-" + str(time.time_ns()) + ".jsonl")
         with path.open("wb") as fh:
             proc = subprocess.Popen([self.node_bin, str(HERE / script)],
                                     env=dict(self.env, **extra_env), stdout=fh,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                     start_new_session=True)
             try:
-                rc = proc.wait(timeout=timeout)
+                deadline = time.monotonic() + timeout
+                while proc.poll() is None and stop is not None and not stop.wait(.1):
+                    if time.monotonic() >= deadline:
+                        break
+                rc = proc.wait(timeout=max(0, deadline - time.monotonic())
+                               if stop is None or not stop.is_set() else 0)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait()
-                rc = "TIMEOUT"
+                rc = "CANCELLED" if stop is not None and stop.is_set() else "TIMEOUT"
         rows = []
         for line in path.read_text().splitlines():
             if line.startswith("{"):
@@ -2362,7 +2371,7 @@ class Engine:
         return out
 
     def listing(self, service, method, body, list_key="items", volatile=VOLATILE_ITEMS,
-                deep=None, drop=None):
+                deep=None, drop=None, reply=None):
         """One public read reduced to status + an order-independent item multiset.
 
         The Go store answers ListEgress/ListRooms/ListParticipants straight out of a Redis
@@ -2373,7 +2382,7 @@ class Engine:
         `drop` is a set of pre-leg ids removed from the raw payload *before* normalisation, which
         is what turns a whole-store read into a read of this leg's own rows (see `leg`).
         """
-        status, payload = self.twirp(service, method, body)
+        status, payload = reply if reply is not None else self.twirp(service, method, body)
         if isinstance(payload, dict) and isinstance(payload.get(list_key), list):
             items = payload[list_key]
             hidden = 0
@@ -3498,21 +3507,13 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
     tok = token("pub-" + room, room, preset=preset, room_config=room_config, recorder=recorder)
     publishes, live, live_settled = [], [], []
 
-    def peers():
-        """The participants this leg's own publisher identity currently holds in the room."""
-        status, payload = engine.twirp("RoomService", "ListParticipants", {"room": room})
+    def peers(reply):
+        status, payload = reply
         rows = (payload.get("participants") or []) if isinstance(payload, dict) else []
         return [p for p in rows if status == 200 and p.get("identity") == "pub-" + room]
 
-    def published():
-        """Tracks of a *connected* publisher, which is the state the live read has to date.
-
-        Filtering on the identity and the ACTIVE state is what makes a repeated-session leg grade one
-        publication at a time: a room can otherwise answer with the departing peer's rows, or with a
-        peer that has joined but not announced anything yet, and neither is this session's publication.
-        """
-        return [t for p in peers() if p.get("state") == "ACTIVE"
-                for t in (p.get("tracks") or [])]
+    def read():
+        return engine.twirp("RoomService", "ListParticipants", {"room": room})
 
     for _ in range(sessions):
         # Before every session, not just between them: a leg that reuses an earlier leg's room can
@@ -3521,7 +3522,7 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
         # track, so the wait returns at once, and the graded read that follows is answered either by
         # the departing peer or by this session's peer before it has announced anything. Waiting for
         # the identity to be absent is also what makes the launch count attributable to this leg.
-        engine.wait(lambda: not peers(), "no publisher of this identity in the room", 30)
+        engine.wait(lambda: not peers(read()), "no publisher of this identity in the room", 30)
         # A leg that records needs the publisher to still be there when the worker's subscribe session
         # opens, so it may ask for a longer session than the run default.
         seconds = max(engine.publish_seconds, publish_seconds or 0)
@@ -3545,27 +3546,43 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
         # Read the room while the publisher is still in it: a read taken after the session closed
         # grades what a departing participant's teardown leaves behind, which is a different claim
         # from the one this leg makes. `tracks` below still records the later read separately.
-        holder = []
-        thread = threading.Thread(target=lambda: holder.append(
-            engine.run_node(script, env)))
-        thread.start()
-        try:
-            engine.wait(published, "publisher track present in the room", 60)
-            # A publication enters the store muted and the server clears the flag when it first sees
-            # the media, so a read taken the instant the track is listed lands inside that window on
-            # either engine and dates nothing. Wait for the window to pass, then take the graded read:
-            # whether the flag cleared is a figure the live column itself reports, so an engine that
-            # leaves a flowing track muted still differs from the oracle here. `live_settled` is filed
-            # only to say whether each side was still inside the window when the wait gave up.
-            live_settled.append(engine.poll_until(
-                lambda: all(t.get("muted") is False for t in published()
-                            if t.get("type") == "AUDIO"), 10))
-            live.append(engine.listing("RoomService", "ListParticipants", {"room": room},
-                                       "participants",
-                                       deep=participants_read(LIVE_SESSION_TRANSIENT)))
-        finally:
-            thread.join()
-        rc, rows, name = holder[0]
+        stop = threading.Event()
+        snapshot = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            publisher = pool.submit(engine.run_node, script, dict(env, RECORD_PROGRESS="1"), stop=stop)
+
+            def observe():
+                nonlocal snapshot
+                if publisher.done():
+                    raise RuntimeError("publisher exited before live read")
+                reply = read()
+                tracks = [t for p in peers(reply) if p.get("state") == "ACTIVE"
+                          for t in (p.get("tracks") or [])]
+                snapshot = reply if tracks else None
+                return tracks
+
+            def settled():
+                # Both SDK and WHIP publish audio. An absent publisher or a
+                # video-only intermediate listing cannot prove unmuted audio.
+                audio = [t for t in observe() if t.get("type") == "AUDIO"]
+                return bool(audio) and all(t.get("muted") is False for t in audio)
+
+            try:
+                engine.wait(observe, "publisher track present in the room", 60)
+                live_settled.append(engine.poll_until(settled, 10))
+                if snapshot is None:
+                    raise RuntimeError("publisher disappeared before live read")
+                # Grade the very response that witnessed this live session.
+                live.append(engine.listing("RoomService", "ListParticipants", {"room": room},
+                                           "participants", deep=participants_read(LIVE_SESSION_TRANSIENT),
+                                           reply=snapshot))
+            except Exception as exc:
+                stop.set()
+                rc, rows, name = publisher.result()
+                stages = [r["stage"] for r in rows if r.get("phase") == "progress"]
+                raise RuntimeError(f"{exc} ({script}, exit={rc}, log={name}, "
+                                   f"stage={stages[-1] if stages else 'unknown'})") from exc
+            rc, rows, name = publisher.result()
         kept = [norm(r, keep) for r in rows if accepted(r)]
         # `whip-publisher.mjs` ends with one {"legs": [...]} report while `publisher.mjs` prints its
         # figures directly, so the wrapper is unwrapped here: both scripts then contribute one row

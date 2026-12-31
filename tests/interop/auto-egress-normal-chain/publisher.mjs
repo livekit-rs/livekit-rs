@@ -23,12 +23,18 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
 const emit = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 let status = 'FAIL';
+const progress = (stage) => {
+  if (process.env.RECORD_PROGRESS === '1') emit({ phase: 'progress', stage });
+};
+progress('launch');
 const { chromium } = require('playwright');
 const browser = await chromium.launch({ headless: true, channel: process.env.BROWSER_CHANNEL || undefined,
   args: ['--no-sandbox', '--use-fake-device-for-media-capture', '--use-fake-ui-for-media-stream',
     '--autoplay-policy=no-user-gesture-required'] });
 try {
+  progress('browser');
   const page = await browser.newPage();
+  if (process.env.RECORD_PROGRESS === '1') await page.exposeFunction('recordStage', progress);
   await page.goto(`http://127.0.0.1:${port}/`);
   const result = await page.evaluate(async (a) => {
     // Capture the SDK's peer connections without depending on its internals: every
@@ -37,6 +43,7 @@ try {
     const Orig = window.RTCPeerConnection;
     window.RTCPeerConnection = function (...args) { const pc = new Orig(...args); pcs.push(pc); return pc; };
     window.RTCPeerConnection.prototype = Orig.prototype;
+    await window.recordStage?.('capture');
     const room = new window.LivekitClient.Room();
     // The m=audio payload order of each description, with the rtpmap lines it names: the
     // publisher-side record of which audio codec the negotiation put first. Go takes the
@@ -79,7 +86,9 @@ try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true,
         video: a.media === 'both' && { width: 640, height: 360, frameRate: 30 } });
     }
+    await window.recordStage?.('connect');
     await room.connect(a.url, a.token);
+    await window.recordStage?.('publish');
     for (const track of stream.getTracks()) {
       const options = a.singleLayer && track.kind === 'video'
         ? { simulcast: false, videoCodec: 'vp8' }
@@ -101,6 +110,7 @@ try {
         log.push({ e: 'republished', first, second: next.trackSid });
       }
     }
+    await window.recordStage?.('published');
     await new Promise((r) => setTimeout(r, a.wait));
     const reports = [];
     const negotiations = [];
