@@ -647,9 +647,20 @@ impl UpTrack {
             }
             // An additional simulcast encoding does not replace its siblings.
             // Never carry a clock or DD parser into a newly occupied slot.
-            if !new_receiver && self.source_rates.per_encoding() {
+            if !new_receiver && !self.sdp_rids.is_empty() && self.rate_is_per_encoding(None) {
                 for slot in 0..3 {
                     if previous[slot].is_empty() || previous[slot] != next[slot] {
+                        // Don't advertise a new RID before its first packet or
+                        // subtract the previous encoding's cumulative count.
+                        if self.layer_available(slot as i32, now) {
+                            self.layer_change_at.get_or_insert(now);
+                        }
+                        self.stats[slot] = Default::default();
+                        self.tracker_counts[slot] = None;
+                        self.trackers[slot].reset();
+                        if let Some(tracker) = &mut self.frame_trackers[slot] {
+                            tracker.reset();
+                        }
                         self.publisher_reports[slot] = None;
                         self.seeders[slot] = Default::default();
                         self.one_dd.reset_layer(slot);

@@ -679,9 +679,16 @@ mod receiver_domain_tests {
                 obs(1, 3000, &payload(1), &Default::default()),
             );
         }
+        up.observe_layer_count(0, 7, now);
+        up.observe_layer_count(1, 7, now);
+        assert_eq!(up.available(now), [true, true, false]);
         // Adding h keeps q at S0 but replaces f at S1.
         up.renegotiate_receiver(vec!["q".into(), "h".into(), "f".into()], false, now);
         assert_eq!(up.source_rates.test_source_ids(), [Some(10), None, None]);
+        assert_eq!(up.available(now), [true, false, false]);
+        // Even the same cumulative count belongs to a different encoding.
+        up.observe_layer_count(1, 7, now);
+        assert_eq!(up.available(now), [true, true, false]);
     }
 
     #[test]
