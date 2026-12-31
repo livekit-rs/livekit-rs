@@ -4450,6 +4450,39 @@ fn early_warning_holds_new_unmanaged_share_while_camera_is_deficient() {
 }
 
 #[test]
+fn early_warning_release_restores_temporal_layers_despite_override() {
+    use crate::send_side_bwe::CongestionState;
+    let start = Instant::now();
+    let (mut engine, tid, di, _peer, _) = peer_stats_connected_fixture(start);
+    let at = drive_esmj30x_group(&mut engine, tid, start, 0);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    for temporal in 0..=2 {
+        up.record_bitrate_bytes(0, temporal, 25_000, at - Duration::from_secs(1));
+    }
+    up.advance_bitrate_reports(at);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.bw_override_bps = 300_000;
+    t.spec.allow_pause = true;
+    engine.allocate_changed_tracks(tid, &[di], at, false);
+    assert_eq!(engine.downs.get(di).unwrap().last_grant.temporal, 0);
+    assert!(!engine.transports[&tid].allocator_deficient);
+
+    // Drain the queue with packets arriving closer together than their sends.
+    for i in 1..=60u16 {
+        let sent = at + Duration::from_millis(u64::from(i) * 100);
+        engine.on_send_side_input(tid, send_side_sent(sent, 30 + i));
+    }
+    let clear = at + Duration::from_secs(6);
+    engine.on_send_side_input(tid, send_side_report(clear, 31, 1054, &esmj30x_deltas(0, 75_000, 60)));
+    let t = &engine.transports[&tid];
+    assert_eq!(t.send_side.as_ref().unwrap().congestion_state(), CongestionState::None);
+    assert_eq!(t.bw_override_bps, 300_000);
+    assert_eq!(engine.downs.get(di).unwrap().last_grant.temporal, 2);
+}
+
+#[test]
 fn early_warning_starts_unlocked_video_at_base_without_committing_capacity() {
     let start = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);

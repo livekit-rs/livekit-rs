@@ -111,6 +111,7 @@ enum LayerChange {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllocationPass<'a> {
     StableTracks(&'a [usize]),
+    ReleaseHold,
     Cooperative(&'a HashMap<usize, LayerChange>, &'a [usize]),
     Rebuild,
     Retain,
@@ -2860,7 +2861,7 @@ impl MediaEngine {
             congestion: send_side.congestion_state(),
             at,
         });
-        let mut reallocate = false;
+        let mut reallocate = None;
         for change in &outcome.state_changes {
             if change.to != CongestionState::None {
                 // `maybeStopProbe`: an unclear channel must not keep a probe
@@ -2877,7 +2878,7 @@ impl MediaEngine {
             {
                 // Release the temporary cap immediately without installing
                 // the detector's early-warning estimate as capacity.
-                reallocate = true;
+                reallocate = Some(AllocationPass::ReleaseHold);
             }
             if change.to == CongestionState::Congested {
                 send_side.clear_media_boosts();
@@ -2891,7 +2892,7 @@ impl MediaEngine {
                     }
                 } else {
                     t.committed_channel_capacity_bps = change.capacity_bps;
-                    reallocate = true;
+                    reallocate = Some(AllocationPass::Rebuild);
                 }
             }
         }
@@ -2917,8 +2918,8 @@ impl MediaEngine {
             committed_bps = t.committed_channel_capacity_bps,
             inputs = ?send_side.stats(),
             "application-owned Go-parity send-side estimator drove the allocation authority");
-        if reallocate {
-            self.allocate_transport(tid, at);
+        if let Some(pass) = reallocate {
+            self.update_transport_allocation(tid, at, pass);
         }
     }
 
@@ -3046,7 +3047,10 @@ impl MediaEngine {
         let catch_up = pass == AllocationPass::CatchUp
             || matches!(pass, AllocationPass::Cooperative(changes, _) if changes.values().any(|g| matches!(g, LayerChange::Lower(_))));
         let media_probe = pass == AllocationPass::MediaProbe;
-        let use_current = !matches!(pass, AllocationPass::Rebuild | AllocationPass::StableTracks(_));
+        let use_current = !matches!(
+            pass,
+            AllocationPass::Rebuild | AllocationPass::StableTracks(_) | AllocationPass::ReleaseHold
+        );
         let untouched = |di: usize| matches!(pass, AllocationPass::StableTracks(changed) if !changed.contains(&di));
         let disable_unmanaged_estimation = self
             .cfg
@@ -3114,7 +3118,9 @@ impl MediaEngine {
         // Go applies the override to allocateAllTracks. A subscription
         // change still uses allocateTrack and its committed BWE headroom.
         let track_change = matches!(pass, AllocationPass::StableTracks(_) | AllocationPass::Cooperative(..));
-        let override_budget = t.bw_override_bps > 0 && !track_change;
+        // Clearing early warning on a stable connection calls AllocateOptimal
+        // on every track. Keep the override for the next explicit rebuild.
+        let override_budget = t.bw_override_bps > 0 && !track_change && pass != AllocationPass::ReleaseHold;
         let warning = t.has_bwe
             && t.remote_feedback.is_none()
             && !override_budget
