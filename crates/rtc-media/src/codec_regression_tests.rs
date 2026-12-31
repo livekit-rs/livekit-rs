@@ -51,7 +51,11 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
         engine.downs.get(di).unwrap().reference_state(),
         (Some(2), [false, false, true])
     );
-    engine.bind_track(tid, &mids[1].to_string(), sid, now);
+    engine.transports.get_mut(&tid).unwrap().rtc.inherit_publisher_xr(mids[0]);
+    engine.bind_track(tid, &mids[1].to_string(), sid.clone(), now);
+    let rtc = &engine.transports[&tid].rtc;
+    assert!(!rtc.has_publisher_xr(mids[0]));
+    assert!(rtc.has_publisher_xr(mids[1]));
     let down = engine.downs.get(di).unwrap();
     assert_eq!(down.reference_state(), (None, [false; 3]));
     assert_eq!(down.current, -1);
@@ -118,6 +122,8 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
     assert_eq!(engine.downs.get(di).unwrap().reference_state(), (Some(0), [false; 3]));
     engine.handle_event(tid, feedback(mids[1], None, current), now);
     assert_eq!(engine.downs.get(di).unwrap().reference_state(), (Some(0), [true, false, false]));
+    engine.unpublish(&sid, now);
+    assert!(!engine.transports[&tid].rtc.has_publisher_xr(mids[1]));
 }
 
 #[test]

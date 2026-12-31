@@ -1494,6 +1494,12 @@ impl Rtc {
         self.session.streams.has_publisher_xr(mid)
     }
 
+    /// Preserve a publication's XR precedence on a new MID without
+    /// importing the previous source's RTT samples or missing packets.
+    pub fn inherit_publisher_xr(&mut self, mid: Mid) {
+        self.session.streams.mark_publisher_xr(mid);
+    }
+
     /// Seed current and future receive layers with the participant media RTT.
     pub fn set_publisher_rtt(&mut self, mid: Mid, ms: u32) {
         self.session.streams.set_publisher_rtt(mid, ms);

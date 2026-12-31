@@ -2451,12 +2451,20 @@ impl MediaEngine {
                 }
                 if old_key != (tid, mid) && self.up_by_mid.get(&old_key) == Some(&ui) {
                     self.up_by_mid.remove(&old_key);
-                    if let Some(old) = self.transports.get_mut(&old_key.0) {
+                    // Go MediaTrack.rttFromXR survives receiver replacement.
+                    // Only the precedence flag follows the SID. The old
+                    // receiver's loss history and measured RTT stay retired.
+                    let had_xr = self.transports.get_mut(&old_key.0).is_some_and(|old| {
                         // A still-negotiated MID can be bound again. Require
                         // fresh RTP and count only traffic after this detach.
                         old.publication_rtp.remove(&old_key.1);
                         old.rtc.direct_api().restart_receive_traffic(old_key.1);
+                        let measured = old.rtc.has_publisher_xr(old_key.1);
                         old.rtc.clear_publisher_rtt(old_key.1);
+                        measured
+                    });
+                    if had_xr && let Some(current) = self.transports.get_mut(&tid) {
+                        current.rtc.inherit_publisher_xr(mid);
                     }
                 }
                 ui
