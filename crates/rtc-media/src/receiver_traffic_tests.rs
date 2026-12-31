@@ -479,15 +479,27 @@ fn actual_three_codec_windows_discard_old_backup_delta_and_flush_current_window_
 
 #[test]
 fn actual_generated_nack_is_counted_before_any_rtcp_emission_and_survives_disconnect() {
-    authenticated_nack_gap(false);
+    authenticated_video(ReceiveCase::Gap);
 }
 
 #[test]
 fn retired_publisher_source_cannot_request_retransmission() {
-    authenticated_nack_gap(true);
+    authenticated_video(ReceiveCase::Retire);
 }
 
-fn authenticated_nack_gap(retire: bool) {
+#[test]
+fn queued_media_packet_cannot_bind_codec_after_same_ssrc_restart() {
+    authenticated_video(ReceiveCase::Restart);
+}
+
+enum ReceiveCase {
+    Gap,
+    Retire,
+    Restart,
+}
+
+fn authenticated_video(case: ReceiveCase) {
+    let retire = matches!(case, ReceiveCase::Retire);
     let mut s = sender();
     let mut dropped = false;
     let mut primary_pt = None;
@@ -520,6 +532,27 @@ fn authenticated_nack_gap(retire: bool) {
                         && Some(packet.contents[1] & 127) == primary_pt;
                     if primary {
                         sent_primary += 1;
+                    }
+                    if primary && matches!(case, ReceiveCase::Restart) {
+                        let mid = s.mids[0];
+                        let rtc = &mut s.engine.transports.get_mut(&s.tid).unwrap().rtc;
+                        rtc.handle_input(Input::Receive(
+                            now,
+                            Receive::new(Protocol::Udp, s.address, s.server, &packet.contents)
+                                .unwrap(),
+                        )).unwrap();
+                        s.engine.drive_now(s.tid, now);
+                        let index = s.engine.queue.iter().position(|(_, event)| {
+                            matches!(event, str0m::Event::MediaPacket(p) if p.mid == mid)
+                        }).unwrap();
+                        let (tid, event) = s.engine.queue.remove(index).unwrap();
+                        s.engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
+                            .restart_receive_traffic(mid);
+                        let ui = s.engine.up_by_mid[&(tid, mid)];
+                        s.engine.ups.get_mut(ui).unwrap().mime.clear();
+                        s.engine.handle_event(tid, event, now);
+                        assert!(s.engine.ups.get(ui).unwrap().mime.is_empty());
+                        return;
                     }
                     if retire && primary && sent_primary == 3 {
                         // Rotate the receiver as on a same-MID reoffer. Delayed

@@ -1499,6 +1499,25 @@ impl MediaEngine {
         }
     }
 
+    // A receive stream may restart after str0m emits an event but before
+    // dispatch, even when the entire negotiated MID/RID/SSRC tuple survives.
+    fn current_receive_source(
+        &mut self,
+        tid: TransportId,
+        mid: Mid,
+        rid: Option<str0m::media::Rid>,
+        ssrc: u32,
+        source_id: u64,
+    ) -> bool {
+        let Some(transport) = self.transports.get_mut(&tid) else {
+            return false;
+        };
+        transport.remote_info.get(&mid).is_none_or(|info| info.accepts_source(ssrc, rid))
+            && transport.rtc.direct_api().stream_rx(&ssrc.into()).is_some_and(|stream| {
+                stream.receive_source_id() == source_id && stream.mid() == mid && stream.rid() == rid
+            })
+    }
+
     pub(crate) fn handle_event(&mut self, tid: TransportId, ev: Event, now: Instant) {
         let connected =
             matches!(&ev,Event::IceConnectionStateChange(state) if state.is_connected());
@@ -1560,11 +1579,7 @@ impl MediaEngine {
                 }
             }
             Event::MediaPacket(data) => {
-                // Native streams can outlive the offer that created them. Reject
-                // retired sources before they seed the layer tracker or selector.
-                if self.transports.get(&tid)
-                    .and_then(|t| t.remote_info.get(&data.mid))
-                    .is_some_and(|info| !info.accepts_source(*data.packet.header.ssrc, data.rid))
+                if !self.current_receive_source(tid, data.mid, data.rid, *data.packet.header.ssrc, data.source_id)
                 {
                     return;
                 }
@@ -1760,19 +1775,7 @@ impl MediaEngine {
                 }
             }
             Event::SenderFeedback(f) => {
-                // A queued report can outlive a receiver restart even when
-                // the new stream reuses the entire MID/RID/SSRC tuple.
-                let Some(transport) = self.transports.get_mut(&tid) else {
-                    return;
-                };
-                if transport.remote_info.get(&f.mid)
-                    .is_some_and(|info| !info.accepts_source(*f.sender_info.ssrc, f.rid))
-                    || transport.rtc.direct_api().stream_rx(&f.sender_info.ssrc)
-                        .is_none_or(|stream| {
-                            stream.receive_source_id() != f.source_id
-                                || stream.mid() != f.mid
-                                || stream.rid() != f.rid
-                        })
+                if !self.current_receive_source(tid, f.mid, f.rid, *f.sender_info.ssrc, f.source_id)
                 {
                     return;
                 }
