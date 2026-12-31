@@ -543,3 +543,29 @@ fn handshake_updates_preserve_identity_replacement_order_and_filter_late_version
     };
     assert_eq!(rows, &[old, gone, next]);
 }
+
+#[test]
+fn replay_order_survives_repeated_replacement_and_eviction() {
+    let mut cache = UpdateCache::default();
+    let mut order = Vec::new();
+    let at = Instant::now();
+    for version in 0..1024u32 {
+        let sid = ParticipantSid::from(format!("p{}", version * 71 % 179));
+        let row = UpdateInfo {
+            identity: Identity::from("peer"),
+            version,
+            state: ParticipantState::Disconnected,
+            updated_at: at,
+        };
+        cache.insert(sid.clone(), row);
+        order.retain(|(key, _)| key != &sid);
+        order.insert(0, (sid, version));
+        order.truncate(UPDATE_CACHE_SIZE);
+        let index = version as usize * 17 % order.len();
+        let (key, expected) = order.remove(index);
+        assert_eq!(cache.get(&key).unwrap().version, expected);
+        order.insert(0, (key, expected));
+        assert!(cache.iter_mru().map(|(id, info)| (id, info.version))
+            .eq(order.iter().map(|(id, v)| (id, *v))));
+    }
+}

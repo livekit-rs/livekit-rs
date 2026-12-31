@@ -34,42 +34,77 @@ pub(crate) struct UpdateInfo {
 /// 128-entry bound depends on the reads.
 #[derive(Default, Debug)]
 pub(crate) struct UpdateCache {
-    /// Front = most recently used, matching `simplelru` `PushFront`/`MoveToFront` on `Add` and `Get`.
-    order: VecDeque<ParticipantSid>,
-    entries: HashMap<ParticipantSid, UpdateInfo>,
+    index: HashMap<ParticipantSid, usize>,
+    // Stable slots form a circular list. The newest row's newer link wraps
+    // to the eviction candidate, so reads and replacements never scan SIDs.
+    rows: Vec<UpdateRow>,
+    newest: usize,
+}
+
+#[derive(Debug)]
+struct UpdateRow {
+    sid: ParticipantSid,
+    info: UpdateInfo,
+    newer: usize,
+    older: usize,
 }
 
 impl UpdateCache {
-    /// `Cache.Get`: read and move to the front.
-    pub(crate) fn get(&mut self, sid: &ParticipantSid) -> Option<UpdateInfo> {
-        let index = self.order.iter().position(|key| key == sid)?;
-        let key = self.order.remove(index)?;
-        let info = self.entries.get(&key).cloned();
-        self.order.push_front(key);
-        info
+    fn touch(&mut self, slot: usize) {
+        if slot == self.newest {
+            return;
+        }
+        let UpdateRow { newer, older, .. } = self.rows[slot];
+        self.rows[newer].older = older;
+        self.rows[older].newer = newer;
+        self.link_front(slot);
     }
 
-    /// `Cache.Add` (`simplelru/lru.go:50-68`): move an existing key to the front, otherwise push it and
-    /// drop the oldest entry once the cache is over capacity.
+    fn link_front(&mut self, slot: usize) {
+        let oldest = self.rows[self.newest].newer;
+        self.rows[slot].older = self.newest;
+        self.rows[slot].newer = oldest;
+        self.rows[self.newest].newer = slot;
+        self.rows[oldest].older = slot;
+        self.newest = slot;
+    }
+
+    pub(crate) fn get(&mut self, sid: &ParticipantSid) -> Option<&UpdateInfo> {
+        let slot = *self.index.get(sid)?;
+        self.touch(slot);
+        Some(&self.rows[slot].info)
+    }
+
     pub(crate) fn insert(&mut self, sid: ParticipantSid, info: UpdateInfo) {
-        if let Some(index) = self.order.iter().position(|key| key == &sid) {
-            self.order.remove(index);
+        if let Some(&slot) = self.index.get(&sid) {
+            self.rows[slot].info = info;
+            self.touch(slot);
+            return;
         }
-        self.order.push_front(sid.clone());
-        self.entries.insert(sid, info);
-        while self.order.len() > UPDATE_CACHE_SIZE {
-            if let Some(oldest) = self.order.pop_back() {
-                self.entries.remove(&oldest);
-            }
+        if self.rows.len() == UPDATE_CACHE_SIZE {
+            // Replacing the oldest row only rotates the head of the ring.
+            let slot = self.rows[self.newest].newer;
+            self.index.remove(&self.rows[slot].sid);
+            self.index.insert(sid.clone(), slot);
+            self.rows[slot].sid = sid;
+            self.rows[slot].info = info;
+            self.newest = slot;
+            return;
         }
+        let slot = self.rows.len();
+        self.index.insert(sid.clone(), slot);
+        self.rows.push(UpdateRow { sid, info, newer: slot, older: slot });
+        self.link_front(slot);
     }
 
-    /// MRU → LRU: Go's `for i := len(keys) - 1; i >= 0; i--` over `Keys()`, which `simplelru` builds from
-    /// the list's back (`simplelru/lru.go:123-132`), i.e. oldest first.
+    /// Go walks Keys in reverse using Peek. Replay never changes recency.
     pub(crate) fn iter_mru(&self) -> impl Iterator<Item = (&ParticipantSid, &UpdateInfo)> {
-        self.order
-            .iter()
-            .filter_map(|key| self.entries.get(key).map(|info| (key, info)))
+        let mut slot = self.newest;
+        (0..self.rows.len()).map(move |_| {
+            let row = &self.rows[slot];
+            slot = row.older;
+            (&row.sid, &row.info)
+        })
     }
 }
 
