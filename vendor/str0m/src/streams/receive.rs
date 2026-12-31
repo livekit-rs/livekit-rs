@@ -858,9 +858,6 @@ impl StreamRx {
 
     pub(crate) fn rebind_publication(&mut self, previous: Option<SeqNo>) {
         self.restart_receive_traffic();
-        // The new layer tracker has no previous sample and consumes the
-        // entire first count. Keep transport byte and packet totals intact.
-        self.stats.media_packets = 0;
         if self.publisher_nack.is_some() {
             self.retired_primary_through = previous;
             self.retired_repair = self.previous_rtx();
@@ -879,6 +876,9 @@ impl StreamRx {
     }
 
     pub(crate) fn restart_receive_traffic(&mut self) {
+        // A new publication or primary SSRC starts a new tracker sample.
+        // Keep transport totals, but never replay the old source's packets.
+        self.stats.media_packets = 0;
         let tracker = crate::receive_traffic::Tracker::new(
             self.mid(),
             *self.ssrc,
@@ -2224,6 +2224,39 @@ pub(crate) struct RegisterUpdateReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_ssrc_starts_a_new_tracker_count_without_losing_transport_totals() {
+        let now = Instant::now();
+        let mut stream = StreamRx::new(
+            7.into(),
+            MidRid("mid".into(), None),
+            false,
+            Duration::from_millis(1500),
+        )
+        .with_publisher_nack(true);
+        let receive = |stream: &mut StreamRx, seq: u64| {
+            stream.handle_rtp(
+                now,
+                RtpHeader { ssrc: stream.ssrc(), ..Default::default() },
+                Arc::from([1u8, 2]),
+                seq.into(),
+                MediaTime::new(seq, Frequency::NINETY_KHZ),
+                2,
+                true,
+            );
+        };
+        receive(&mut stream, 65535);
+        receive(&mut stream, 65536);
+        assert!(!stream.change_ssrc(7.into()));
+        assert_eq!(stream.media_packets_received(), 2);
+        assert!(stream.change_ssrc(8.into()));
+        assert_eq!(stream.media_packets_received(), 0);
+        receive(&mut stream, 1);
+        assert!(!stream.change_ssrc(7.into()));
+        assert_eq!(stream.media_packets_received(), 1);
+        assert_eq!((stream.stats.packets, stream.stats.bytes), (3, 6));
+    }
 
     #[test]
     fn publisher_nack_and_red_restart_on_reused_publication() {
