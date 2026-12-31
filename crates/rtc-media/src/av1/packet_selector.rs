@@ -92,7 +92,11 @@ impl Selector {
         timestamp: u64,
     ) -> Option<Selected> {
         let dd = &parsed.descriptor;
-        if self.generation != Some(parsed.generation) {
+        // Late packets still use the current decision cache and keyframe checks.
+        if self
+            .generation
+            .is_none_or(|current| parsed.generation > current)
+        {
             self.restart();
             self.generation = Some(parsed.generation);
         }
@@ -356,4 +360,37 @@ fn late_structure_restores_subscriber_targets_until_the_next_mask_update() {
     assert_eq!(receive(4, &[0xc0, 0, 4]), (0, true));
     assert_eq!(receive(5, &[0xc0, 0, 5, 70]), (3, true));
     assert_eq!(receive(6, &[0xc0, 0, 6, 64]), (0, false));
+}
+
+#[test]
+fn late_generation_uses_current_decision_window_without_restarting() {
+    use super::{PacketReceiver, RawDescriptor};
+    let now = std::time::Instant::now();
+    let parse = |rx: &mut PacketReceiver, frame: u16, key: bool, generation| {
+        let [hi, lo] = frame.to_be_bytes();
+        let mut raw = vec![0xc0, hi, lo];
+        if key {
+            raw.extend([0x80, 1, 0xba, 0x20]);
+        }
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(RawDescriptor(Arc::from(raw)));
+        let mut packet = rx.parse(&ext, frame.into(), now, false).unwrap();
+        packet.generation = generation;
+        packet
+    };
+    for start in [1, 600] {
+        let mut selector = Selector::default();
+        let mut send = |p: &super::packet_receiver::Parsed| {
+            selector.select(p, 0, 0, true, 0, p.frame * 3000).is_some()
+        };
+        let mut old = PacketReceiver::default();
+        assert!(send(&parse(&mut old, 300, true, 0)));
+        let late = parse(&mut old, 301, false, 0);
+        let mut current = PacketReceiver::default();
+        assert!(send(&parse(&mut current, start, true, 1)));
+        assert!(send(&parse(&mut current, 3000, true, 1)));
+        assert!(!send(&late));
+        // Only a frame inside the evicted range bypasses keyframe validation.
+        assert_eq!(send(&parse(&mut current, 3001, false, 1)), start == 1);
+    }
 }
