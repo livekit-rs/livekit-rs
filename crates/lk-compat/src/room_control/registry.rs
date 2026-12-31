@@ -16,8 +16,8 @@ static UNLOCK_SCRIPT: RedisScript = RedisScript::new(concat!(
     "\t\t\t\t\t else return 0\n",
     "\t\t\t\t\t end",
 ));
-const LIST_NODES_ERROR: &str = "could not list nodes";
-const UNREGISTER_NODE_ERROR: &str = "could not unregister node";
+// RedisRouter only wraps selected operations. Forward all other replies verbatim.
+const BARE_REPLY: &str = "";
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
     #[error("could not find object")]
@@ -26,7 +26,7 @@ pub enum RegistryError {
     LockFailed,
     #[error("could not unlock room, lock token does not match")]
     UnlockFailed,
-    #[error("{context}: {source}")]
+    #[error("{context}{}", crate::redis_endpoint::go_error_text(.source))]
     Redis {
         context: &'static str,
         source: redis::RedisError,
@@ -43,20 +43,7 @@ impl RegistryError {
     /// Go's startup sweep wraps HVALS, and returns HDEL and the decoded
     /// protobuf error unwrapped. The wire variant already displays bare.
     pub fn go_startup_prune_text(&self) -> String {
-        match self {
-            Self::Redis {
-                context: LIST_NODES_ERROR,
-                source,
-            } => format!(
-                "{LIST_NODES_ERROR}: {}",
-                crate::redis_endpoint::go_error_text(source)
-            ),
-            Self::Redis {
-                context: UNREGISTER_NODE_ERROR,
-                source,
-            } => crate::redis_endpoint::go_error_text(source),
-            _ => self.to_string(),
-        }
+        self.to_string()
     }
 }
 #[derive(Clone, Debug)]
@@ -144,7 +131,7 @@ impl RedisRegistry {
                 .connect(&config)
                 .await
                 .map_err(|source| RegistryError::Redis {
-                    context: "connect registry",
+                    context: "connect registry: ",
                     source,
                 })?;
         Ok(Self {
@@ -199,26 +186,31 @@ impl RedisRegistry {
         }
         let mut cmd = redis::cmd("HSET");
         cmd.arg(NODES_KEY).arg(&node.message.id).arg(bytes);
-        let _: usize = self.query(cmd, "could not register node").await?;
+        let _: usize = self.query(cmd, "could not register node: ").await?;
         Ok(())
     }
     pub async fn unregister_node(&self, id: &str) -> Result<(), RegistryError> {
         let mut cmd = redis::cmd("HDEL");
         cmd.arg(NODES_KEY).arg(id);
-        let _: usize = self.query(cmd, UNREGISTER_NODE_ERROR).await?;
+        let _: usize = self.query(cmd, BARE_REPLY).await?;
         Ok(())
     }
     pub async fn get_node(&self, id: &str) -> Result<WireValue<pb::Node>, RegistryError> {
+        self.get_node_by_key(id.as_bytes()).await
+    }
+    // Go passes the HGET result straight back as a Redis field. A stale
+    // mapping can contain arbitrary bytes even though Node.id is UTF-8.
+    async fn get_node_by_key(&self, id: &[u8]) -> Result<WireValue<pb::Node>, RegistryError> {
         let mut cmd = redis::cmd("HGET");
         cmd.arg(NODES_KEY).arg(id);
-        let bytes: Option<Vec<u8>> = self.query(cmd, "could not get node").await?;
+        let bytes: Option<Vec<u8>> = self.query(cmd, BARE_REPLY).await?;
         self.decode(&bytes.ok_or(RegistryError::NotFound)?)
     }
     /// Source list is unordered. Corruption is an error, never silently skipped.
     pub async fn list_nodes(&self) -> Result<Vec<WireValue<pb::Node>>, RegistryError> {
         let mut cmd = redis::cmd("HVALS");
         cmd.arg(NODES_KEY);
-        let values: Vec<Vec<u8>> = self.query(cmd, LIST_NODES_ERROR).await?;
+        let values: Vec<Vec<u8>> = self.query(cmd, "could not list nodes: ").await?;
         values
             .into_iter()
             .map(|bytes| self.decode(&bytes))
@@ -230,20 +222,20 @@ impl RedisRegistry {
     ) -> Result<WireValue<pb::Node>, RegistryError> {
         let mut cmd = redis::cmd("HGET");
         cmd.arg(ROOM_NODE_KEY).arg(name);
-        let id: Option<String> = self.query(cmd, "could not get node for room").await?;
-        self.get_node(&id.ok_or(RegistryError::NotFound)?).await
+        let id: Option<Vec<u8>> = self.query(cmd, "could not get node for room: ").await?;
+        self.get_node_by_key(&id.ok_or(RegistryError::NotFound)?).await
     }
     /// Exact source operation; no HSETNX/TTL/implicit local fallback is invented.
     pub async fn set_node_for_room(&self, name: &str, id: &str) -> Result<(), RegistryError> {
         let mut cmd = redis::cmd("HSET");
         cmd.arg(ROOM_NODE_KEY).arg(name).arg(id);
-        let _: usize = self.query(cmd, "could not set node for room").await?;
+        let _: usize = self.query(cmd, BARE_REPLY).await?;
         Ok(())
     }
     pub async fn clear_room_state(&self, name: &str) -> Result<(), RegistryError> {
         let mut cmd = redis::cmd("HDEL");
         cmd.arg(ROOM_NODE_KEY).arg(name);
-        let _: usize = self.query(cmd, "could not clear room state").await?;
+        let _: usize = self.query(cmd, "could not clear room state: ").await?;
         Ok(())
     }
     /// `RedisRouter.RemoveDeadNodes` (`routing/redisrouter.go:85-98`): read the
@@ -296,7 +288,7 @@ impl RedisRegistry {
         loop {
             let mut cmd = redis::cmd("SET");
             cmd.arg(&key).arg(&lock.token).arg("NX").arg("PX").arg(5000);
-            let accepted: Option<String> = self.query(cmd, "could not lock room").await?;
+            let accepted: Option<String> = self.query(cmd, BARE_REPLY).await?;
             if accepted.is_some() {
                 return Ok(());
             }
@@ -312,7 +304,7 @@ impl RedisRegistry {
             .run(&mut self.lease(), &key, lock.token.as_str())
             .await
             .map_err(|source| RegistryError::Redis {
-                context: "could not unlock room",
+                context: BARE_REPLY,
                 source,
             })?;
         if deleted == 1 {

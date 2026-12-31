@@ -623,6 +623,36 @@ async fn select_room_node_reuses_assignments_until_the_availability_window_close
         "redisrouter.go:40 NodeRoomKey literal"
     );
     assert_eq!(NODES_KEY, "nodes", "redisrouter.go:37 NodesKey literal");
+    // An orphaned binary field is a missing node. It must not fail UTF-8
+    // conversion or resolve to a different field via lossy conversion.
+    redis::cmd("HSET")
+        .arg(ROOM_NODE_KEY)
+        .arg("route-me")
+        .arg(vec![0xffu8])
+        .query_async::<usize>(&mut probe)
+        .await
+        .unwrap();
+    redis::cmd("HSET")
+        .arg(NODES_KEY)
+        .arg(vec![0xffu8])
+        .arg(wire("ND_binary", now, 20).encode())
+        .query_async::<usize>(&mut probe)
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.get_node_for_room("route-me").await.unwrap().message.id,
+        "ND_binary"
+    );
+    redis::cmd("HDEL")
+        .arg(NODES_KEY)
+        .arg(vec![0xffu8])
+        .query_async::<usize>(&mut probe)
+        .await
+        .unwrap();
+    assert!(matches!(
+        registry.get_node_for_room("route-me").await,
+        Err(super::registry::RegistryError::NotFound)
+    ));
     let owner = allocator.select_owner("route-me", "").await.unwrap();
     assert_eq!(owner, "ND_b", "sortBy=clients picks the lower load");
     let assigned: Option<String> = redis::cmd("HGET")
@@ -693,6 +723,35 @@ async fn select_room_node_reuses_assignments_until_the_availability_window_close
         .unwrap();
     let failure = allocator.select_owner("empty-pool", "").await.unwrap_err();
     assert_eq!(failure.to_string(), "could not find any available nodes");
+
+    // A Redis error on the second HGET must abort selection, even with a pin.
+    registry
+        .set_node_for_room("route-me", "ND_a")
+        .await
+        .unwrap();
+    redis::cmd("SET")
+        .arg(NODES_KEY)
+        .arg("wrong-type")
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+    let wrong_type = "WRONGTYPE Operation against a key holding the wrong kind of value";
+    let failure = allocator
+        .select_owner("route-me", "ND_pin")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.to_string(), wrong_type);
+    let assigned: String = redis::cmd("HGET")
+        .arg(ROOM_NODE_KEY)
+        .arg("route-me")
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert_eq!(assigned, "ND_a");
+    assert_eq!(
+        registry.list_nodes().await.unwrap_err().to_string(),
+        format!("could not list nodes: {wrong_type}")
+    );
 }
 
 /// `pkg/routing/selector/interfaces.go:35-66` builds a different selector per
