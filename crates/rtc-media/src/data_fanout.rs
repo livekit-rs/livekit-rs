@@ -250,7 +250,7 @@ impl MediaEngine {
                 let Some(raw) = (self.user_payload_decoder)(&write.value.payload) else {
                     return true;
                 };
-                write.value.payload = raw;
+                write.value.payload = raw.into();
             }
             write.target = Some((tid, cid));
         }
@@ -376,7 +376,7 @@ impl MediaEngine {
                 raw: false,
                 to: to.clone(),
                 kind,
-                payload: payload.to_vec(),
+                payload: bytes::Bytes::copy_from_slice(payload),
                 expected_transport: None,
             }],
         );

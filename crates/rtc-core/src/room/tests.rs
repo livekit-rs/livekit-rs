@@ -8870,7 +8870,7 @@ impl Room {
                         collected.push(Effect::Media(MediaCommand::SendData {
                             to: write.to,
                             kind: write.kind,
-                            payload: write.payload,
+                            payload: write.payload.to_vec(),
                         }));
                     }
                     self.handle_media_event(

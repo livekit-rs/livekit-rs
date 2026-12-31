@@ -292,7 +292,7 @@ impl Harness {
                 }
                 Effect::Media(MediaCommand::ForwardData { writes, .. }) => {
                     for w in writes {
-                        out.push((w.to, w.payload))
+                        out.push((w.to, w.payload.to_vec()))
                     }
                 }
                 _ => {}

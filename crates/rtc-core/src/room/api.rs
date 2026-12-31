@@ -468,6 +468,8 @@ impl Room {
             return;
         }
         let targeted = !identities.is_empty() || !sids.is_empty();
+        // Share the encoded envelope across recipients and admission retries.
+        let payload = bytes::Bytes::from(payload);
         let writes = self
             .participants
             .iter()
@@ -493,7 +495,7 @@ impl Room {
         request: u64,
         to: ParticipantSid,
         kind: DataKind,
-        payload: Vec<u8>,
+        payload: bytes::Bytes,
         expected_transport: Option<TransportId>,
     ) {
         let write = if let Some(p) = self.participants.get_mut(&to) {
@@ -502,7 +504,7 @@ impl Room {
             } else if kind != DataKind::Reliable {
                 p.is_active()
             } else if !p.can_write_reliable && !p.joining_replay_in_progress {
-                p.hold_server_message(payload.into());
+                p.hold_server_message(payload.as_ref().into());
                 false
             } else {
                 p.is_active()

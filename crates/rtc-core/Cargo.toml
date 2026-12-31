@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
 getrandom.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

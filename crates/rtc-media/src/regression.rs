@@ -11428,7 +11428,7 @@ fn encrypted_data_delivery(one_shot: bool) {
                             raw: true,
                             to: ParticipantSid::from("PA_test"),
                             kind: DataKind::Reliable,
-                            payload: raw.to_le_bytes().to_vec(),
+                            payload: raw.to_le_bytes().to_vec().into(),
                             expected_transport: Some(tid),
                         }],
                     );
@@ -13511,7 +13511,7 @@ fn actual_go_fanout_worker_count_and_synchronous_completion() {
                 raw: false,
                 to: ParticipantSid::from(sid.as_str()),
                 kind: DataKind::Reliable,
-                payload: raw,
+                payload: raw.into(),
                 expected_transport: None,
             });
         }

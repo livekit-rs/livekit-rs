@@ -20,7 +20,7 @@ fn bodies_for(effects: &[Effect], to: &ParticipantSid) -> Vec<Vec<u8>> {
                 writes
                     .iter()
                     .filter(|w| &w.to == to)
-                    .map(|w| w.payload.clone()),
+                    .map(|w| w.payload.to_vec()),
             ),
             _ => {}
         }
@@ -42,7 +42,7 @@ fn replay_bodies(effects: &[Effect], to: &ParticipantSid) -> Vec<Vec<u8>> {
             }) if participant == to => Some(
                 writes
                     .iter()
-                    .map(|w| w.payload.clone())
+                    .map(|w| w.payload.to_vec())
                     .collect::<Vec<Vec<u8>>>(),
             ),
             _ => None,
@@ -467,7 +467,13 @@ fn the_server_hold_respects_the_inclusive_byte_cap() {
         "reaching the inclusive limit is legal on both pins"
     );
     room.api_send_data(DataKind::Reliable, vec![b'b'], &[], &[]);
-    room.admit_api_data_write(1, sub.clone(), DataKind::Reliable, vec![1], Some(primary));
+    room.admit_api_data_write(
+        1,
+        sub.clone(),
+        DataKind::Reliable,
+        vec![1].into(),
+        Some(primary),
+    );
     assert_eq!(room.participants[&sub].joining_reliable_dropped, 2);
     assert_eq!(
         queue_state(&room, &sub),
@@ -701,4 +707,30 @@ fn rpc_reports_join_queue_overflow_without_dropping_earlier_requests() {
     assert_eq!(room.participants[&sub].joining_reliable_dropped, 1);
     assert!(!room.send_rpc_request(ParticipantSid("stale".into()), vec![3]));
     assert!(bodies_for(&room.take_effects(), &sub).is_empty());
+}
+
+#[test]
+fn api_fanout_shares_the_encoded_message_across_recipients() {
+    let (mut room, now) = room();
+    for name in ["alice", "bob"] {
+        room.join(params(name, 17, true), now).unwrap();
+    }
+    room.take_effects();
+    let data = vec![42; 4096];
+    let original = data.as_ptr();
+    room.api_send_data_tracked(11, DataKind::Reliable, data, &[], &[], &[]);
+    let writes = room
+        .take_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Media(MediaCommand::SendDataFanout { writes, .. }) => Some(writes),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(writes.len(), 2);
+    assert_ne!(writes[0].to, writes[1].to);
+    for write in writes {
+        assert_eq!(write.payload.as_ptr(), original);
+        assert_eq!(write.payload.len(), 4096);
+    }
 }

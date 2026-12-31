@@ -74,7 +74,7 @@ pub struct DataWrite {
     pub raw: bool,
     pub to: ParticipantSid,
     pub kind: DataKind,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
     pub expected_transport: Option<TransportId>,
 }
 
@@ -376,7 +376,7 @@ pub enum MediaEvent {
         request: u64,
         to: ParticipantSid,
         kind: DataKind,
-        payload: Vec<u8>,
+        payload: bytes::Bytes,
         expected_transport: Option<TransportId>,
     },
     JoiningReliableReplayed {

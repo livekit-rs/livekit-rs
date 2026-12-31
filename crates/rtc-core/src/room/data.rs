@@ -258,10 +258,10 @@ impl Room {
             })
             .map(|(s, _)| s.clone())
             .collect();
-        let n = recipients.len();
-        let mut payload = Some(payload);
+        let payload = bytes::Bytes::from(payload);
+        let mut raw_payload = None;
         let mut forwarded = Vec::new();
-        for (i, to) in recipients.into_iter().enumerate() {
+        for to in recipients {
             if kind == DataKind::Reliable
                 && sequenced
                 && let Some(source) = sender
@@ -286,7 +286,9 @@ impl Room {
                             raw: true,
                             to,
                             kind,
-                            payload: bytes.to_vec(),
+                            payload: raw_payload
+                                .get_or_insert_with(|| bytes::Bytes::copy_from_slice(bytes))
+                                .clone(),
                             expected_transport: Some(p.primary),
                         });
                     }
@@ -301,33 +303,26 @@ impl Room {
                     if sender.is_some() {
                         continue;
                     }
-                    let data = payload.as_ref().expect("remaining owned payload");
-                    p.hold_server_message(data.as_slice().into());
+                    p.hold_server_message(payload.as_ref().into());
                     continue;
                 }
                 if !p.is_active() {
                     continue;
                 }
             }
-            // The last recipient takes the buffer instead of a copy.
-            let data = if i + 1 == n {
-                payload.take().unwrap_or_default()
-            } else {
-                payload.clone().unwrap_or_default()
-            };
             if sender.is_some() {
                 forwarded.push(crate::media_api::DataWrite {
                     raw: false,
                     to,
                     kind,
-                    payload: data,
+                    payload: payload.clone(),
                     expected_transport: None,
                 });
             } else {
                 self.media(MediaCommand::SendData {
                     to,
                     kind,
-                    payload: data,
+                    payload: payload.to_vec(),
                 });
             }
         }
@@ -383,7 +378,7 @@ impl Room {
                 raw: false,
                 to: sid.clone(),
                 kind: DataKind::Reliable,
-                payload,
+                payload: payload.into(),
                 expected_transport: Some(transport),
             })
             .collect();
