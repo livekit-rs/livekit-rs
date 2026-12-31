@@ -329,17 +329,18 @@ impl MediaEngine {
             up.observe_layer_count(spatial, count, now);
         }
         let mut seed = false;
-        let Some((sequence, parsed)) = up.one_dd.observe(
+        let observed = up.one_dd.observe(
             layer,
             data,
             pipeline,
             now,
             self.cfg.rtc.enable_rtp_stream_restart_detection,
             &mut seed,
-        ) else {
-            if seed {
-                up.seed_after_dd_restart(data.rid, now);
-            }
+        );
+        if seed {
+            up.seed_after_dd_restart(data.rid, now);
+        }
+        let Some((sequence, parsed)) = observed else {
             return;
         };
         let spatial = layer as i32;

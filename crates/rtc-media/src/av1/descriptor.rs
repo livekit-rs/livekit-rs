@@ -10,7 +10,7 @@ pub(super) struct Template {
     pub diffs: Vec<u16>,
     pub chains: Vec<u8>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Structure {
     pub id: u8,
     pub targets: usize,

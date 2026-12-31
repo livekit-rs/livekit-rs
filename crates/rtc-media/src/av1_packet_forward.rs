@@ -185,19 +185,18 @@ impl MediaEngine {
             let parsed = match input {
                 crate::dd_fallback::Input::Descriptor => {
                     let mut seed = false;
-                    let Some(value) = up.av1_packets.parse_with_recovery(
+                    let parsed = up.av1_packets.parse_with_recovery(
                         &packet.header.ext_vals,
                         *packet.seq_no,
                         Some((&up.dd_source, source_sn)),
                         now,
                         self.cfg.rtc.enable_rtp_stream_restart_detection,
                         &mut seed,
-                    ) else {
-                        if seed {
-                            up.seed_after_dd_restart(data.rid, now);
-                        }
-                        return;
-                    };
+                    );
+                    if seed {
+                        up.seed_after_dd_restart(data.rid, now);
+                    }
+                    let Some(value) = parsed else { return };
                     Some(value)
                 }
                 _ => None,

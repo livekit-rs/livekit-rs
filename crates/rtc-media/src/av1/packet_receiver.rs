@@ -186,7 +186,14 @@ impl Receiver {
             self.structure = Some(s.clone());
             self.structure_frame = frame;
         }
-        let structure = self.structure.clone()?;
+        // The restart delta was decoded before the parser lost its templates.
+        // Let forwarding rebase on this frame without advertising stale targets
+        // or installing a template for subsequent deltas.
+        let structure = if *seed {
+            Structure::default()
+        } else {
+            self.structure.clone()?
+        };
         let mut active_targets_updated = updated || pending.is_some() || (mask_changed && !restarted);
         if let Some(active) = dd.active
             && self.active_sequence.is_none_or(|old| source_position > old)
@@ -320,8 +327,11 @@ mod tests {
             let mut seed = false;
             let parsed = rx.parse_with_recovery(packet, 2, None, now, enabled, &mut seed);
             assert_eq!(seed, expected);
-            assert_eq!(parsed.is_none(), expected);
+            let parsed = parsed.unwrap();
             if seed {
+                assert_eq!(parsed.generation, 1);
+                assert_eq!(parsed.structure.targets, 0);
+                assert!(!parsed.attached());
                 assert!(rx.parse_with_recovery(&delta, 3, None, now, enabled, &mut seed).is_none());
                 assert!(!seed);
                 rx.parse(&full, 4, now, enabled).unwrap();

@@ -298,6 +298,25 @@ mod tests {
     }
 
     #[test]
+    fn restart_delta_rebases_output_before_the_next_structure() {
+        let mut receiver = PacketReceiver::default();
+        let mut selector = OneSelector::default();
+        let start = Instant::now();
+        let mut forward = |seq, seconds, raw: &[u8]| {
+            let mut ext = str0m::rtp::ExtensionValues::default();
+            ext.user_values.set(RawDescriptor(Arc::from(raw)));
+            let now = start + std::time::Duration::from_secs(seconds);
+            let parsed = receiver.parse(&ext, seq, now, true)?;
+            number(selector.descriptor(1, &parsed, 0))
+        };
+        let key = [0xc0, 3, 232, 0x80, 1, 0xba, 0x20];
+        assert_eq!(forward(1, 0, &key), Some(1000));
+        assert_eq!(forward(2, 31, &[0xc0, 0, 3]), None);
+        let next = [0xc0, 0, 4, 0x80, 1, 0xba, 0x20];
+        assert_eq!(forward(3, 32, &next), Some(1002));
+    }
+
+    #[test]
     fn one_dd_requires_a_forwarded_structure_and_rebases_on_the_restart_delta() {
         let mut d = OneSelector::default();
         assert_eq!(
