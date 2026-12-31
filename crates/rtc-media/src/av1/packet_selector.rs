@@ -511,6 +511,21 @@ fn delayed_frame_uses_subscriber_templates_and_packet_switch_targets() {
         let out = selector.select(packet, 0, 0, true, layer, time).unwrap();
         assert_eq!(&*out.descriptor, expected);
     }
+
+    // The new S1 target has a broken chain. Go still checks its DTI
+    // before falling back to S0, so the old two-target packet is dropped.
+    let mut selector = Selector::default();
+    let mut old = PacketReceiver::default();
+    let mut current = PacketReceiver::default();
+    let key = parse(&mut old, &[0xc0, 0, 1, 0x80, 1, 0xe9, 0xa0, 0x20], 1);
+    let delayed = parse(&mut old, &[0xc0, 0, 2], 1);
+    let restart = parse(&mut current, &[0xc0, 0, 1, 0x80, 2, 0xba, 0x82, 0x26, 2, 2], 2);
+    let next = parse(&mut current, &[0xc0, 0, 3], 2);
+    assert!(selector.select(&key, 1, 0, true, -1, 3000).is_some());
+    assert!(selector.select(&restart, 1, 0, true, 0, 6000).is_some());
+    assert!(selector.select(&delayed, 1, 0, true, 0, 9000).is_none());
+    let out = selector.select(&next, 1, 0, true, 0, 12000).unwrap();
+    assert_eq!(&*out.descriptor, &[0xc0, 0, 3, 0x43]);
 }
 
 #[test]

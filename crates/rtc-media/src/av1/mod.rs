@@ -742,7 +742,11 @@ impl Forwarder {
                 }
             }
             let target = picture.selected_intact_target(mask, spatial, temporal, |target| {
-                structure.chains == 0
+                // DecodeTarget.OnFrame checks the indication before chain
+                // validity. Keep a missing entry in priority order so the
+                // selection below rejects it instead of falling back.
+                target >= frame.dependency.indications.len()
+                    || structure.chains == 0
                     || structure
                         .protected_by_chain
                         .get(target)
