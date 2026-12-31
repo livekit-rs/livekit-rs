@@ -244,3 +244,23 @@ async fn actual_whip_factory_clientparams_two_sent_and_default_server_one_recv()
     front_net.shutdown();
     owner_net.shutdown();
 }
+
+#[test]
+fn whip_client_capabilities_survive_owner_routing() {
+    let query = concat!(
+        "protocol=17&sdk=js&capabilities=CAP_PACKET_TRAILER,%20CAP_COMPRESSION_DEFLATE_RAW,",
+        "unknown,CAP_PACKET_TRAILER,CAP_UNUSED&capabilities=CAP_UNUSED"
+    );
+    let wire = request("whip-caps").start_session.unwrap();
+    let mut params = crate::cluster_signal::codec::join_params(&wire).unwrap();
+    let peer = Some("192.0.2.4:1234".parse().unwrap());
+    params.client = super::super::client(Some(query), &Default::default(), peer);
+    assert!(params.client.packet_trailer);
+    let start = start_session(&params).unwrap();
+    assert_eq!(start.client.as_ref().unwrap().capabilities, [1, 2, 1, 0]);
+    let owner = crate::cluster_signal::codec::join_params(&start).unwrap();
+    assert_eq!(owner.client.protocol, 17);
+    assert_eq!(owner.client.address, "192.0.2.4");
+    assert_eq!(owner.client.capabilities, [1, 2, 1, 0]);
+    assert!(owner.client.packet_trailer);
+}

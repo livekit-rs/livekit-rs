@@ -120,6 +120,30 @@ pub(crate) fn candidate_protocol_by_number(value: i32) -> IcePreference {
     }
 }
 
+/// Shared query portion of Go ParseClientInfo for RTC and WHIP.
+pub(crate) fn client_from_query(query: &HashMap<String, String>) -> ClientMeta {
+    let get = |name: &str| query.get(name).cloned().unwrap_or_default();
+    let capabilities = query
+        .get("capabilities")
+        .map(|c| convert::capabilities_from_query(c))
+        .unwrap_or_default();
+    ClientMeta {
+        sdk: convert::sdk_from_query(&get("sdk")),
+        version: get("version"),
+        protocol: get("protocol").parse().unwrap_or(0),
+        client_protocol: get("client_protocol").parse().unwrap_or(0),
+        os: get("os"),
+        os_version: get("os_version"),
+        browser: get("browser"),
+        browser_version: get("browser_version"),
+        device_model: get("device_model"),
+        network: get("network"),
+        packet_trailer: capabilities.contains(&(pb::client_info::Capability::CapPacketTrailer as i32)),
+        capabilities,
+        ..Default::default()
+    }
+}
+
 /// Build join params. `v1` requires `join_request`; its presence on either path
 /// switches to single peer connection. No limit is consulted here: the emptiness clauses of
 /// `ValidateConnectRequest` (`utils.go:387`/`:402`) run before the override merge, and every size or
@@ -144,7 +168,7 @@ pub fn parse_join(
         ));
     }
 
-    let mut client = ClientMeta::default();
+    let mut client;
     let auto_subscribe;
     let adaptive_stream;
     let disable_ice_lite;
@@ -206,33 +230,7 @@ pub fn parse_join(
                 .filter(|s| !s.is_empty())
                 .map(|s| ParticipantSid(s.clone()));
         }
-        client.protocol = query
-            .get("protocol")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        client.client_protocol = query
-            .get("client_protocol")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        client.sdk = query
-            .get("sdk")
-            .map(|s| convert::sdk_from_query(s))
-            .unwrap_or_default();
-        let get = |k: &str| query.get(k).cloned().unwrap_or_default();
-        client.version = get("version");
-        client.os = get("os");
-        client.os_version = get("os_version");
-        client.browser = get("browser");
-        client.browser_version = get("browser_version");
-        client.device_model = get("device_model");
-        client.network = get("network");
-        client.capabilities = query
-            .get("capabilities")
-            .map(|c| convert::capabilities_from_query(c))
-            .unwrap_or_default();
-        client.packet_trailer = client
-            .capabilities
-            .contains(&(pb::client_info::Capability::CapPacketTrailer as i32));
+        client = client_from_query(query);
         if let Some(enc) = query.get("attributes").filter(|s| !s.is_empty()) {
             match decode_attributes(enc) {
                 Some(a) => attributes = a,

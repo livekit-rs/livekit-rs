@@ -206,26 +206,17 @@ async fn participant(
         _ => crate::http::not_found().await,
     }
 }
-fn client(query: Option<&str>, headers: &HeaderMap) -> ClientMeta {
-    let param =
-        |name: &str| crate::auth::query_param(query.unwrap_or_default(), name).unwrap_or_default();
-    let mut client = ClientMeta {
-        sdk: crate::convert::sdk_from_query(&param("sdk")),
-        version: param("version"),
-        client_protocol: param("client_protocol").parse().unwrap_or(0),
-        protocol: param("protocol").parse().unwrap_or(0),
-        os: param("os"),
-        os_version: param("os_version"),
-        device_model: param("device_model"),
-        browser: param("browser"),
-        browser_version: param("browser_version"),
-        network: param("network"),
-        ..Default::default()
-    };
+fn client(
+    query: Option<&str>,
+    headers: &HeaderMap,
+    remote: Option<std::net::SocketAddr>,
+) -> ClientMeta {
+    let values = crate::auth::first_query_values(query.unwrap_or_default());
+    let mut client = crate::signal::params::client_from_query(&values);
     if client.protocol == 0 {
         client.protocol = lk_protocol::CURRENT_PROTOCOL;
     }
-    crate::signal::params::augment_client_info(&mut client, headers, None);
+    crate::signal::params::augment_client_info(&mut client, headers, remote);
     client
 }
 fn merge_preset(mut value: RoomConfig, preset: &RoomConfig) -> RoomConfig {
@@ -385,7 +376,11 @@ async fn create(state: AppState, request: Request) -> Response {
         .headers()
         .get("x-livekit-ingress")
         .is_some_and(|v| !v.is_empty());
-    let meta = client(request.uri().query(), request.headers());
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|peer| peer.0);
+    let meta = client(request.uri().query(), request.headers(), remote);
     let body = match read_body(request, "offer").await {
         Ok(v) => v,
         Err(r) => return policy_error(r, Some(CONTENT)),
@@ -753,9 +748,9 @@ mod http_tests {
     #[test]
     fn whip_defaults_to_server_protocol_and_preserves_explicit_versions() {
         let headers = HeaderMap::new();
-        assert_eq!(client(None, &headers).protocol, 20);
-        assert_eq!(client(Some("protocol=0"), &headers).protocol, 20);
-        assert_eq!(client(Some("protocol=17"), &headers).protocol, 17);
+        assert_eq!(client(None, &headers, None).protocol, 20);
+        assert_eq!(client(Some("protocol=0"), &headers, None).protocol, 20);
+        assert_eq!(client(Some("protocol=17"), &headers, None).protocol, 17);
     }
 
     fn request(
