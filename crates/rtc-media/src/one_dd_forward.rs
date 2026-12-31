@@ -165,6 +165,7 @@ impl Sources {
             Some(encoding.parser.parse_with_recovery(
                 &packet.header.ext_vals,
                 sequence,
+                Some((&encoding.source, *packet.seq_no)),
                 now,
                 restart,
                 seed,

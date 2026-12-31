@@ -188,6 +188,7 @@ impl MediaEngine {
                     let Some(value) = up.av1_packets.parse_with_recovery(
                         &packet.header.ext_vals,
                         *packet.seq_no,
+                        Some((&up.dd_source, source_sn)),
                         now,
                         self.cfg.rtc.enable_rtp_stream_restart_detection,
                         &mut seed,

@@ -26,6 +26,7 @@ pub(crate) struct Admission {
     disabled: bool,
     pending: Option<PendingStructure>,
     pending_clock: Option<PendingClock>,
+    filtered: VecDeque<FilteredFragment>,
     pending_mask: Option<(u64, u32)>,
     mask_sequences: packet_receiver::FrameClock,
     last_mask: Option<(u64, u32)>,
@@ -62,6 +63,21 @@ struct PendingMask {
     offset: i128,
     active: u32,
     maximum: Option<(usize, usize)>,
+}
+
+// BufferBase records packet presence after DD parsing, before codec and
+// layer validation. Carry only frame boundaries and positions, never media.
+#[derive(Debug)]
+struct FilteredFragment {
+    sequence: u64,
+    frame: u64,
+    flags: u8,
+}
+
+#[derive(Debug)]
+struct FilteredHistory {
+    anchor: u64,
+    fragments: VecDeque<FilteredFragment>,
 }
 
 impl Admission {
@@ -101,16 +117,36 @@ impl Admission {
             self.changed_at = 0;
             self.attached_at = 0;
             self.pending_mask = None;
+            self.filtered.clear();
             // Go resets the parser's mask, but not the FPS calculator.
             // Keep limits already applied by filtered packets across silence.
             self.last_mask = None;
             self.rate_restart = true;
         }
         let (extended, _) = self.mask_sequences.advance(sequence, None);
-        if invalid_attachment
-            || frame < self.changed_at
-            || (attached.is_some() && frame < self.attached_at)
-        {
+        if frame < self.changed_at {
+            self.record_discard(restarted);
+            return None;
+        }
+        let invalid_attachment =
+            invalid_attachment || (attached.is_some() && frame < self.attached_at);
+        let valid_media = codec != str0m::format::Codec::Vp8
+            || str0m::rtp::Vp8Descriptor::parse(payload).is_ok();
+        let supported = valid_media
+            && i32::from(temporal) <= crate::layers::MAX_TEMPORAL
+            && (codec == str0m::format::Codec::Vp8
+                || i32::from(spatial) <= crate::layers::MAX_SPATIAL);
+        if invalid_attachment || !supported {
+            if self.filtered.len() == integrity::PACKET_COUNT {
+                self.filtered.pop_front();
+            }
+            self.filtered.push_back(FilteredFragment {
+                sequence: extended,
+                frame,
+                flags: raw[0],
+            });
+        }
+        if invalid_attachment {
             self.record_discard(restarted);
             return None;
         }
@@ -119,13 +155,6 @@ impl Admission {
         if restarted && attached.is_none() {
             self.request_keyframe = true;
         }
-        // BufferBase parses DD before validating VP8. Keep the descriptor
-        // state pending when str0m will discard the malformed media packet.
-        let valid_media = codec != str0m::format::Codec::Vp8
-            || str0m::rtp::Vp8Descriptor::parse(payload).is_ok();
-        let supported = valid_media && i32::from(temporal) <= crate::layers::MAX_TEMPORAL
-            && (codec == str0m::format::Codec::Vp8
-                || i32::from(spatial) <= crate::layers::MAX_SPATIAL);
         if let Some(next) = attached {
             if self.structure.as_ref().is_none_or(|old| old.id != next.id) {
                 self.changed_at = frame;
@@ -180,6 +209,12 @@ impl str0m::rtp::VideoAdmission for Admission {
                     header.ext_vals.user_values.set(RateRestart {
                         delta: self.structure.is_none(),
                         maximum: self.pending_maximum.take(),
+                    });
+                }
+                if !self.filtered.is_empty() {
+                    header.ext_vals.user_values.set(FilteredHistory {
+                        anchor: extended,
+                        fragments: std::mem::take(&mut self.filtered),
                     });
                 }
                 if let Some(snapshot) = self.pending_clock.take() {
@@ -1781,7 +1816,7 @@ fn resumed_dd_structure_survives_a_rejected_first_layer() {
                 return None;
             }
             let mut seed = false;
-            let parsed = rx.parse_with_recovery(&header.ext_vals, sequence, now, true, &mut seed);
+            let parsed = rx.parse_with_recovery(&header.ext_vals, sequence, None, now, true, &mut seed);
             assert!(!seed, "{codec:?} already received the new structure");
             parsed.map(|dd| (dd.generation, dd.temporal(), dd.keyframe))
         };
@@ -1990,4 +2025,39 @@ fn vp8_dd_truncated_media_preserves_structure_for_next_delta() {
         receive(2, &[0xc3, 0, 2], &[0x10, 1]),
         Some((1, 1, 3, Some((0, 4))))
     );
+}
+
+#[test]
+fn dd_integrity_distinguishes_filtered_fragments_from_network_loss() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let now = std::time::Instant::now();
+    for (base, lost, padding) in [(101, true, false), (101, false, false), (65534, false, true), (65534, true, true)] {
+        let mut admission = Admission::default();
+        let mut receiver = PacketReceiver::default();
+        let mut source = crate::dd_fallback::Source::default();
+        let mut receive = |sequence: u64, raw: &[u8], payload: &[u8]| {
+            let normalized = source.normalize_sequence(1, sequence, payload.is_empty(), false)?;
+            let mut header = str0m::rtp::RtpHeader {
+                sequence_number: sequence as u16,
+                ..Default::default()
+            };
+            header.ext_vals.user_values.set(RawDescriptor(raw.into()));
+            if !admission.admit(Codec::Vp8, &mut header, payload, Some(now)) {
+                return None;
+            }
+            receiver.parse_with_recovery(
+                &header.ext_vals, normalized, Some((&source, sequence)), now, true, &mut false,
+            ).map(|p| p.integrity)
+        };
+        let first = [0x83, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+        assert_eq!(receive(base, &first, &[0x10, 1]), Some(false));
+        if !lost {
+            assert_eq!(receive(base + 1, &[3, 0, 1], &[0x10]), None);
+        }
+        if padding {
+            assert_eq!(receive(base + 2, &[], &[]), None);
+        }
+        let end = base + 2 + u64::from(padding);
+        assert_eq!(receive(end, &[0x43, 0, 1], &[0x10, 1]), Some(!lost));
+    }
 }

@@ -78,6 +78,10 @@ impl PaddingSequences {
     }
 }
 impl Source {
+    pub(crate) fn filtered_sequence(&self, sequence: u64) -> Option<u64> {
+        self.sequences.translate(sequence)
+    }
+
     pub(crate) fn normalize_sequence(
         &mut self,
         source: u64,

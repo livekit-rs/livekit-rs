@@ -89,7 +89,7 @@ impl Receiver {
         now: Instant,
         restart_enabled: bool,
     ) -> Option<Parsed> {
-        self.parse_with_recovery(values, sequence, now, restart_enabled, &mut false)
+        self.parse_with_recovery(values, sequence, None, now, restart_enabled, &mut false)
     }
 
     fn advance_frame(&mut self, number: u16, clock: Option<Instant>) -> (u64, bool) {
@@ -104,6 +104,7 @@ impl Receiver {
         &mut self,
         values: &ExtensionValues,
         sequence: u64,
+        source: Option<(&crate::dd_fallback::Source, u64)>,
         now: Instant,
         restart_enabled: bool,
         seed: &mut bool,
@@ -118,6 +119,28 @@ impl Receiver {
                 self.generation = generation;
             }
             self.frames = snapshot.frames;
+        }
+        if let Some(history) = values.user_values.get::<super::FilteredHistory>() {
+            // Rebase to the native RTP cycle before excluding padding. A
+            // delayed fragment can be newer than the packet carrying it.
+            let raw = source.map_or(sequence, |(_, sn)| sn);
+            for fragment in &history.fragments {
+                let position = i128::from(raw) + i128::from(fragment.sequence)
+                    - i128::from(history.anchor);
+                let Ok(sn) = u64::try_from(position) else { continue };
+                let sn = match source {
+                    Some((source, _)) => source.filtered_sequence(sn),
+                    None => Some(sn),
+                };
+                if let Some(sn) = sn {
+                    self.integrity.add(
+                        sn,
+                        fragment.frame,
+                        fragment.flags & 0x80 != 0,
+                        fragment.flags & 0x40 != 0,
+                    );
+                }
+            }
         }
         let pending = values.user_values.get::<super::PendingStructure>();
         if let Some(previous) = pending {
@@ -144,7 +167,7 @@ impl Receiver {
         if frame < self.changed_at {
             return None;
         }
-        let intact = self.integrity.add(sequence, frame, &dd);
+        let intact = self.integrity.add(sequence, frame, dd.first, dd.last);
         let updated = dd.attached.is_some();
         if let Some(s) = &dd.attached {
             if !dd.first || frame < self.structure_frame {
@@ -292,11 +315,11 @@ mod tests {
             rx.parse(&full, 1, start, enabled).unwrap();
             let now = start + Duration::from_secs(seconds);
             let mut seed = false;
-            let parsed = rx.parse_with_recovery(packet, 2, now, enabled, &mut seed);
+            let parsed = rx.parse_with_recovery(packet, 2, None, now, enabled, &mut seed);
             assert_eq!(seed, expected);
             assert_eq!(parsed.is_none(), expected);
             if seed {
-                assert!(rx.parse_with_recovery(&delta, 3, now, enabled, &mut seed).is_none());
+                assert!(rx.parse_with_recovery(&delta, 3, None, now, enabled, &mut seed).is_none());
                 assert!(!seed);
                 rx.parse(&full, 4, now, enabled).unwrap();
             }
