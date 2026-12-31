@@ -21,7 +21,7 @@
 //!   mis-aligned protobuf stream with the complexity message instead of a decode error.
 //!
 //! Binary allocation accounting models 64-bit generated Go structs, payloads,
-//! merged messages, oneofs and container growth. JSON uses the structural walk.
+//! merged messages, oneofs and container growth. JSON also charges reflection, tokens and temporary copies.
 //!
 //! Well-known types are the one JSON asymmetry that is approximated: protojson walks `Struct`,
 //! `ListValue` and `Value` as their oneof/map contents (`protojson_wkt.go:105/121`), which charges
@@ -103,9 +103,8 @@ pub fn check(
         Codec::Protobuf => walk.wire(input, body, 1),
         Codec::Json => {
             let mut scan = Scan::new(body);
-            match scan.token() {
-                Ok(Some(tok)) => walk.json_message(input, &tok, 0, &mut scan),
-                Ok(None) => Ok(()),
+            match walk.next_json(&mut scan) {
+                Ok(tok) => walk.json_message(input, &tok, 0, &mut scan),
                 Err(bail) => Err(bail),
             }
         }
@@ -485,6 +484,17 @@ impl Walk {
 
     // ---------------------------------------------------------------- protojson
 
+    fn next_json(&mut self, scan: &mut Scan<'_>) -> R<Tok> {
+        let tok = scan.token()?.ok_or(Bail::Stop)?;
+        let extra = match &tok {
+            Tok::Str(s) => allocation(s.len()) + scan.rebuild,
+            Tok::Num(start) => temporary(scan.pos - start),
+            _ => 0,
+        };
+        self.charge(8 + extra)?;
+        Ok(tok)
+    }
+
     fn json_message(
         &mut self,
         desc: &MessageDescriptor,
@@ -492,12 +502,31 @@ impl Walk {
         depth: i32,
         scan: &mut Scan<'_>,
     ) -> R<()> {
+        let size = self.message_cost(desc);
+        self.charge(size + 8)?;
+        // Go time.FixedZone reuses whole-hour locations from UTC-12 to UTC+14.
+        if desc.full_name() == "google.protobuf.Timestamp"
+            && let Tok::Str(ts) = tok
+            && let [
+                sign @ (b'+' | b'-'),
+                h1 @ b'0'..=b'9',
+                h2 @ b'0'..=b'9',
+                b':',
+                m1,
+                m2,
+            ] = &ts.as_bytes()[ts.len().saturating_sub(6)..]
+            && (*m1 != b'0'
+                || *m2 != b'0'
+                || (h1 - b'0') * 10 + (h2 - b'0') > if *sign == b'+' { 14 } else { 12 })
+        {
+            self.charge(160)?;
+        }
         match tok {
             Tok::Obj if is_opaque_json(desc) => self.json_skip(Some(Tok::Obj), depth + 1, scan),
             Tok::Obj => self.json_object(desc, depth + 1, scan),
             // protojson accepts a `null` in place of any message, and anything else is a type error the
             // decoder rejects; the walk charges the value it was handed either way.
-            _ => self.json_skip(None, depth + 1, scan),
+            _ => self.json_skip(container(tok), depth + 1, scan),
         }
     }
 
@@ -508,24 +537,25 @@ impl Walk {
         loop {
             scan.skip_ws();
             if scan.eat(b'}') {
-                return Ok(());
+                return self.charge(8);
             }
-            let key = scan.string()?;
+            let Tok::Str(key) = self.next_json(scan)? else {
+                return Err(Bail::Stop);
+            };
             self.count()?;
             scan.expect(b':')?;
-            let value = scan.token()?.ok_or(Bail::Stop)?;
-            let Some(field) = json_field(desc, &key) else {
-                // Unknown members are discarded by the decoder, but every token still counts.
+            let value = self.next_json(scan)?;
+            if let Some(field) = json_field(desc, &key) {
+                self.json_field(&field, &value, depth, scan)?;
+            } else {
                 self.json_skip(container(&value), depth, scan)?;
-                continue;
-            };
-            self.json_field(&field, &value, depth, scan)?;
+            }
             scan.skip_ws();
             if scan.eat(b',') {
                 continue;
             }
             if scan.eat(b'}') {
-                return Ok(());
+                return self.charge(8);
             }
             return Err(Bail::Stop);
         }
@@ -551,20 +581,27 @@ impl Walk {
             if !matches!(tok, Tok::Arr) {
                 return self.json_skip(container(tok), depth, scan);
             }
+            let mut list = FieldCost::default();
+            let mut cost = 8; // closing delimiter
+            let kind = field.kind();
             loop {
                 scan.skip_ws();
                 if scan.eat(b']') {
-                    return Ok(());
+                    return self.charge(cost);
                 }
                 self.count()?;
-                let element = scan.token()?.ok_or(Bail::Stop)?;
+                let element = self.next_json(scan)?;
                 self.json_value(field, &element, depth, scan)?;
+                cost += list.append(1, width(&kind), false);
+                if !matches!(kind, Kind::Message(_)) {
+                    cost += 24;
+                }
                 scan.skip_ws();
                 if scan.eat(b',') {
                     continue;
                 }
                 if scan.eat(b']') {
-                    return Ok(());
+                    return self.charge(cost);
                 }
                 return Err(Bail::Stop);
             }
@@ -576,16 +613,27 @@ impl Walk {
         if depth + 1 > MAX_DEPTH {
             return Err(Bail::Over);
         }
+        self.charge(48 + 64)?;
+        let Kind::Message(entry) = field.kind() else {
+            return Err(Bail::Stop);
+        };
+        let key_kind = entry.map_entry_key_field().kind();
+        let value_kind = entry.map_entry_value_field().kind();
+        let mut n = 0;
         let value_field = map_value_field(field);
         loop {
             scan.skip_ws();
             if scan.eat(b'}') {
-                return Ok(());
+                return self.charge(8);
             }
             self.count()?;
-            scan.string()?;
+            let Tok::Str(_) = self.next_json(scan)? else {
+                return Err(Bail::Stop);
+            };
+            self.charge(map_cost(n, &key_kind, &value_kind) + 2 * allocation(width(&key_kind)))?;
+            n += 1;
             scan.expect(b':')?;
-            let value = scan.token()?.ok_or(Bail::Stop)?;
+            let value = self.next_json(scan)?;
             if let Some(value_field) = value_field.as_ref() {
                 self.json_value(value_field, &value, depth + 1, scan)?;
             } else {
@@ -596,7 +644,7 @@ impl Walk {
                 continue;
             }
             if scan.eat(b'}') {
-                return Ok(());
+                return self.charge(8);
             }
             return Err(Bail::Stop);
         }
@@ -610,6 +658,17 @@ impl Walk {
         depth: i32,
         scan: &mut Scan<'_>,
     ) -> R<()> {
+        if matches!(tok, Tok::Null) && !is_known_value(field) {
+            return Ok(());
+        }
+        let kind = field.kind();
+        self.charge(scalar_cost(&kind, tok, scan))?;
+        if !field.parent_message().is_map_entry()
+            && (variant(field).is_some()
+                || (field.supports_presence() && !matches!(kind, Kind::Message(_))))
+        {
+            self.charge(allocation(width(&kind)))?;
+        }
         if let Kind::Message(desc) = field.kind() {
             return self.json_message(&desc, tok, depth, scan);
         }
@@ -631,7 +690,8 @@ impl Walk {
             if depth + nesting as i32 > MAX_DEPTH {
                 return Err(Bail::Over);
             }
-            let tok = scan.unstructured()?.ok_or(Bail::Stop)?;
+            while scan.eat(b',') || scan.eat(b':') {}
+            let tok = self.next_json(scan)?;
             self.count()?;
             match tok {
                 Tok::Obj | Tok::Arr => nesting += 1,
@@ -685,6 +745,71 @@ fn json_field(desc: &MessageDescriptor, key: &str) -> Option<FieldDescriptor> {
     desc.fields()
         .find(|f| f.json_name() == key)
         .or_else(|| desc.fields().find(|f| f.name() == key))
+}
+
+// ProtoJSON normalizes numeric literals before parsing integers.
+fn integer_cost(lit: &str) -> usize {
+    let negative = lit.starts_with('-');
+    let unsigned = lit.strip_prefix('-').unwrap_or(lit);
+    let (mantissa, exp) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => {
+            let Ok(n) = e.parse::<i64>() else { return 0 };
+            (m, n)
+        }
+        None => (unsigned, 0),
+    };
+    let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = (whole.len() as i64).saturating_add(exp);
+    if (whole.is_empty() && frac.is_empty())
+        || digits < 0
+        || (exp < 0 && !frac.is_empty())
+        || (exp >= 0 && (digits > 20 || frac.len() as i64 > exp))
+    {
+        return 0;
+    }
+    let mut cost = if negative {
+        allocation(digits as usize + 1)
+    } else if digits > 1 {
+        allocation(digits as usize)
+    } else {
+        0
+    };
+    if exp > 0 {
+        let mut buf = FieldCost {
+            len: whole.len(),
+            capacity: whole.len(),
+            ..Default::default()
+        };
+        cost += buf.append(frac.len(), 1, false);
+        for _ in frac.len()..exp as usize {
+            cost += buf.append(1, 1, false);
+        }
+    }
+    cost
+}
+
+fn temporary(len: usize) -> usize {
+    if len > 32 { allocation(len) } else { 0 }
+}
+
+fn scalar_cost(kind: &Kind, tok: &Tok, scan: &Scan<'_>) -> usize {
+    let (lit, cost) = match tok {
+        Tok::Num(start) => (
+            std::str::from_utf8(&scan.data[*start..scan.pos]).unwrap_or_default(),
+            0,
+        ),
+        Tok::Str(s) => match kind {
+            Kind::Bytes => return allocation(s.len() * 3 / 4),
+            Kind::String | Kind::Bool | Kind::Enum(_) | Kind::Message(_) => return 0,
+            _ => (s.as_str(), 2 * temporary(s.len())),
+        },
+        _ => return 0,
+    };
+    if matches!(kind, Kind::Float | Kind::Double) {
+        cost
+    } else {
+        cost + integer_cost(lit)
+    }
 }
 
 fn container(tok: &Tok) -> Option<Tok> {
@@ -792,7 +917,7 @@ enum Tok {
     CloseObj,
     CloseArr,
     Str(String),
-    Num,
+    Num(usize),
     Bool,
     Null,
 }
@@ -802,11 +927,16 @@ enum Tok {
 struct Scan<'a> {
     data: &'a [u8],
     pos: usize,
+    rebuild: usize,
 }
 
 impl<'a> Scan<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            rebuild: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -862,26 +992,14 @@ impl<'a> Scan<'a> {
             }
             b'"' => Tok::Str(self.string()?),
             b'-' | b'0'..=b'9' => {
+                let start = self.pos;
                 self.number()?;
-                Tok::Num
+                Tok::Num(start)
             }
             b't' | b'f' | b'n' => self.literal()?,
             _ => return Err(Bail::Stop),
         };
         Ok(Some(tok))
-    }
-
-    /// A token of a value the walker has no descriptor for: `json.Decoder` hides the `,` and `:`
-    /// separators, so a blind run over an unknown value has to skip them too.
-    fn unstructured(&mut self) -> R<Option<Tok>> {
-        loop {
-            self.skip_ws();
-            if matches!(self.data.get(self.pos), Some(b',' | b':')) {
-                self.pos += 1;
-                continue;
-            }
-            return self.token();
-        }
     }
 
     /// A JSON string with its escapes decoded; `encoding/json` accepts the same escape forms.
@@ -891,35 +1009,75 @@ impl<'a> Scan<'a> {
             return Err(Bail::Stop);
         }
         let mut out = String::new();
+        self.rebuild = 0;
+        let mut scratch: Option<FieldCost> = None;
         loop {
-            let Some(&byte) = self.data.get(self.pos) else {
+            let start = self.pos;
+            while let Some(&b) = self.data.get(self.pos) {
+                if b == b'"'
+                    || b == b'\\'
+                    || b < 32
+                    || (b == 0xef && self.data[self.pos..].starts_with("�".as_bytes()))
+                {
+                    break;
+                }
+                self.pos += 1;
+            }
+            let text = String::from_utf8_lossy(&self.data[start..self.pos]);
+            out.push_str(&text);
+            if let Some(buf) = &mut scratch {
+                self.rebuild += buf.append(text.len(), 1, false);
+            }
+            if self.eat_raw(b'"') {
+                return Ok(out);
+            }
+            let buf = scratch.get_or_insert_with(|| FieldCost {
+                len: out.len(),
+                capacity: out.len(),
+                ..Default::default()
+            });
+            if self.data[self.pos..].starts_with("�".as_bytes()) {
+                self.pos += 3;
+                out.push('�');
+                self.rebuild += buf.append(3, 1, false);
+                continue;
+            }
+            if !self.eat_raw(b'\\') {
                 return Err(Bail::Stop);
-            };
+            }
+            let esc = *self.data.get(self.pos).ok_or(Bail::Stop)?;
             self.pos += 1;
-            match byte {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let Some(&esc) = self.data.get(self.pos) else {
-                        return Err(Bail::Stop);
-                    };
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => out.push(self.hex4()?),
-                        _ => return Err(Bail::Stop),
+            let ch = match esc {
+                b'"' | b'\\' | b'/' => esc as char,
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => {
+                    let first = self.hex4()?;
+                    if (0xd800..=0xdbff).contains(&first)
+                        && self.data[self.pos..].starts_with(b"\\u")
+                    {
+                        self.pos += 2;
+                        let second = self.hex4()?;
+                        if (0xdc00..=0xdfff).contains(&second) {
+                            char::from_u32(
+                                0x10000 + ((first as u32 - 0xd800) << 10) + second as u32 - 0xdc00,
+                            )
+                            .ok_or(Bail::Stop)?
+                        } else {
+                            self.pos -= 6;
+                            char::REPLACEMENT_CHARACTER
+                        }
+                    } else {
+                        char::from_u32(first as u32).unwrap_or(char::REPLACEMENT_CHARACTER)
                     }
                 }
-                0x20..=0x7f => out.push(byte as char),
-                // UTF-8 continuation lead bytes pass through; the decoder validates them.
-                _ => out.push('\u{fffd}'),
-            }
+                _ => return Err(Bail::Stop),
+            };
+            out.push(ch);
+            self.rebuild += buf.append(ch.len_utf8(), 1, false);
         }
     }
 
@@ -932,13 +1090,13 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn hex4(&mut self) -> R<char> {
+    fn hex4(&mut self) -> R<u16> {
         let end = self.pos.checked_add(4).ok_or(Bail::Stop)?;
         let text = std::str::from_utf8(self.data.get(self.pos..end).ok_or(Bail::Stop)?)
             .map_err(|_| Bail::Stop)?;
-        let value = u32::from_str_radix(text, 16).map_err(|_| Bail::Stop)?;
+        let value = u16::from_str_radix(text, 16).map_err(|_| Bail::Stop)?;
         self.pos = end;
-        char::from_u32(value).ok_or(Bail::Stop)
+        Ok(value)
     }
 
     fn number(&mut self) -> R<()> {
@@ -1358,7 +1516,46 @@ mod tests {
     }
 
     #[test]
-    fn json_ladder_reaches_the_same_budget_as_protobuf() {
+    fn generated_json_costs_match_go_estimate() {
+        // protocol/utils/decodebudget.Proto.EstimateProtoJSON, including margin.
+        for (name, body, expected) in [
+            ("CreateRoomRequest", r#"{}"#, 210),
+            ("CreateRoomRequest", r#"{"agents":[{},{}]}"#, 588),
+            (
+                "CreateRoomRequest",
+                r#"{"tags":{"hello":"世界","a":"b"}}"#,
+                932,
+            ),
+            (
+                "CreateRoomRequest",
+                r#"{"name":"A\u0042\uD83D\uDE03","maxParticipants":123}"#,
+                294,
+            ),
+            ("CreateRoomRequest", r#"{"extra":1,"agents":[{}]}"#, 436),
+            ("CreateRoomRequest", r#"{"maxParticipants":1.2e3}"#, 260),
+            (
+                "SendDataRequest",
+                r#"{"data":"YWJj","destinationIdentities":["a","b"]}"#,
+                436,
+            ),
+            (
+                "SIPInboundTrunkInfo",
+                r#"{"createdAt":"2026-12-01T00:00:00+05:30"}"#,
+                672,
+            ),
+            ("SignalRequest", r#"{"addTrack":{"name":"mic"}}"#, 428),
+        ] {
+            let desc = input(&format!("livekit.{name}"));
+            let mut walk = budget(100);
+            let mut scan = Scan::new(body.as_bytes());
+            let tok = walk.next_json(&mut scan).unwrap();
+            walk.json_message(&desc, &tok, 0, &mut scan).unwrap();
+            assert_eq!(walk.bytes + walk.bytes / 20, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn json_egress_checks_allocations_independently_of_field_count() {
         let rc = input("livekit.RoomCompositeEgressRequest");
         let size_limit = 10 << 20;
         let max_fields = usize::try_from(size_limit / BYTES_PER_FIELD).unwrap();
@@ -1375,15 +1572,22 @@ mod tests {
             out.extend_from_slice(b"]}");
             out
         };
-        assert_eq!(
-            check(Codec::Json, &rc, &body(max_fields - 2), size_limit),
-            None,
-            "the last element still inside MaxFields is accepted"
-        );
-        assert!(
-            check(Codec::Json, &rc, &body(max_fields - 1), size_limit).is_some(),
-            "and the next one is refused"
-        );
+        let full = body(max_fields - 2);
+        assert!(!json_over(
+            &rc,
+            std::str::from_utf8(&full).unwrap(),
+            max_fields as i64
+        ));
+        assert!(json_over(
+            &rc,
+            std::str::from_utf8(&full).unwrap(),
+            max_fields as i64 - 1
+        ));
+        // Go estimates 220,000,275 bytes despite the field count fitting.
+        assert!(check(Codec::Json, &rc, &full, size_limit).is_some());
+        // 16 outputs cost 2646 bytes. Both limits allow all 18 fields.
+        assert!(check(Codec::Json, &rc, &body(16), 165).is_some());
+        assert!(check(Codec::Json, &rc, &body(16), 166).is_none());
     }
 
     #[test]
