@@ -1064,8 +1064,10 @@ impl UpTrack {
         } else {
             if start_dd_bitrate {
                 self.dd_bitrate_aggregated = true;
-                // AddDependencyDescriptorTrackers registers all spatial slots at once.
-                self.svc_published = Some(self.stats.len() - 1);
+                // AddDependencyDescriptorTrackers tries every slot, but AddTracker
+                // only raises maxPublishedLayer for registered reporting layers.
+                let registered = self.configured_layers().into_iter().rposition(|set| set);
+                self.svc_published = self.svc_published.max(registered);
             }
             let tracks_dd_activity = self.tracks_dd_activity();
             if self.dd_bitrate_aggregated {
@@ -1208,8 +1210,11 @@ impl UpTrack {
     /// manager never creates (missing mode, layer entry or report interval)
     /// must not be selected by that acquisition fallback.
     pub(crate) fn layer_tracker_configured(&self, spatial: usize) -> bool {
+        if self.dd_tracks_layer(spatial) {
+            return self.configured_bitrate_intervals()
+                .is_some_and(|intervals| intervals[spatial].is_some());
+        }
         self.kind != TrackKind::Video
-            || self.dd_bitrate_aggregated
             || self.tracker_specs.is_none()
             || self.tracker_spec(spatial).is_some()
     }
@@ -1465,7 +1470,7 @@ impl UpTrack {
                 let i = l as usize;
                 // StreamTracker.Reset stops the worker and clears its rates.
                 // The shared dependency descriptor worker ignores layer resets.
-                if !self.dd_bitrate_aggregated && self.bitrate_started_at[i].take().is_some() {
+                if !self.dd_tracks_layer(i) && self.bitrate_started_at[i].take().is_some() {
                     self.cost_completed_at[i] = None;
                     self.stats[i].reset_bitrate();
                     self.layer_change_at.get_or_insert(now);

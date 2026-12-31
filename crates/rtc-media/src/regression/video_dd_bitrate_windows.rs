@@ -739,6 +739,21 @@ fn report_after(
         eprintln!("source={source:?} profile={profile:?} expected_rtp_bytes={rtp_bytes:?} measured_bps={measured:?}");
         rtp_bytes.map(|size| (size as f64 * 8.0 / elapsed.as_secs_f64()) as u64)
     });
+    if late_av1 {
+        // S0 was registered before DD appeared. Only S1 shares the DD worker.
+        let up = engine.ups.get_mut(ui).unwrap();
+        assert_eq!(up.configured_layers(), [true, true, false]);
+        assert_eq!(up.svc_published, Some(1));
+        let before = up.bitrate_observation();
+        assert!(before.completed_at[0].is_some() && before.completed_at[1].is_some());
+        up.set_expected_at(-1, release_at);
+        up.set_expected_at(1, release_at);
+        let after = up.bitrate_observation();
+        assert_eq!(after.completed_at[0], None);
+        assert_eq!(after.bitrates[0], [0; 4]);
+        assert_eq!(after.completed_at[1], before.completed_at[1]);
+        assert_eq!(after.bitrates[1], before.bitrates[1]);
+    }
     engine.handle_command(
         MediaCommand::UnpublishTrack {
             track_sid: sid.clone(),
