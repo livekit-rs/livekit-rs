@@ -364,7 +364,14 @@ impl RoomCatalog {
             if names.is_empty() {
                 return Ok(vec![]);
             }
-            command.arg(names);
+            // RedisStore.ListRooms issues HMGET in first-seen order. Repeated
+            // fields otherwise return duplicate records and repeat decoding.
+            let mut seen = std::collections::HashSet::new();
+            for name in names {
+                if seen.insert(name.as_str()) {
+                    command.arg(name);
+                }
+            }
         }
         let mut c = self.lease();
         let values: Vec<Option<Vec<u8>>> =

@@ -431,15 +431,28 @@ async fn create_room_writes_the_exact_go_key_layout_and_expires_the_creation_loc
         "StoreRoom of a fence-less record must retire the fence field"
     );
 
-    // ListRooms names branch uses HMGet and skips missing fields
-    // (redisstore.go:210-244).
-    let listed = allocator
-        .catalog
-        .list(Some(&["layout-room".to_owned(), "absent".to_owned()]))
+    // RedisStore.ListRooms keeps the first occurrence of each requested
+    // name, independent of the hash's insertion order, and skips misses.
+    let beta = pb::Room {
+        name: "beta".into(),
+        sid: "RM_beta".into(),
+        ..Default::default()
+    };
+    redis::cmd("HSET")
+        .arg("rooms")
+        .arg(&beta.name)
+        .arg(beta.encode_to_vec())
+        .query_async::<usize>(&mut probe)
         .await
         .unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].message.name, "layout-room");
+    let names = ["beta", "absent", "layout-room", "beta", "layout-room"].map(String::from);
+    let listed = allocator.catalog.list(Some(&names)).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|room| room.message.name.as_str()).collect::<Vec<_>>(),
+        ["beta", "layout-room"]
+    );
+    assert!(allocator.catalog.list(Some(&[])).await.unwrap().is_empty());
+    assert_eq!(allocator.catalog.list(None).await.unwrap().len(), 2);
 }
 
 /// `routing/redisrouter.go:69-98` RegisterNode/UnregisterNode/RemoveDeadNodes
