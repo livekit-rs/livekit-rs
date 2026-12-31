@@ -161,11 +161,16 @@ impl Admission {
             }
             self.attached_at = frame;
             self.structure = Some(next);
-            self.pending = (!supported).then(|| PendingStructure {
-                raw: RawDescriptor(raw.into()),
-                frame,
-                changed_at: self.changed_at,
-            });
+            // Replay the filtered structure even if the next admitted key
+            // repeats it. Its first appearance sets the late-frame cutoff,
+            // while the newer key only advances the keyframe number.
+            if !supported {
+                self.pending = Some(PendingStructure {
+                    raw: RawDescriptor(raw.into()),
+                    frame,
+                    changed_at: self.changed_at,
+                });
+            }
         }
         if let Some(active) = active
             && self.last_mask.is_none_or(|(last, _)| extended > last)
@@ -2099,6 +2104,41 @@ fn dd_mask_orders_filtered_updates_across_padding_and_reordering() {
                 }
             }
             assert_eq!(masks, [1, 0, 1], "base={base} order={order:?}");
+        }
+    }
+}
+
+#[test]
+fn repeated_dd_key_preserves_filtered_structure_boundary_for_late_frames() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        for resume in [false, true] {
+            let mut admission = Admission::default();
+            let mut receiver = PacketReceiver::default();
+            let start = Instant::now();
+            let mut receive = |frame: u8, raw: &[u8]| {
+                let sn = 100 + u16::from(frame);
+                let now = start + Duration::from_secs(if frame == 1 { 0 } else { 31 });
+                let mut header = str0m::rtp::RtpHeader {
+                    sequence_number: sn,
+                    ..Default::default()
+                };
+                header.ext_vals.user_values.set(RawDescriptor(raw.into()));
+                if !admission.admit(codec, &mut header, &[0x10, 1], Some(now)) {
+                    return None;
+                }
+                receiver.parse(&header.ext_vals, sn.into(), now, true)
+                    .map(|p| (p.frame, p.keyframe))
+            };
+            let key = |id, frame| [id, 0, frame, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+            if resume {
+                assert_eq!(receive(1, &key(0xc3, 1)), Some((1, 1)));
+            }
+            assert_eq!(receive(10, &key(0xc4, 10)), None);
+            assert_eq!(receive(12, &key(0xc3, 12)), Some((12, 12)));
+            assert_eq!(receive(11, &[0xc3, 0, 11]), Some((11, 12)));
+            assert_eq!(receive(9, &[0xc3, 0, 9]), None);
         }
     }
 }
