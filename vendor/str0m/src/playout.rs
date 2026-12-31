@@ -161,16 +161,21 @@ impl Playout {
         if self.screen {
             return;
         }
-        if self.highest.is_some() {
-            self.initial_window = false;
-        }
-        let expected = std::mem::take(&mut self.expected);
-        let packets = expected.saturating_sub(std::mem::take(&mut self.padding));
-        let nacks = std::mem::take(&mut self.nacks);
-        let percent = if expected > 65536 {
+        // DeltaInfoSender has no snapshot before the first media packet.
+        // Early reports still update jitter, but leave accumulated NACKs
+        // for the initial snapshot. Once started, even idle reports reset it.
+        let percent = if self.highest.is_none() {
             0
         } else {
-            nacks.saturating_mul(100).checked_div(packets).unwrap_or(0)
+            self.initial_window = false;
+            let expected = std::mem::take(&mut self.expected);
+            let packets = expected.saturating_sub(std::mem::take(&mut self.padding));
+            let nacks = std::mem::take(&mut self.nacks);
+            if expected > 65536 {
+                0
+            } else {
+                nacks.saturating_mul(100).checked_div(packets).unwrap_or(0)
+            }
         };
         // LiveKit video uses a 90 kHz RTP clock. Convert to whole ms first.
         let target = u64::from(jitter.wrapping_mul(1000) / 90000) * 10
@@ -260,6 +265,23 @@ mod tests {
             p.nack(2);
             p.report(10, 0, later);
             assert_eq!(p.extension(11, later), expected);
+        }
+    }
+
+    #[test]
+    fn reports_consume_nacks_only_after_sender_initialization() {
+        let start = Instant::now();
+        for started in [false, true] {
+            let mut p = Playout::new((10, 500), false);
+            if started {
+                p.sent(99, false);
+                p.report(99, 0, start);
+            }
+            p.nack(3);
+            p.report(99, 0, start);
+            p.sent(100, false);
+            p.report(100, 0, start + Duration::from_secs(1));
+            assert_eq!(p.current, if started { 10 } else { 90 });
         }
     }
 
