@@ -66,6 +66,7 @@ pub struct StreamRx {
     ///
     /// Defaults to false.
     suppress_nack: bool,
+    audio_nack_bound: bool,
 
     /// Latest arrival eligible to trigger a publisher reception report.
     last_report_arrival: Option<Instant>,
@@ -878,6 +879,7 @@ impl StreamRx {
     pub(crate) fn restart_receive_traffic(&mut self) {
         // A new publication or primary SSRC starts a new tracker sample.
         // Keep transport totals, but never replay the old source's packets.
+        self.audio_nack_bound = false;
         self.stats.media_packets = 0;
         let tracker = crate::receive_traffic::Tracker::new(
             self.mid(),
@@ -917,6 +919,7 @@ impl StreamRx {
             midrid,
             cname: None,
             suppress_nack,
+            audio_nack_bound: false,
             last_report_arrival: None,
             last_clock_rate: None,
             media_clock_ready: false,
@@ -1871,6 +1874,14 @@ impl StreamRx {
         self.last_clock_rate.map(|(pt, _)| pt)
     }
 
+    pub(crate) fn bind_audio_nack(&mut self, enabled: bool) {
+        // Go restarts the existing NACK queue only if the bound codec had one.
+        if !self.audio_nack_bound {
+            self.audio_nack_bound = true;
+            self.suppress_nack(!enabled);
+        }
+    }
+
     pub(crate) fn nack_enabled(&self) -> bool {
         // Deliberately don't look at RTX is_some() here, since when using dynamic SSRC, we might need
         // to send NACK before discovering the remote RTX.
@@ -2388,6 +2399,20 @@ mod tests {
     }
 
     /// Feed packets `(seq, rtp_time)` into a fresh stream, as received on the wire.
+    #[test]
+    fn audio_nack_survives_timestamp_restart_until_publication_rebind() {
+        for enabled in [false, true] {
+            let mut stream = stream_with(&[]);
+            stream.bind_audio_nack(enabled);
+            stream.reset_detected_source();
+            stream.bind_audio_nack(!enabled);
+            assert_eq!(stream.nack_enabled(), enabled);
+            stream.restart_receive_traffic();
+            stream.bind_audio_nack(!enabled);
+            assert_eq!(stream.nack_enabled(), !enabled);
+        }
+    }
+
     fn stream_with(packets: &[(u16, u32)]) -> StreamRx {
         let now = already_happened();
         let mut stream = StreamRx::new(

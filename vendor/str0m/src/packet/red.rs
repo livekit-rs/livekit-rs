@@ -4,7 +4,6 @@
 //! block headers (4 bytes each, F=1: 7-bit PT, 14-bit timestamp offset, 10-bit length), then the
 //! primary block header (1 byte, F=0: 7-bit PT), then all block payloads in the same order.
 
-use std::collections::VecDeque;
 
 use crate::rtp_::{Pt, SeqNo};
 
@@ -953,7 +952,8 @@ mod test {
         let bytes = third.into_payload();
         assert_eq!(bytes[0] & 0x80, 0x80, "first block is followed by another header");
         assert_eq!(bytes[4] & 0x80, 0, "the primary header ends the chain");
-        assert_eq!(&bytes[5..], &[0x88u8; 40], "the primary payload is last");
+        assert_eq!(&bytes[5..45], &[0x77u8; 40], "redundant payload precedes primary");
+        assert_eq!(&bytes[45..], &[0x88u8; 40], "the primary payload is last");
     }
 
     #[test]

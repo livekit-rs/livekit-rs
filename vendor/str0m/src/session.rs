@@ -1807,13 +1807,8 @@ impl Session {
         // to the existence of an RTX SSRC. Inspect the authenticated outer PT
         // before RED is unwrapped. Occasional plain Opus on a RED source
         // must not turn on a second loss recovery mechanism.
-        if publisher_nack
-            && !is_repair
-            && !data.is_empty()
-            && stream.received_pt().is_none()
-            && params.spec().codec.is_audio()
-        {
-            stream.suppress_nack(is_red || !params.fb_nack());
+        if publisher_nack && !is_repair && !data.is_empty() && params.spec().codec.is_audio() {
+            stream.bind_audio_nack(!is_red && params.fb_nack());
         }
         stream.ensure_media_register(is_repair);
         if !is_repair {
