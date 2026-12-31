@@ -329,6 +329,35 @@ fn filter(descriptor: &MessageDescriptor, body: &[u8], depth: usize) -> Result<V
     Ok(output)
 }
 
+// DataPacket metadata and stream attributes are string-to-bytes or
+// string-to-string maps. Go marshals both fields even when prost omits a
+// default. Synthetic entry unknowns never belong to the key or its value.
+fn packet_map_entry(desc: &MessageDescriptor) -> bool {
+    desc.is_map_entry()
+        && matches!(desc.map_entry_key_field().kind(), Kind::String)
+        && matches!(desc.map_entry_value_field().kind(), Kind::String | Kind::Bytes)
+}
+
+fn write_packet_entry(out: &mut Vec<u8>, body: &[u8], depth: usize) -> Result<()> {
+    let mut key = &[10, 0][..];
+    let mut value = &[18, 0][..];
+    let mut at = 0;
+    while at < body.len() {
+        let start = at;
+        let tag = varint(body, &mut at)?;
+        skip(body, &mut at, field_number(tag)?, (tag & 7) as u8, depth)?;
+        match tag {
+            10 => key = &body[start..at],
+            18 => value = &body[start..at],
+            _ => {}
+        }
+    }
+    put_varint(out, (key.len() + value.len()) as u64);
+    out.extend_from_slice(key);
+    out.extend_from_slice(value);
+    Ok(())
+}
+
 /// Recursive body of [`preserve_unknown_bytes`]. `original` is the untouched
 /// inbound wire (source of discarded unknowns); `mutated` is the typed
 /// re-encode. Returns `mutated` with retained child messages recursively merged
@@ -368,6 +397,9 @@ fn merge(
             }
         }
         match field {
+            // Typed maps have already resolved duplicates and may reorder
+            // keys. Never associate entry extensions by arrival position.
+            Some(f) if f.is_map() && matches!(f.kind(), Kind::Message(m) if packet_map_entry(&m)) => {}
             // A retained child message may itself carry discarded unknowns.
             Some(f) if wire == 2 && matches!(f.kind(), Kind::Message(_)) => {
                 if let Some(range) = payload {
@@ -402,6 +434,10 @@ fn merge(
         match (child, payload) {
             (Some((child, repeated)), Some(range)) => {
                 out.extend_from_slice(&mutated[start..start + varint_len(tag)]);
+                if packet_map_entry(&child) {
+                    write_packet_entry(&mut out, &mutated[range], depth - 1)?;
+                    continue;
+                }
                 let merged = match orig_children.get_mut(&number) {
                     Some(parts) if !repeated && parts.len() > 1 => {
                         // Concatenating message bodies implements protobuf merge
@@ -783,6 +819,35 @@ mod preserve_tests {
         // Known payload value survives and framing stays valid for typed consumers.
         let back = pb::DataPacket::decode(preserved.as_slice()).unwrap();
         assert!(matches!(back.value, Some(pb::data_packet::Value::User(u)) if u.payload == b"x"));
+    }
+
+    fn forward_packet(raw: &[u8]) -> Vec<u8> {
+        let typed = decode::<pb::DataPacket>(raw).unwrap().encode_to_vec();
+        preserve_unknown_bytes("livekit.DataPacket", raw, &typed).unwrap()
+    }
+
+    #[test]
+    fn data_packet_map_entries_match_go_after_duplicate_key_replacement() {
+        // Go protocol 74479d5d92ba drops synthetic map-entry unknowns.
+        let first = [0x9a, 1, 9, 10, 1, b'a', 18, 1, b'x', 0xa0, 6, 1];
+        let last = [0x9a, 1, 6, 10, 1, b'a', 18, 1, b'y'];
+        assert_eq!(forward_packet(&[&first[..], &last[..]].concat()), last);
+        let outer = [0xa8, 6, 2];
+        assert_eq!(
+            forward_packet(&[&first[..], &outer[..]].concat()),
+            [0x9a, 1, 6, 10, 1, b'a', 18, 1, b'x', 0xa8, 6, 2]
+        );
+        // StreamHeader.attributes uses string values. Keep the extension
+        // of the enclosing header even when its map entry loses one.
+        assert_eq!(
+            forward_packet(&[0x6a, 14, 66, 9, 10, 1, b'a', 18, 1, b'x', 0xa0, 6, 1, 0xa8, 6, 2]),
+            [0x6a, 11, 66, 6, 10, 1, b'a', 18, 1, b'x', 0xa8, 6, 2]
+        );
+    }
+
+    #[test]
+    fn data_packet_metadata_encodes_default_key_and_value() {
+        assert_eq!(forward_packet(&[0x9a, 1, 0]), [0x9a, 1, 4, 10, 0, 18, 0]);
     }
 
     #[test]
