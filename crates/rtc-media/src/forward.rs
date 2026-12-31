@@ -787,6 +787,9 @@ impl MediaEngine {
                 }
             }
         }
+        if !t.allocates_subscriptions() {
+            return;
+        }
         let video = |d: &DownTrack| {
             d.transport == Some(tid) && d.negotiated && !d.codec_failed && d.is_video()
         };
@@ -2468,7 +2471,7 @@ impl MediaEngine {
             }
         }
         let Some(t) = self.transports.get_mut(&tid) else { return };
-        if !t.sends_media() || !t.usable() {
+        if !t.allocates_subscriptions() || !t.usable() {
             return;
         }
         // Go commits each downgrade and runs maybeBoostDeficientTracks
@@ -2552,7 +2555,7 @@ impl MediaEngine {
             }
         }
         let tids: Vec<_> = self.transports.values()
-            .filter(|t| t.sends_media() && t.usable())
+            .filter(|t| t.allocates_subscriptions() && t.usable())
             .map(|t| t.id())
             .collect();
         for tid in tids {
@@ -2579,7 +2582,7 @@ impl MediaEngine {
             .transports
             .values()
             .filter(|t| {
-                t.has_bwe && t.sends_media() && t.usable()
+                t.has_bwe && t.allocates_subscriptions() && t.usable()
                     && t.allocator_ping_at.is_some_and(|due| due <= now)
             })
             .map(|t| t.id())
@@ -3069,7 +3072,7 @@ impl MediaEngine {
         let Some(t) = transports.get_mut(&tid) else {
             return;
         };
-        if !t.sends_media() || !t.usable() {
+        if !t.allocates_subscriptions() || !t.usable() {
             return;
         }
         // Connected is latched after the first handshake; a recoverable ICE

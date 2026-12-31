@@ -684,6 +684,13 @@ impl Transport {
         matches!(self.spec.role, PcRole::Subscriber | PcRole::Single)
     }
 
+    /// Go Participant.onTrackSubscribed connects one-shot senders but never
+    /// registers their tracks with the stream allocator. Keep RTCP and BWE
+    /// on the sending PC independent of subscription allocation.
+    pub(crate) fn allocates_subscriptions(&self) -> bool {
+        self.sends_media() && !self.spec.one_shot
+    }
+
     /// Receives published media (dual publisher or single PC).
     pub(crate) fn receives_media(&self) -> bool {
         matches!(self.spec.role, PcRole::Publisher | PcRole::Single)

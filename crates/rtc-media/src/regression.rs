@@ -7719,10 +7719,20 @@ fn audio_interval_controls_real_engine_levels_and_timer_without_minimum_clamp() 
 
 #[test]
 fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is_unchanged() {
+    for kind in [MediaKind::Audio, MediaKind::Video] {
+        one_shot_late_subscription(kind);
+    }
+}
+
+fn one_shot_late_subscription(kind: MediaKind) {
     use rtc_core::media_api::{DownTrackSpec, MediaCommand};
     use rtc_core::model::TrackSettings;
     let now = Instant::now();
     let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
     let publisher_tid = transport(&mut engine, PcRole::Publisher, now);
     let mut publisher = client(now);
     let upstream_mid = published_mid(&offer(
@@ -7731,7 +7741,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
         publisher_tid,
         now,
         |api| {
-            api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+            api.add_media(kind, Direction::SendOnly, None, None, None);
         },
     ));
     let track = TrackSid::from("TR_whip_late");
@@ -7763,7 +7773,7 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
     );
     let mut receiver = client(now);
     let mut api = receiver.sdp_api();
-    api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    api.add_media(kind, Direction::RecvOnly, None, None, None);
     let (initial, pending) = api.apply().unwrap();
     engine.handle_command(
         MediaCommand::PrepareOneShotOffer {
@@ -7843,6 +7853,14 @@ fn one_shot_final_answer_contains_a_real_late_subscription_and_ordinary_offer_is
     );
     assert!(events.iter().any(|e|matches!(e,MediaEvent::SubscriptionBound{subscriber,track_sid,..} if subscriber.as_str()=="PA_whip"&&track_sid==&track)));
     assert!(!events.iter().any(|e|matches!(e,MediaEvent::MediaSectionsRequirement{participant,..} if participant.as_str()=="PA_whip")));
+    let di = engine.downs.iter().find(|(_, d)| d.spec.track_sid == track).unwrap().0;
+    engine.transports.get_mut(&receiver_tid).unwrap().connected = true;
+    engine.on_downtracks_bound(receiver_tid, &[di], now);
+    engine.allocate_changed_tracks(receiver_tid, &[di], now, false);
+    engine.allocate_transport(receiver_tid, now);
+    assert!(!engine.downs.get(di).unwrap().last_grant.valid());
+    assert_eq!(engine.transports[&receiver_tid].allocated_bps, 0);
+    assert!(engine.transports[&receiver_tid].allocator_ping_at.is_none());
 }
 
 #[test]

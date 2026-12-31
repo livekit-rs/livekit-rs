@@ -1052,7 +1052,7 @@ impl MediaEngine {
 
     fn allocator_ping_deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
         self.transports.values()
-            .filter(|t| t.has_bwe && t.sends_media() && t.usable())
+            .filter(|t| t.has_bwe && t.allocates_subscriptions() && t.usable())
             .filter_map(|t| t.allocator_ping_at)
     }
 
@@ -1140,7 +1140,7 @@ impl MediaEngine {
             }
             take(t.debounce_at);
             take(t.prober_deadline);
-            if t.usable() && t.sends_media() && t.has_bwe {
+            if t.usable() && t.allocates_subscriptions() && t.has_bwe {
                 take(t.allocator_ping_at);
             }
             take(t.recovery_pending.map(|pending| pending.deadline));
