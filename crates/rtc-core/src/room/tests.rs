@@ -5070,6 +5070,58 @@ fn data_track_update_scope_preserves_request_order_and_unrelated_waiters() {
 }
 
 #[test]
+fn data_track_permission_swap_withdraws_old_handle_before_new_grant() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut join = params("viewer", 17, true);
+    join.auto_subscribe_data_track = true;
+    let viewer = room.join(join, now).unwrap();
+    activate_data_participant(&mut room, &viewer.sid, now);
+    for (handle, name) in [(3, "first"), (4, "second"), (5, "kept")] {
+        room.handle_request(
+            &publisher.sid,
+            publisher.generation,
+            SessionRequest::PublishDataTrack(data_publish(handle, name)),
+            now,
+        );
+    }
+    let tracks = room.participants[&publisher.sid].info.data_tracks.clone();
+    let grant = |room: &mut Room, index: usize| {
+        room.set_subscription_permission(
+            &publisher.sid,
+            SubscriptionPermission {
+                all_participants: false,
+                track_permissions: vec![TrackPermission {
+                    participant_sid: Some(viewer.sid.clone()),
+                    track_sids: vec![tracks[index].sid.clone(), tracks[2].sid.clone()],
+                    ..Default::default()
+                }],
+            },
+            now,
+        );
+    };
+    grant(&mut room, 1);
+    room.take_effects();
+    for index in [0, 1] {
+        grant(&mut room, index);
+        let snapshots: Vec<_> = signals_to(&room.take_effects(), &viewer.sid)
+            .into_iter()
+            .filter_map(|event| match event {
+                SignalEvent::DataTrackSubscriberHandles(handles) => Some(handles),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].len(), 1);
+        let (handle, kept) = snapshots[0].first_key_value().unwrap();
+        assert_eq!(kept.track_sid, tracks[2].sid);
+        assert_eq!(snapshots[1][handle].track_sid, kept.track_sid);
+        assert_eq!(snapshots[1].len(), 2);
+        assert!(snapshots[1].values().any(|entry| entry.track_sid == tracks[index].sid));
+    }
+}
+
+#[test]
 fn data_track_batch_announces_each_new_handle() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

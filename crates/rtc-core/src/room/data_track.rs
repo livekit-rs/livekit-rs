@@ -373,15 +373,22 @@ impl Room {
         tracks: &[TrackSid],
         now: Instant,
     ) {
-        let mut candidates = Vec::new();
+        // Go revokes existing downtracks before Room notifies waiting
+        // subscribers. Never announce a new handle alongside a revoked one.
+        let mut bound = Vec::new();
+        let mut waiting = Vec::new();
         for track in tracks {
             for (sid, p) in &self.participants {
-                if p.data_subscriptions.get(track).is_some_and(|s| s.keep_until.is_none()) {
-                    candidates.push((sid.clone(), track.clone()));
+                let Some(sub) = p.data_subscriptions.get(track) else { continue };
+                if sub.keep_until.is_some() {
+                    continue;
                 }
+                let routes = if sub.handle.is_some() { &mut bound } else { &mut waiting };
+                routes.push((sid.clone(), track.clone()));
             }
         }
-        self.reconcile_data_routes(candidates, Some(publisher), now);
+        self.reconcile_data_routes(bound, Some(publisher), now);
+        self.reconcile_data_routes(waiting, Some(publisher), now);
     }
 
     fn reconcile_data_routes(
@@ -628,10 +635,10 @@ impl Room {
         if let Some(p) = self.participants.get(sid) {
             for (track, sub) in &p.data_subscriptions {
                 let Some(handle) = sub.handle else { continue };
-                if let Some((_, publisher)) = self
-                    .participants
-                    .iter()
-                    .find(|(_, pp)| pp.info.data_tracks.iter().any(|t| &t.sid == track))
+                // mark_route installs the publisher before the first handle
+                // snapshot. Avoid scanning every room publication per handle.
+                if let Some(publisher) = p.subscribed_routes.get(track)
+                    .and_then(|sid| self.participants.get(sid))
                 {
                     handles.insert(
                         handle as u32,
