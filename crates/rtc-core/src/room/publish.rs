@@ -1475,7 +1475,7 @@ impl Room {
         let original_len = features.len();
         features.sort_by_key(|feature| feature.as_i32());
         features.dedup();
-        let opus_stereo = features.contains(&AudioFeature::Stereo);
+        let mut opus_stereo = features.contains(&AudioFeature::Stereo);
         let stereo = opus_stereo || features.len() < original_len;
         let mut audio_changed = false;
         let published;
@@ -1484,11 +1484,36 @@ impl Room {
             let Some(p) = self.participants.get_mut(sid) else {
                 return false;
             };
+            let live_audio = p
+                .published(track_sid)
+                .is_some_and(|t| t.kind == TrackKind::Audio);
             let mut matched = false;
-            for (_, info) in p.pending_declarations_mut() {
-                if &info.sid == track_sid && info.kind == TrackKind::Audio {
-                    audio_changed |= info.audio_features != features;
-                    info.audio_features.clone_from(&features);
+            {
+                let mut pending = p
+                    .pending_declarations_mut()
+                    .map(|(_, info)| info)
+                    .filter(|info| &info.sid == track_sid && info.kind == TrackKind::Audio)
+                    .peekable();
+                while let Some(info) = pending.next() {
+                    let len = features.len();
+                    // Go reuses the backing slice for each matching declaration.
+                    // The next sort brings the compacted zero tail into the first
+                    // declaration's view, whose length stays fixed.
+                    if !matched
+                        && stereo
+                        && !opus_stereo
+                        && (live_audio || pending.peek().is_some())
+                    {
+                        features.push(AudioFeature::Stereo);
+                        features.sort_by_key(|feature| feature.as_i32());
+                        opus_stereo = true;
+                    }
+                    if !matched && !live_audio {
+                        audio_changed = info.audio_features != features[..len]
+                            || info.disable_dtx != disable_dtx;
+                    }
+                    info.audio_features.clear();
+                    info.audio_features.extend_from_slice(&features[..len]);
                     info.stereo = stereo;
                     info.disable_dtx = disable_dtx;
                     matched = true;

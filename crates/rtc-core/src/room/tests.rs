@@ -7900,6 +7900,42 @@ fn update_audio_owner_request(
 }
 
 #[test]
+fn update_audio_duplicate_features_with_queued_replacement() {
+    let (mut room, now) = room();
+    let owner = room.join(params("alice", 16, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
+    let kind = TrackKind::Audio;
+    let sid = update_audio_owner_track(&mut room, now, &owner, transport, kind, false);
+    room.handle_request(
+        &owner.sid,
+        owner.generation,
+        SessionRequest::AddTrack(add_track("audio-owner-update", kind, TrackSource::Unknown)),
+        now,
+    );
+    update_audio_owner_bind(&mut room, now, &owner, transport, kind);
+    room.take_effects();
+    update_audio_owner_request(&mut room, &owner, &sid, &[], now);
+    room.take_effects();
+    update_audio_owner_request(&mut room, &owner, &sid, &[1, 1], now);
+    let p = room.participants.get_mut(&owner.sid).unwrap();
+    assert_eq!(
+        p.info.tracks[0].audio_features,
+        [AudioFeature::Stereo, AudioFeature::NoDtx]
+    );
+    let (_, queued) = p.pending_declarations_mut().next().unwrap();
+    assert_eq!(queued.audio_features, [AudioFeature::Stereo]);
+    assert!(queued.disable_dtx && queued.stereo);
+    assert!(room.take_effects().iter().any(|e| matches!(
+        e,
+        Effect::Media(MediaCommand::UpdateOpusOptions {
+            stereo: true,
+            disable_dtx: true,
+            ..
+        })
+    )));
+}
+
+#[test]
 fn old_public_update_audio_pending_sorts_flags_matching_kind_without_broadcast() {
     for kind in [TrackKind::Audio, TrackKind::Video] {
         let (mut room, now) = room();
