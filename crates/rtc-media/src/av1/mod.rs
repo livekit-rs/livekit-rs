@@ -100,7 +100,8 @@ impl Admission {
             self.changed_at = 0;
             self.attached_at = 0;
             self.pending_mask = None;
-            self.pending_maximum = None;
+            // Go resets the parser's mask, but not the FPS calculator.
+            // Keep limits already applied by filtered packets across silence.
             self.last_mask = None;
             self.rate_restart = true;
         }
@@ -172,6 +173,7 @@ impl str0m::rtp::VideoAdmission for Admission {
                 if std::mem::take(&mut self.rate_restart) {
                     header.ext_vals.user_values.set(RateRestart {
                         delta: self.structure.is_none(),
+                        maximum: self.pending_maximum.take(),
                     });
                 }
                 if let Some(snapshot) = self.pending_clock.take() {
@@ -1454,6 +1456,7 @@ mod tests {
 #[derive(Clone, Copy, Debug)]
 struct RateRestart {
     delta: bool,
+    maximum: Option<(usize, usize)>,
 }
 
 /// Actual original DD packet metadata for the fixed source rate calculator.
@@ -1478,9 +1481,9 @@ impl RateParser {
         let raw = values.user_values.get::<RawDescriptor>()?;
         let restart = values.user_values.get::<RateRestart>();
         let restart_delta = restart.is_some_and(|r| r.delta);
-        if restart.is_some() {
+        if let Some(restart) = restart {
             self.active = None;
-            self.maximum = None;
+            self.maximum = restart.maximum;
             if !restart_delta {
                 self.structure = None;
             }
@@ -1493,7 +1496,7 @@ impl RateParser {
             let position = sequence + mask.offset;
             if self.active.is_none_or(|(last, _)| position > last) {
                 self.active = Some((position, mask.active));
-                self.maximum = mask.maximum;
+                self.maximum = mask.maximum.or(self.maximum);
             }
         }
         // Go decodes the first delta before resetting the parser. Its layer
@@ -1921,4 +1924,34 @@ fn rejected_dd_restart_requests_a_keyframe_without_waiting_for_forwarding() {
         assert_eq!(receive(3, 32, &[0xc3, 0, 3]), (false, false));
         assert_eq!(receive(4, 63, &template), (true, false));
     }
+}
+
+#[test]
+fn dd_rate_restart_keeps_valid_limits_from_filtered_packets() {
+    use std::time::{Duration, Instant};
+    use str0m::{format::Codec, rtp::VideoAdmission};
+
+    let start = Instant::now();
+    let mut admission = Admission::default();
+    let mut rates = RateParser::default();
+    let mut receive = |sequence: u16, seconds, bytes: &[u8]| {
+        let mut header = str0m::rtp::RtpHeader {
+            sequence_number: sequence,
+            ..Default::default()
+        };
+        header.ext_vals.user_values.set(RawDescriptor(bytes.into()));
+        let now = start + Duration::from_secs(seconds);
+        if !admission.admit(Codec::Av1, &mut header, &[1], Some(now)) {
+            return None;
+        }
+        rates.parse(&header.ext_vals, sequence.into()).map(|p| p.maximum)
+    };
+    // T4 is beyond the calculator's range. The filtered packet's zero
+    // mask still lowers the limit before the parser restarts.
+    let mut key = [0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+    assert_eq!(receive(1, 0, &key), Some(Some((0, 4))));
+    assert_eq!(receive(2, 0, &[0xc4, 0, 2, 64]), None);
+    key[2] = 3;
+    assert_eq!(receive(3, 31, &key), Some(Some((0, 0))));
+    assert_eq!(receive(4, 32, &[0xc3, 0, 4]), Some(None));
 }
