@@ -561,8 +561,6 @@ impl UpTrack {
         // BufferBase recreates the DD parser on an RTP source restart.
         // Only a descriptor timeout within one source retains its frame cycle.
         self.reset_video_source();
-        // The authenticated native source identity resets only its own encoding
-        // lazily; a restart on RID q must not discard h/f measured rates.
         if self.audio_level.is_some() {
             self.audio_level = Some(AudioLevel::new(audio));
         }

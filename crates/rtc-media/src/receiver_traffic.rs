@@ -160,6 +160,7 @@ impl MediaEngine {
                 {
                     let subscribers = {
                         let up = self.ups.get_mut(ui).unwrap();
+                        up.source_rates.retire_dd_source(old);
                         up.one_dd.restart_frame_source(snapshot.ssrc);
                         let rid = self.transports.get_mut(&tid).and_then(|transport| {
                             transport.rtc.direct_api().stream_rx(&snapshot.ssrc.into())

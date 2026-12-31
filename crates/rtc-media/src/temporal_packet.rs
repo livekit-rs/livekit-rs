@@ -136,6 +136,17 @@ pub(crate) struct PacketObs<'a> {
     pub(crate) values: &'a str0m::rtp::ExtensionValues,
 }
 impl Receivers {
+    // BufferBase recreates the DD calculator at restart, even if only
+    // padding arrives. A delayed restart must not erase a replacement
+    // that already sampled media in the same RID slot.
+    pub(crate) fn retire_dd_source(&mut self, source: u64) {
+        for encoding in &mut self.encodings {
+            if encoding.source == Some(source) && encoding.using_dd {
+                *encoding = Encoding::default();
+            }
+        }
+    }
+
     pub(crate) fn per_encoding(&self) -> bool {
         self.per_encoding
     }
@@ -638,6 +649,34 @@ mod receiver_domain_tests {
         assert_eq!(receivers.rates(1), [15.0, 0.0, 0.0, 0.0]);
         assert_eq!(receivers.rates(2), [30.0, 0.0, 0.0, 0.0]);
     }
+    #[test]
+    fn dd_restart_clears_rates_before_media_and_preserves_other_sources() {
+        let mut receivers = Receivers::default();
+        let sample = |rx: &mut Receivers, source, slot, interval| {
+            for frame in 0..12u16 {
+                let values = dd(100 + frame, frame == 0);
+                let packet = obs(
+                    1000 + u64::from(frame),
+                    3000 + u32::from(frame) * interval,
+                    &[0x40],
+                    &values,
+                );
+                rx.observe(source, slot, true, Codec::Av1, packet);
+            }
+        };
+        sample(&mut receivers, 10, 0, 6000u32);
+        sample(&mut receivers, 11, 1, 3000u32);
+        let sibling = receivers.rates(1);
+        assert!(sibling[0] > 0.0);
+        assert_eq!(receivers.rates(0)[0], 17.142857);
+        receivers.retire_dd_source(10);
+        assert_eq!(receivers.rates(0), [0.0; 4]);
+        assert_eq!(receivers.rates(1), sibling);
+        sample(&mut receivers, 12, 0, 3000u32);
+        receivers.retire_dd_source(10);
+        assert_eq!(receivers.rates(0), sibling);
+    }
+
     #[test]
     fn completed_dd_to_payload_replacement_retains_original_buffer_completion_gate() {
         let mut receivers = Receivers::default();
