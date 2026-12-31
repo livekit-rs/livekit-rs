@@ -1599,6 +1599,11 @@ impl Session {
         // Media admission must not suppress transport-wide feedback: Pion's
         // TWCC interceptor sees authenticated blank RTX padding before its
         // repair parser discards a payload without a complete OSN.
+        // Go Buffer.writeRTX rebuilds RTP in a bucket.RTPMaxPktSize
+        // buffer. Exclude the OSN and SRTP tag, but include RTP padding.
+        // Reject before media history so an oversized repair cannot clear
+        // a pending NACK. The outer RTX sequence and TWCC still advance.
+        const MAX_REBUILT_RTP_BYTES: usize = 1500;
         let logical_rtp_bytes =
             authenticated_rtp_bytes.saturating_sub(if is_repair { 2 } else { 0 });
         let mut media_admission = crate::receive_traffic::Admission::Bypass;
@@ -1614,7 +1619,8 @@ impl Session {
                     !m.accepts_receive_source(*stream.ssrc(), stream.rid())
                 }) || (!is_repair && stream.retired_primary(seq_no))
                     || (is_repair
-                        && (stream.retired_repair(header.ssrc)
+                        && ((publisher_nack && logical_rtp_bytes > MAX_REBUILT_RTP_BYTES)
+                            || stream.retired_repair(header.ssrc)
                             || !rtx_payload
                             || !stream.receive_traffic.accepts_rtx_for(pt)))
                 {
@@ -5419,6 +5425,7 @@ mod tests {
             .find(|p| p.spec().codec == crate::format::Codec::Vp8 && p.resend().is_some())
             .copied()
             .unwrap();
+        session.streams.publisher_nack = true;
         let mid = Mid::from("v");
         session
             .streams
@@ -5535,6 +5542,29 @@ mod tests {
             ),
             (4, 3, 1, 54)
         );
+        // Leave OSN 103 missing. Go Buffer.writeRTX marshals the reconstructed
+        // RTP packet into a 1500-byte bucket before touching the NACK queue.
+        feed(&mut session, false, 104, &[0x10, 0, 1]);
+        assert!(session.pending_packet.take().is_some());
+        let pending = |s: &mut Session| {
+            s.streams.stream_rx(&101.into()).unwrap().publisher_nack_at()
+        };
+        let due = pending(&mut session).unwrap();
+        let gap = session.streams.take_receive_traffic().pop().unwrap();
+        assert_eq!((gap.packets, gap.bytes), (5, 69));
+        let mut repair = vec![0u8; 2 + 1501 - 12];
+        repair[..3].copy_from_slice(&[0, 103, 0x10]);
+        feed(&mut session, true, 14, &repair);
+        assert_eq!(pending(&mut session), Some(due));
+        assert!(session.streams.take_receive_traffic().is_empty());
+        assert!(session.pending_packet.is_none());
+        repair.pop();
+        feed(&mut session, true, 15, &repair);
+        assert_eq!(pending(&mut session), None);
+        assert!(session.pending_packet.take().is_some());
+        let filled = session.streams.take_receive_traffic().pop().unwrap();
+        assert_eq!((filled.packets, filled.bytes), (6, 1569));
+
         // Actual authenticated blank RTX and truncated repair both carry TWCC.
         // They are not logical media, but dropping their transport feedback
         // creates false packet loss and prevents real padding BWE validation.
@@ -5543,8 +5573,8 @@ mod tests {
         session.exts = exts.clone();
         let before_padding = session.node_traffic;
         for (seq, transport_seq, payload, padding) in [
-            (14u16, 400u16, vec![0u8, 0, 0, 4], true),
-            (15, 401, vec![0u8], false),
+            (16u16, 400u16, vec![0u8, 0, 0, 4], true),
+            (17, 401, vec![0u8], false),
         ] {
             let mut bytes = vec![0u8; 12];
             bytes[0] = if padding { 0xb0 } else { 0x90 };
