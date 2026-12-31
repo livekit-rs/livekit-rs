@@ -1282,7 +1282,7 @@ def ogg_container(raw):
         check = bytearray(raw[off:body_at + len(body)])
         check[22:26] = b"\x00\x00\x00\x00"
         pages.append({"seq": seq, "granule": granule, "flags": flags, "version": version,
-                      "serial": page_serial, "crc_ok": ogg_crc(bytes(check)) == stored})
+                      "serial": page_serial, "segments": segs, "crc_ok": ogg_crc(bytes(check)) == stored})
         serial = page_serial if serial is None else serial
         if serial != page_serial:
             problems.append("serial_changed")
@@ -1315,7 +1315,13 @@ def ogg_container(raw):
                                      for i in range(len(pages) - 1)),
             "granule_last": pages[-1]["granule"] if pages else None,
             "packets": len(packets), "audio_packets": len(audio), "opus_head": opus_head,
-            "header_first": bool(packets) and packets[0][:8] == b"OpusHead"}
+            "header_first": (len(pages) >= 2 and len(packets) >= 2
+                             and pages[0]["flags"] == 2 and pages[1]["flags"] == 0
+                             and pages[0]["granule"] == pages[1]["granule"] == 0
+                             and pages[0]["segments"] == bytes([19])
+                             and pages[1]["segments"] == bytes([16])
+                             and packets[0][:8] == b"OpusHead"
+                             and packets[1] == b"OpusTags" + bytes(8))}
 
 
 def published_audio_packets(publishes):
@@ -1504,6 +1510,8 @@ def expectation_ok(row):
 
     Every kind is exact against `expect_self`: the oracle figure is both the floor and the ceiling.
     """
+    if row.get("track_ids_match") is False:
+        return False
     target = row.get("expect_self") or row.get("expect") or {}
     for kind, want in target.items():
         if row["delta"].get(kind, want) != want:
@@ -2657,6 +2665,10 @@ class Engine:
                "neg": jsort(detail.pop("neg", [])),
                "answer_order": jsort(detail.pop("answer_order", [])),
                "list_by_id": jsort([[v["status"], v["count"], v["items"]] for v in by_id])}
+        sdk_tracks = detail.pop("sdk_tracks", [])
+        if sdk_tracks:
+            row["track_ids_match"] = sorted(sdk_tracks) == sorted(
+                launch.get("track_id", "") for launch in fresh["track"])
         row["match"] = expectation_ok(row)
         # Filed whether or not the leg matched: the figure a run actually reached is the evidence a
         # later round grades, and a zero excess is the claim that the target was hit exactly.
@@ -2727,14 +2739,12 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                    {"room_composite": 0, "participant": 0, "track": 0}, "unknown-preset")
             # A JWT `roomPreset` on a plain SDK/WS join goes through the same allocator path
             # as WHIP (utils.go:419-426), so the create-only composite must launch here too.
-            # `track` counts the launches the server could make: on this host the SDK's
-            # simulcast video never delivers RTP, so only the audio track materialises. The
-            # pinned Go oracle produces the same single launch, and the `stats`/`tracks`
-            # witnesses record which side of that line the missing track sits on.
-            engine.leg("sdk-preset-token", {"room_composite": 1, "participant": 1, "track": 1},
-                       lambda: leg_publish(engine, "ae-sdk-preset", join="sdk", preset="record"))
-            engine.leg("sdk-token-config", {"room_composite": 0, "participant": 1, "track": 1},
-                       lambda: leg_publish(engine, "ae-sdk-config", join="sdk",
+            # Require both microphone and camera. Count publications, not
+            # simulcast encodings, and verify the worker received their SIDs.
+            engine.leg("sdk-preset-token", {"room_composite": 1, "participant": 1, "track": 2},
+                       lambda: leg_publish(engine, "ae-sdk-preset", join="sdk", verify_tracks=True, preset="record"))
+            engine.leg("sdk-token-config", {"room_composite": 0, "participant": 1, "track": 2},
+                       lambda: leg_publish(engine, "ae-sdk-config", join="sdk", verify_tracks=True,
                                            room_config={"egress": {
                                                "participant": RECORDING["participant"],
                                                "tracks": RECORDING["tracks"]}}),
@@ -2742,8 +2752,8 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
             # Same room, same identity, a second session: RemoveParticipant clears Go's
             # hasPublished (room.go:1431), so the new session is a publisher again.
             engine.leg("sdk-rejoin-same-identity",
-                       {"room_composite": 0, "participant": 2, "track": 2},
-                       lambda: leg_publish(engine, "ae-sdk-config", join="sdk",
+                       {"room_composite": 0, "participant": 2, "track": 4},
+                       lambda: leg_publish(engine, "ae-sdk-config", join="sdk", verify_tracks=True,
                                            room_config={"egress": {
                                                "participant": RECORDING["participant"],
                                                "tracks": RECORDING["tracks"]}}, sessions=2))
@@ -2787,7 +2797,7 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
             # `RECORD_VOLATILE` masks only the byte total of the media.
             engine.leg("record-actual-egress",
                        {"room_composite": 0, "participant": 1, "track": 1},
-                       lambda: leg_publish(engine, RECORD_PREFIX + "-sdk", join="sdk",
+                       lambda: leg_publish(engine, RECORD_PREFIX + "-sdk", join="sdk", verify_tracks=True,
                                            room_config={"egress": {
                                                "participant": RECORDING["participant"],
                                                "tracks": RECORDING["tracks"]}},
@@ -3499,13 +3509,14 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
 
 
 def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precreate=None,
-                sessions=1, recorder=False, publish_seconds=None):
+                sessions=1, recorder=False, publish_seconds=None, verify_tracks=False):
     api = []
     if precreate is not None:
         api.append(["CreateRoom", *engine.twirp("RoomService", "CreateRoom",
                                                 {"name": room, "egress": precreate})])
     tok = token("pub-" + room, room, preset=preset, room_config=room_config, recorder=recorder)
     publishes, live, live_settled = [], [], []
+    sdk_tracks = []
 
     def peers(reply):
         status, payload = reply
@@ -3564,7 +3575,12 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
             def settled():
                 # Both SDK and WHIP publish audio. An absent publisher or a
                 # video-only intermediate listing cannot prove unmuted audio.
-                audio = [t for t in observe() if t.get("type") == "AUDIO"]
+                tracks = observe()
+                if verify_tracks:
+                    expected = ["AUDIO"] if room.startswith(RECORD_PREFIX) else ["AUDIO", "VIDEO"]
+                    return (sorted(t.get("type", "") for t in tracks) == expected
+                            and all(t.get("muted") is False for t in tracks))
+                audio = [t for t in tracks if t.get("type") == "AUDIO"]
                 return bool(audio) and all(t.get("muted") is False for t in audio)
 
             try:
@@ -3583,6 +3599,16 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
                 raise RuntimeError(f"{exc} ({script}, exit={rc}, log={name}, "
                                    f"stage={stages[-1] if stages else 'unknown'})") from exc
             rc, rows, name = publisher.result()
+        if verify_tracks:
+            # Compare before norm() replaces all generated track SIDs.
+            events = [event for row in rows if row.get("phase") == "published"
+                      for event in row.get("log", []) if event.get("e") == "published"]
+            actual = sorted((event["kind"].upper(), event["sid"]) for event in events)
+            listed = sorted((t["type"], t["sid"]) for p in peers(snapshot)
+                            if p.get("state") == "ACTIVE" for t in p.get("tracks", []))
+            if rc or not live_settled[-1] or not actual or actual != listed:
+                raise RuntimeError(f"SDK publication and live tracks did not match ({name})")
+            sdk_tracks.extend(sid for _, sid in actual)
         kept = [norm(r, keep) for r in rows if accepted(r)]
         # `whip-publisher.mjs` ends with one {"legs": [...]} report while `publisher.mjs` prints its
         # figures directly, so the wrapper is unwrapped here: both scripts then contribute one row
@@ -3594,7 +3620,7 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
     return {"api": api, "publish": publishes, "stats": browser_stats(publishes),
             "wire": wire_codecs(publishes), "neg": sdp_negotiation(publishes),
             "answer_order": answer_orders(publishes), "tracks_live": live,
-            "live_settled": live_settled}
+            "live_settled": live_settled, "sdk_tracks": sdk_tracks}
 
 
 def leg_stop(engine):
@@ -5775,13 +5801,15 @@ def selftest():
 
     opus_head = (b"OpusHead" + bytes([1, 1]) + struct.pack("<H", 312)
                  + struct.pack("<I", 48000) + struct.pack("<h", 0) + bytes([0]))
-    opus_tags = b"OpusTags" + bytes(4)
+    opus_tags = b"OpusTags" + bytes(8)
     frames = [bytes([0x4b]) + bytes(range(40)) for _ in range(4)]
-    stream = (ogg_page(7, 0, 312, [opus_head, opus_tags], flags=0x02)
-              + ogg_page(7, 1, 312 + 4 * 960, frames, flags=0x04))
+    headers = ogg_page(7, 0, 0, [opus_head], flags=0x02) + ogg_page(7, 1, 0, [opus_tags])
+    stream = headers + ogg_page(7, 2, 312 + 4 * 960, frames, flags=0x04)
+    mixed = ogg_page(7, 0, 0, [opus_head, opus_tags, *frames], flags=0x02)
+    results["ogg_headers_cannot_share_an_audio_page"] = not ogg_container(mixed)["header_first"]
     parsed = ogg_container(stream)
     results["ogg_validator_accepts_what_the_writer_emits"] = (
-        parsed["complete"] and not parsed["problems"] and parsed["pages"] == 2
+        parsed["complete"] and not parsed["problems"] and parsed["pages"] == 3
         and parsed["version_zero"] and parsed["bos"] and parsed["eos"]
         and parsed["seq_contiguous"] and parsed["all_crc_match"]
         and parsed["granule_monotonic"] and parsed["serial"] == 7 and parsed["packets"] == 6
@@ -5799,11 +5827,11 @@ def selftest():
     tampered[-1] ^= 0xFF
     torn = ogg_container(bytes(tampered))
     results["ogg_validator_rejects_bytes_that_do_not_match_their_checksum"] = (
-        torn["complete"] and not torn["all_crc_match"] and torn["pages"] == 2)
+        torn["complete"] and not torn["all_crc_match"] and torn["pages"] == 3)
 
     cut = ogg_container(stream[:-12])
     results["ogg_validator_rejects_a_stream_cut_mid_page"] = (
-        not cut["complete"] and cut["problems"] == ["short_body"] and cut["pages"] == 1
+        not cut["complete"] and cut["problems"] == ["short_body"] and cut["pages"] == 2
         and not ogg_container(b"OggSnot a stream")["complete"])
 
     split = ogg_container(ogg_page(7, 0, 312, [opus_head, opus_tags], flags=0x02)

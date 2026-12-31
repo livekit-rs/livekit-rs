@@ -121,9 +121,8 @@ func oggChecksum(b []byte) uint32 {
 // checks that OpusHead carries it.
 const ogusPreSkip = 312
 
-// oggStream writes one logical Ogg bitstream. Opus frames stay under 255 bytes, so a packet is
-// always exactly one lacing value and needs no segment splitting. The mutex matters: `finish` runs
-// while the reader goroutine may still be mid-write.
+// Keep each RTP payload on a single Ogg page, using as many lacing
+// values as needed. finish can run concurrently with the reader.
 type oggStream struct {
 	mu       sync.Mutex
 	f        *os.File
@@ -148,14 +147,26 @@ func newOggStream(filePath string, serial uint32) (*oggStream, error) {
 func (o *oggStream) writePacket(p []byte, samples int) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if len(p) >= 255 {
-		return fmt.Errorf("packet of %d bytes needs segment splitting", len(p))
+	segments := len(p)/255 + 1
+	if segments > 255 {
+		return fmt.Errorf("Opus packet of %d bytes exceeds one Ogg page", len(p))
+	}
+	// Flush before the next packet so the final audio page always carries EOS.
+	if len(o.lacing) >= 200 || len(o.lacing)+segments > 255 {
+		if err := o.flush(false); err != nil {
+			return err
+		}
 	}
 	o.packets++
 	o.granules += int64(samples)
-	o.lacing = append(o.lacing, byte(len(p)))
+	for n := len(p); n >= 255; n -= 255 {
+		o.lacing = append(o.lacing, 255)
+	}
+	o.lacing = append(o.lacing, byte(len(p)%255))
 	o.body = append(o.body, p...)
-	if len(o.lacing) >= 200 {
+	// RFC 7845: OpusHead is alone on the BOS page and OpusTags must
+	// finish its own page before the first audio packet.
+	if o.packets <= 2 {
 		return o.flush(false)
 	}
 	return nil
@@ -177,7 +188,9 @@ func (o *oggStream) flush(eos bool) error {
 		flags |= 0x04
 	}
 	head[5] = flags
-	binary.LittleEndian.PutUint64(head[6:14], uint64(o.granules))
+	if o.packets > 2 {
+		binary.LittleEndian.PutUint64(head[6:14], uint64(o.granules))
+	}
 	binary.LittleEndian.PutUint32(head[14:18], o.serial)
 	binary.LittleEndian.PutUint32(head[18:22], o.seq)
 	head[26] = byte(len(o.lacing))
@@ -394,7 +407,7 @@ func (rec *recording) consume(f *trackFacts, t *webrtc.TrackRemote) {
 	head[8], head[9] = 1, byte(f.Channels)
 	binary.LittleEndian.PutUint16(head[10:12], ogusPreSkip)
 	binary.LittleEndian.PutUint32(head[12:16], 48000)
-	tags := append([]byte("OpusTags"), 0, 0, 0, 0)
+	tags := append([]byte("OpusTags"), make([]byte, 8)...) // empty vendor and comment list
 	if err := ogg.writePacket(head, 0); err != nil {
 		return
 	}
