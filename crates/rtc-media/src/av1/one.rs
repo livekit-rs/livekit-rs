@@ -166,6 +166,16 @@ impl OneSelector {
         self.structure = None;
     }
 
+    // DDForwarder.GetState/SeedState carry only the extended output number.
+    // The new receiver must supply its own structure and dependency history.
+    pub(crate) fn last_output_frame(&self) -> Option<u64> {
+        self.last_frame
+    }
+
+    pub(crate) fn seed_output_frame(&mut self, frame: Option<u64>) {
+        self.last_frame = self.last_frame.max(frame);
+    }
+
     pub fn restart_receiver(&mut self) {
         *self = Self {
             last_frame: self.last_frame,

@@ -355,6 +355,7 @@ pub(crate) struct CachedSender {
     startup_origin: Option<OutClock>,
     sender_pt: Option<Pt>,
     vp8_ids: Vp8Counters,
+    dd_last_frame: Option<u64>,
 }
 
 impl DownTrack {
@@ -373,6 +374,7 @@ impl DownTrack {
             startup_origin: self.startup_origin,
             sender_pt: self.sender_pt,
             vp8_ids: self.vp8_ids,
+            dd_last_frame: self.one_dd.last_output_frame(),
         })
     }
 
@@ -382,6 +384,7 @@ impl DownTrack {
         self.startup_origin = cached.startup_origin;
         self.sender_pt = cached.sender_pt;
         self.vp8_ids = cached.vp8_ids;
+        self.one_dd.seed_output_frame(cached.dd_last_frame);
         self.resync = true;
         if self.sender_pt.is_some() {
             self.startup_left = Some(0);

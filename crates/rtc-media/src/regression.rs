@@ -15596,6 +15596,18 @@ fn simulated_resume_reuses_negotiated_sender_and_continues_clock() {
     let now = Instant::now();
     let (mut engine, tid, first, _peer, _) = peer_stats_connected_fixture(now);
     let down = engine.downs.get_mut(first).unwrap();
+    let descriptor_number = |d: &mut crate::downtrack::DownTrack, source, frame: u16| {
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        let [hi, lo] = frame.to_be_bytes();
+        ext.user_values.set(crate::av1::RawDescriptor(std::sync::Arc::from([
+            0xc0, hi, lo, 0x80, 0x01, 0xba, 0x20,
+        ])));
+        let mut rx = crate::av1::PacketReceiver::default();
+        let parsed = rx.parse(&ext, 1, now, false).unwrap();
+        let out = d.one_dd.descriptor(source, &parsed, 0).unwrap();
+        u16::from_be_bytes([out.0[1], out.0[2]])
+    };
+    assert_eq!(descriptor_number(down, 1, u16::MAX), u16::MAX);
     let spec = down.spec.clone();
     let mid = down.mid.unwrap();
     let source = engine.ups.get(down.up).unwrap().mid;
@@ -15618,5 +15630,8 @@ fn simulated_resume_reuses_negotiated_sender_and_continues_clock() {
     assert_eq!(engine.down_by_mid[&(tid, mid)], next);
     let resumed = down.out_time(MediaTime::new(100, Frequency::NINETY_KHZ), at);
     assert!(resumed.numer() > last.numer());
+    // A new source starts at frame 7, but the subscriber saw 65535.
+    assert_eq!(descriptor_number(down, 2, 7), 0);
+    assert_eq!(descriptor_number(down, 2, 8), 1);
     assert!(engine.transports[&tid].pending_single.is_empty());
 }
