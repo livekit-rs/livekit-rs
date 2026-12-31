@@ -203,6 +203,19 @@ impl str0m::rtp::VideoAdmission for Admission {
         clock: Option<std::time::Instant>,
     ) -> bool {
         use str0m::format::Codec;
+        // Retain Go's original RTP parameter-set decision across frame assembly.
+        // A decoder's IDR/IRAP flag cannot identify an SPS in an earlier packet.
+        if matches!(codec, Codec::H264 | Codec::H265) {
+            let key = if codec == Codec::H264 {
+                crate::dd_fallback::h264_seed(payload)
+            } else {
+                crate::dd_fallback::h265_seed(payload)
+            };
+            if key {
+                header.ext_vals.user_values.set(str0m::FecKeyFrame);
+            }
+            return true;
+        }
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
                 let Some(extended) =

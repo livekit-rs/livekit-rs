@@ -3681,7 +3681,7 @@ fn supported_sfu_layer(
     if payload.is_empty() {
         return true;
     }
-    if matches!(codec, Codec::Vp8 | Codec::Vp9 | Codec::Av1)
+    if matches!(codec, Codec::Vp8 | Codec::Vp9 | Codec::Av1 | Codec::H264 | Codec::H265)
         && let Some(create) = video_admission
         && !descriptor_state
             .get_or_insert_with(create)

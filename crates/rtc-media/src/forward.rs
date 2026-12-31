@@ -1236,10 +1236,17 @@ impl MediaEngine {
                 && av1
                     .as_ref()
                     .map_or_else(|| data.is_keyframe(), |picture| picture.keyframe);
+            // Keep decoder switching on IDR/IRAP, but only a forwarded
+            // parameter set ends Go DownTrack's H.26x retransmission throttle.
+            let recovery_key = if h26x {
+                h26x_recovery_key(&data.ext_vals)
+            } else {
+                keyframe
+            };
             // H.26x packet events already checked for parameter sets. An
             // assembled IDR alone must not cancel pending seed requests.
             if is_video && !(h26x && packet_cost_owned) {
-                up.observe_seed_frame(data.rid, keyframe, now);
+                up.observe_seed_frame(data.rid, recovery_key, now);
             }
             if up.muted || up.subscribers.is_empty() {
                 limits.apply(self, ui, now, false);
@@ -1586,7 +1593,7 @@ impl MediaEngine {
                 }
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
-                if keyframe {
+                if recovery_key {
                     w = w.user_extension_value(str0m::FecKeyFrame);
                 }
                 if d.spec.strip_packet_trailer {
@@ -1747,7 +1754,7 @@ impl MediaEngine {
                     if let Some(reference) = reference {
                         d.observe_reference_layer(reference);
                     }
-                    if keyframe
+                    if recovery_key
                         && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
                         && stream.nack_throttled()
                     {
@@ -3967,5 +3974,34 @@ impl MediaEngine {
         d.egress_nacks = s.nacks;
         d.feedback.observe_local_range(s.primary_range);
         d.feedback.observe(delta, s.quality_report, s.repair_delta);
+    }
+}
+
+fn h26x_recovery_key(ext: &str0m::rtp::ExtensionValues) -> bool {
+    ext.user_values.get::<str0m::FecKeyFrame>().is_some()
+        || ext.user_values.get::<str0m::rtp::FrameUserExtensions>().is_some_and(|packets| {
+            packets.0.iter().any(|values| values.get::<str0m::FecKeyFrame>().is_some())
+        })
+}
+
+#[test]
+fn h26x_recovery_uses_parameter_sets_even_before_the_final_rtp_fragment() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    for (codec, parameter, idr) in [
+        (Codec::H264, [0x67, 1], [0x65, 1]),
+        (Codec::H265, [0x42, 1], [0x26, 1]),
+    ] {
+        let mut admission = crate::av1::Admission::default();
+        let mut packet = |payload: &[u8]| {
+            let mut header = str0m::rtp::RtpHeader::default();
+            assert!(admission.admit(codec, &mut header, payload, None));
+            header.ext_vals
+        };
+        let mut frame = packet(&idr);
+        assert!(!h26x_recovery_key(&frame));
+        let first = packet(&parameter);
+        assert!(h26x_recovery_key(&first));
+        frame.user_values.set(str0m::rtp::FrameUserExtensions(vec![first.user_values]));
+        assert!(h26x_recovery_key(&frame));
     }
 }

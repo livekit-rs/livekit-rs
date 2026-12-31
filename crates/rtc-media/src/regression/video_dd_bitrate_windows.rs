@@ -401,7 +401,7 @@ fn report_after(
                 };
                 end_payload.resize(90, 0);
                 if let ReportProfile::InvalidVp9(layer) = profile {
-                    start_payload[..4].copy_from_slice(&[0x28, layer, 0, 1]);
+                    start_payload[..4].copy_from_slice(&[0x28, layer, 0, 0x80]);
                     end_payload[..4].copy_from_slice(&[0x24, layer, 0, 1]);
                 }
                 if invalid_vp8 {
@@ -411,6 +411,7 @@ fn report_after(
                 }
                 if invalid_hevc {
                     // TID+1 of five exceeds the four supported temporal layers.
+                    start_payload[0] = 0x42; // SPS cannot stop recovery on a rejected layer.
                     start_payload[1] = 5;
                     end_payload[1] = 5;
                 }
@@ -418,7 +419,13 @@ fn report_after(
                     for id in 1..=2u64 {
                         let mut values = str0m::rtp::ExtensionValues::default();
                         values.user_values.set(crate::av1::RawDescriptor(raw.into()));
-                        let mut payload = vec![0x10, 1, 0, 1];
+                        // A recognizable keyframe cannot repair an invalid DD.
+                        let mut payload = match selected {
+                            Codec::Vp8 => vec![0x10, 0, 0, 1],
+                            Codec::Vp9 => vec![0x08, 0x80],
+                            Codec::Av1 => vec![0x28, 1, 8, 0x18, 0],
+                            _ => unreachable!(),
+                        };
                         payload.resize(90, 0);
                         writer.write_rtp(
                             RtpWrite::new(pt, id.into(), 3000, now, payload)
