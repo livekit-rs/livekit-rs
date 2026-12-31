@@ -649,11 +649,10 @@ impl MediaEngine {
                     continue;
                 };
                 stream.set_rtx_max_spatial(d.rtx_max_spatial());
-                if !d.av1_packet_sequences.is_initialized() || (selected && !was_active) {
+                let starting = d.av1_packet_sequences.needs_fallback_start(selected, was_active);
+                if starting {
                     d.av1_packet_sequences
                         .reset(*packet.seq_no, *stream.next_source_seq_no(*packet.seq_no));
-                }
-                if selected && !was_active {
                     d.resume_packet_clock(
                         packet.time,
                         (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
@@ -749,7 +748,7 @@ impl MediaEngine {
                         admissions.accepted(layer.0, layer.1, layer.0);
                         fec_frame = Some(time.numer() as u32);
                         d.first_payload(now, events);
-                        if !was_active {
+                        if starting {
                             d.notify_stream_state(StreamState::Active, events);
                         }
                     }

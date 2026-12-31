@@ -29,6 +29,12 @@ impl Sequences {
     pub fn is_initialized(&self) -> bool {
         self.highest.is_some()
     }
+    // VP9 can lock above target before sending any media. Go only
+    // translates rejected packets after the forwarder has started.
+    pub fn needs_fallback_start(&self, selected: bool, was_active: bool) -> bool {
+        selected && (!was_active || !self.is_initialized())
+    }
+
     pub fn reset(&mut self, input: u64, output: u64) {
         self.ranges.clear();
         self.ranges.push_back(Range {

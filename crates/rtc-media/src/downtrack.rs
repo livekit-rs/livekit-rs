@@ -3815,6 +3815,32 @@ mod tests {
     }
 
     #[test]
+    fn vp9_fallback_starts_on_first_selected_packet_after_a_gap() {
+        use crate::av1::PacketSlot;
+        let mut d = video(Instant::now());
+        d.target = 0;
+        for (sn, spatial, temporal, key) in [(10, 1, 0, true), (13, 1, 1, false), (14, 0, 0, false)] {
+            let active = d.current >= 0;
+            let flags = if key { 0x0c } else { 0x4c };
+            let (selected, _) = d.on_vp9_packet(spatial, temporal, key, 0, flags, false);
+            let seq = &mut d.av1_packet_sequences;
+            if seq.needs_fallback_start(selected, active) {
+                seq.reset(sn, sn);
+            }
+            let slot = seq.translate(sn, selected);
+            if sn == 14 {
+                assert!(matches!(slot, Some(PacketSlot::Media(14))));
+            } else {
+                assert!(slot.is_none());
+                assert!(!seq.is_initialized());
+            }
+        }
+        let seq = &mut d.av1_packet_sequences;
+        assert!(!seq.needs_fallback_start(false, true));
+        assert!(matches!(seq.translate(17, false), Some(PacketSlot::Padding(17))));
+    }
+
+    #[test]
     fn vp9_relock_above_target_waits_for_component_end_to_downshift() {
         let mut d = video(Instant::now());
         d.target = 0;
