@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::redis_endpoint::{ManagedLease, SharedConnection};
+use crate::redis_endpoint::{ManagedLease, RedisScript, SharedConnection};
 
 /// `tokenRevocationLeeway` (`auth.go:140`): tolerance for clock skew between issuer and server.
 pub const REVOCATION_LEEWAY_SECS: i64 = 60;
@@ -238,7 +238,7 @@ impl TokenRevocationStore for LocalRevocationStore {
 
 /// `revokeRoomParticipantScript` (`redisstore.go:965-978`), verbatim: keep the later cutoff and
 /// the longer remaining TTL, then write the winner with `PX`.
-const REVOKE_SCRIPT: &str = r#"
+static REVOKE_SCRIPT: RedisScript = RedisScript::new(r#"
 local notBefore = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local current = tonumber(redis.call("GET", KEYS[1]))
@@ -251,7 +251,7 @@ if currentTTL > ttl then
 end
 redis.call("SET", KEYS[1], notBefore, "PX", ttl)
 return 1
-"#;
+"#);
 
 /// `RedisStore`'s revocation half (`redisstore.go:980-996`), riding the process-wide pooled
 /// command connection like the registry and the room catalog.
@@ -278,40 +278,15 @@ impl TokenRevocationStore for RedisRevocationStore {
         ttl: Duration,
     ) -> BoxFuture<'_, Result<(), RevocationError>> {
         Box::pin(async move {
-            // Match go-redis Script.Run. Redis identifies cached Lua by its
-            // SHA-1 digest, shared by Go and Rust on each serving node.
-            static SCRIPT_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                use sha1::{Digest, Sha1};
-                format!("{:x}", Sha1::digest(REVOKE_SCRIPT.as_bytes()))
-            });
             let key = revocation_key(&identity, &room);
-            let cutoff = unix_seconds(not_before);
             let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
-            let command = |name: &str, script: &str| {
-                let mut cmd = redis::cmd(name);
-                cmd.arg(script).arg(1).arg(&key).arg(cutoff).arg(ttl_ms);
-                cmd
-            };
-            let mut lease = self.lease();
-            let cached = command("EVALSHA", &SCRIPT_ID)
-                .query_async::<i64>(&mut lease)
-                .await;
-            // Fall back only on NOSCRIPT, as in go-redis. Never replay
-            // a timeout or a script error, which could extend the expiry.
-            match cached {
-                Err(error)
-                    if error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript) =>
-                {
-                    command("EVAL", REVOKE_SCRIPT)
-                        .query_async::<i64>(&mut lease)
-                        .await
-                }
-                result => result,
-            }
-            .map_err(|source| RevocationError::Redis {
-                context: "could not revoke participant tokens",
-                source,
-            })?;
+            REVOKE_SCRIPT
+                .run(&mut self.lease(), &key, (unix_seconds(not_before), ttl_ms))
+                .await
+                .map_err(|source| RevocationError::Redis {
+                    context: "could not revoke participant tokens",
+                    source,
+                })?;
             Ok(())
         })
     }

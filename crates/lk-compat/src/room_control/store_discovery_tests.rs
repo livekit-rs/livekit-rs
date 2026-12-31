@@ -303,6 +303,32 @@ async fn create_room_writes_the_exact_go_key_layout_and_expires_the_creation_loc
         0
     );
 
+    // Keep another node's token alive beyond the allocator's five-second
+    // retry budget. The failed contender must not release the winner's lock.
+    redis::cmd("SET")
+        .arg("room_lock:contended")
+        .arg("LOCK-other")
+        .arg("EX")
+        .arg(60)
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+    let error = allocator
+        .create_for_owner(
+            pb::CreateRoomRequest { name: "contended".into(), ..Default::default() },
+            "ND_contender",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "internal");
+    assert_eq!(error.message, "could not lock room");
+    let winner: String = redis::cmd("GET")
+        .arg("room_lock:contended")
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert_eq!(winner, "LOCK-other");
+
     // CreateRoom writes RoomsKey/RoomInternalKey in one pipeline and never
     // touches NodeRoomKey (that is routing's assignment, redisrouter.go:112).
     let created = allocator

@@ -1112,7 +1112,7 @@ impl RoomControl {
             .registry
             .scoped_lock(&owner.key().name.0)
             .await
-            .map_err(error)?;
+            .map_err(catalog::CatalogError::from)?;
         let result = async {
             let stored = self
                 .allocator

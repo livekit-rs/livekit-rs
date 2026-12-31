@@ -1006,7 +1006,7 @@ impl RoomAllocator {
             .registry
             .scoped_lock(&request.name)
             .await
-            .map_err(|e| RpcError::new("unknown", e.to_string()))?;
+            .map_err(CatalogError::from)?;
         let result = async {
             match self.registry.get_node_for_room(&request.name).await {
                 Ok(actual) if actual.message.id != node => {
@@ -1455,7 +1455,8 @@ impl From<CatalogError> for crate::service_bus::rpc::RpcError {
             CatalogError::NotFound | CatalogError::ParticipantNotFound => "not_found",
             CatalogError::PresetUnknown => "invalid_argument",
             CatalogError::EgressShape(_) => "invalid_argument",
-            CatalogError::PresetNil => "internal",
+            CatalogError::PresetNil
+            | CatalogError::Registry(RegistryError::LockFailed | RegistryError::UnlockFailed) => "internal",
             // Contention is retryable and must never read as an authority failure: the
             // reconciliation pump only marks the node's routing authority failed for a
             // non-`aborted` error, which refuses every CreateRoom until it recovers.

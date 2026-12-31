@@ -1187,6 +1187,45 @@ pub struct ManagedLease<'a> {
     timeout: Option<Duration>,
 }
 
+/// Single-key integer scripts shared with go-redis Script.Run. Redis caches
+/// the exact source bytes per server, including whitespace.
+pub(crate) struct RedisScript {
+    source: &'static str,
+    id: std::sync::OnceLock<String>,
+}
+
+impl RedisScript {
+    pub(crate) const fn new(source: &'static str) -> Self {
+        Self { source, id: std::sync::OnceLock::new() }
+    }
+
+    pub(crate) async fn run(
+        &self,
+        lease: &mut ManagedLease<'_>,
+        key: &str,
+        args: impl redis::ToRedisArgs + Copy + Send + Sync,
+    ) -> redis::RedisResult<i64> {
+        let id = self.id.get_or_init(|| {
+            use sha1::{Digest, Sha1};
+            format!("{:x}", Sha1::digest(self.source.as_bytes()))
+        });
+        let command = |name: &str, script: &str| {
+            let mut cmd = redis::cmd(name);
+            cmd.arg(script).arg(1).arg(key).arg(args);
+            cmd
+        };
+        // A timeout or script failure must not replay a write.
+        let cached = command("EVALSHA", id).query_async(lease).await;
+        let missing = redis::ErrorKind::Server(redis::ServerErrorKind::NoScript);
+        match cached {
+            Err(error) if error.kind() == missing => {
+                command("EVAL", self.source).query_async(lease).await
+            }
+            result => result,
+        }
+    }
+}
+
 impl ManagedLease<'_> {
     fn timed_out() -> RedisError {
         RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut))

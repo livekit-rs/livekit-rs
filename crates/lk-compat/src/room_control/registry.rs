@@ -1,7 +1,7 @@
 //! Fixed routing/redisrouter.go node/room assignment storage and RedisStore room
 //! creation lock. A mapping is not an ownership lease and a lock is not a room.
 //! No runtime room is created and no SDK signal is rerouted by this foundation.
-use crate::redis_endpoint::{ManagedLease, RedisEndpoint, SharedConnection};
+use crate::redis_endpoint::{ManagedLease, RedisEndpoint, RedisScript, SharedConnection};
 use crate::workers::preserved::WireValue;
 use lk_protocol::livekit as pb;
 use std::{sync::Arc, time::Duration};
@@ -9,7 +9,13 @@ use std::{sync::Arc, time::Duration};
 pub const NODES_KEY: &str = "nodes";
 pub const ROOM_NODE_KEY: &str = "room_node_map";
 pub const ROOM_LOCK_PREFIX: &str = "room_lock:";
-const UNLOCK_SCRIPT: &str = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+// Match NewRedisStore's script bytes so either server can warm the cache.
+static UNLOCK_SCRIPT: RedisScript = RedisScript::new(concat!(
+    "if redis.call(\"get\", KEYS[1]) == ARGV[1] then\n",
+    "\t\t\t\t\t\treturn redis.call(\"del\", KEYS[1])\n",
+    "\t\t\t\t\t else return 0\n",
+    "\t\t\t\t\t end",
+));
 const LIST_NODES_ERROR: &str = "could not list nodes";
 const UNREGISTER_NODE_ERROR: &str = "could not unregister node";
 #[derive(Debug, thiserror::Error)]
@@ -262,13 +268,20 @@ impl RedisRegistry {
         self: &Arc<Self>,
         name: &str,
     ) -> Result<RoomLockGuard, RegistryError> {
-        let guard = RoomLockGuard {
+        let mut guard = RoomLockGuard {
             registry: self.clone(),
             lock: RoomLock::new(name),
             released: false,
         };
-        self.acquire(&guard.lock).await?;
-        Ok(guard)
+        match self.acquire(&guard.lock).await {
+            Ok(()) => Ok(guard),
+            Err(error) => {
+                // All SET NX attempts were rejected on contention. Only an
+                // uncertain write or cancellation can require late cleanup.
+                guard.released = matches!(error, RegistryError::LockFailed);
+                Err(error)
+            }
+        }
     }
 
     pub async fn lock_room(&self, name: &str) -> Result<RoomLock, RegistryError> {
@@ -294,14 +307,14 @@ impl RedisRegistry {
         }
     }
     pub async fn unlock_room(&self, lock: &RoomLock) -> Result<(), RegistryError> {
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(UNLOCK_SCRIPT)
-            .arg(1)
-            .arg(format!("{ROOM_LOCK_PREFIX}{}", lock.room_name))
-            .arg(&lock.token);
-        let deleted: i64 = self
-            .query(cmd, "could not unlock room, lock token does not match")
-            .await?;
+        let key = format!("{ROOM_LOCK_PREFIX}{}", lock.room_name);
+        let deleted = UNLOCK_SCRIPT
+            .run(&mut self.lease(), &key, lock.token.as_str())
+            .await
+            .map_err(|source| RegistryError::Redis {
+                context: "could not unlock room",
+                source,
+            })?;
         if deleted == 1 {
             Ok(())
         } else {
