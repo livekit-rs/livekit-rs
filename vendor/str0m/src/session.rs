@@ -98,14 +98,20 @@ const MAX_RECEIVER_REPORT_COUNTERS: usize = 300;
 const MAX_DLRR_PER_REPORT: usize = 50;
 
 #[derive(Default)]
-struct CaptureReceivers {
-    audio: bool,
-    video: bool,
+struct ReceiverExtensions {
+    audio_capture: bool,
+    video_capture: bool,
+    audio_level: bool,
 }
 
-impl CaptureReceivers {
+impl ReceiverExtensions {
     fn filter(&self, header: &mut RtpHeader, audio: bool) {
-        let negotiated = if audio { self.audio } else { self.video };
+        // BufferBase only samples RFC 6464 from a bound audio receiver.
+        if !audio || !self.audio_level {
+            header.ext_vals.audio_level = None;
+            header.ext_vals.voice_activity = None;
+        }
+        let negotiated = if audio { self.audio_capture } else { self.video_capture };
         if !negotiated {
             header.ext_vals.abs_capture_time = None;
             header.ext_vals.abs_capture_ntp = None;
@@ -150,7 +156,7 @@ pub(crate) struct Session {
     // Lazy init when we see the PT.
     probe_payload_params: Option<PayloadParams>,
     probe_codec_twcc: Option<bool>,
-    capture_receivers: Option<CaptureReceivers>,
+    receiver_extensions: Option<ReceiverExtensions>,
 
     pub(crate) receiver_report_rtt_enabled: bool,
     pub(crate) downtrack_dlrr: bool,
@@ -324,7 +330,7 @@ impl Session {
             answer_in_offer_order: config.answer_in_offer_order,
             probe_payload_params: None,
             probe_codec_twcc: None,
-            capture_receivers: None,
+            receiver_extensions: None,
 
             receiver_report_rtt_enabled: false,
             downtrack_dlrr: false,
@@ -1221,8 +1227,8 @@ impl Session {
             return false;
         }
 
-        if let Some(capture) = &self.capture_receivers {
-            capture.filter(&mut header, params.spec().codec.is_audio());
+        if let Some(extensions) = &self.receiver_extensions {
+            extensions.filter(&mut header, params.spec().codec.is_audio());
         }
 
         // BufferBase feeds accepted FEC recoveries through the same source
@@ -1647,10 +1653,10 @@ impl Session {
             raw_packets.push_back(Box::new(RawPacket::RtpRx(header.clone(), data.to_vec())));
         }
 
-        // Retain the raw wire observation above. Only negotiated capture
+        // Retain the raw wire observation above. Only negotiated receiver
         // metadata can reach the media, RTX and RED forwarding paths.
-        if let Some(capture) = &self.capture_receivers {
-            capture.filter(&mut header, packet_params.spec().codec.is_audio());
+        if let Some(extensions) = &self.receiver_extensions {
+            extensions.filter(&mut header, packet_params.spec().codec.is_audio());
         }
 
         // Record authenticated wire RTP before logical media de-duplication.
@@ -3090,14 +3096,15 @@ impl Session {
     pub(crate) fn remember_receiver_parameters(&mut self) {
         // Pion retains receiver extensions by kind across offers. Direct API
         // sessions without SDP continue to use their configured RTP map.
-        let capture = self.capture_receivers.get_or_insert_with(Default::default);
-        for media in &self.medias {
-            if !media.disabled() && media.remote_extmap().id_of(Extension::AbsoluteCaptureTime).is_some() {
-                if media.kind().is_audio() {
-                    capture.audio = true;
-                } else {
-                    capture.video = true;
-                }
+        let extensions = self.receiver_extensions.get_or_insert_with(Default::default);
+        for media in self.medias.iter().filter(|m| !m.disabled()) {
+            let map = media.remote_extmap();
+            let capture = map.id_of(Extension::AbsoluteCaptureTime).is_some();
+            if media.kind().is_audio() {
+                extensions.audio_capture |= capture;
+                extensions.audio_level |= map.id_of(Extension::AudioLevel).is_some();
+            } else {
+                extensions.video_capture |= capture;
             }
         }
 
@@ -4097,14 +4104,14 @@ mod tests {
     }
 
     #[test]
-    fn receiver_capture_time_rejects_unnegotiated_and_cross_kind_stamps() {
+    fn receiver_capture_time_and_audio_level_follow_independent_negotiation() {
         use crate::{Rtc, change::SdpOffer, media::MediaKind};
         crate::init_crypto_default();
         let now = Instant::now();
         let crypto = crate::crypto::test_default_provider();
         let profile = SrtpProfile::AES128_CM_SHA1_80;
         let key = KeyingMaterial::new(&vec![0x61; profile.keying_material_len()]);
-        for keep in 0..=3 {
+        for (keep, level) in [(0, 0), (1, 0), (2, 1), (3, 2), (0, 2), (3, 0)] {
             let peer = || Rtc::builder().set_rtp_mode(true)
                 .set_extension(7, Extension::AbsoluteCaptureTime).build(now);
             let mut client = peer();
@@ -4119,7 +4126,8 @@ mod tests {
                 if line.starts_with("m=") {
                     section += 1;
                 }
-                section == keep || !line.contains("abs-capture-time")
+                (section == keep || !line.contains("abs-capture-time"))
+                    && (section == level || !line.contains("ssrc-audio-level"))
             }).collect();
             server.sdp_api().accept_offer(SdpOffer::from_sdp_string(&text).unwrap()).unwrap();
             let session = &mut server.session;
@@ -4127,6 +4135,7 @@ mod tests {
             session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
             for index in 0..3 {
                 let media = &session.medias[index];
+                let has_level = media.kind().is_audio() && level != 0;
                 let enabled = if media.kind().is_audio() { matches!(keep, 1 | 2) } else { keep == 3 };
                 let ssrc = *session.streams.streams_rx_by_mid(media.mid()).next().unwrap().ssrc();
                 let mut bytes = vec![0x90, *media.remote_pts()[0], 0, 1, 0, 0, 0, 1];
@@ -4134,13 +4143,16 @@ mod tests {
                 bytes.extend_from_slice(&[0xbe, 0xde, 0, 3, 0x77]);
                 let ntp = (3_908_988_800u64 << 32) | 3;
                 bytes.extend_from_slice(&ntp.to_be_bytes());
-                bytes.extend_from_slice(&[0, 0, 0, 0x10, 0, 1]);
+                // Even an unnegotiated sender can put RFC 6464 bytes on the wire.
+                bytes.extend_from_slice(&[0x10, 0x8a, 0, 0x10, 0, 1]);
                 let header = RtpHeader::parse(&bytes, &session.exts).unwrap();
                 let wire = tx.protect_rtp(&bytes, &header, 1);
                 session.handle_rtp_receive(now, &wire);
                 let values = session.pending_packet.take().unwrap().header.ext_vals;
                 assert_eq!(values.abs_capture_ntp, enabled.then_some(ntp), "keep={keep} index={index}");
                 assert_eq!(values.abs_capture_time.is_some(), enabled);
+                assert_eq!(values.audio_level, has_level.then_some(-10), "level={level} index={index}");
+                assert_eq!(values.voice_activity, has_level.then_some(true));
             }
         }
     }
