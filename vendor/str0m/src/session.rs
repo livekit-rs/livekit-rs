@@ -434,7 +434,7 @@ impl Session {
                 // WriteProbePackets delegates to WritePaddingRTP before the
                 // timing-extension check when RTX is not negotiated. Primary
                 // padding still needs a receiver report and a safe boundary.
-                let exts = media.remote_extmap();
+                let exts = media.send_extmap();
                 // A TWCC extension added by the interceptor after pacing
                 // is not DownTrack.WriteProbePackets' transportWideExtID.
                 let stamped = (self.send_abs_time && exts.id_of(Extension::AbsoluteSendTime).is_some())
@@ -931,7 +931,7 @@ impl Session {
             return None;
         }
         media
-            .remote_extmap()
+            .send_extmap()
             .id_of(Extension::TransportSequenceNumber)?;
         codecs
             .params()
@@ -2859,10 +2859,10 @@ impl Session {
             let Some(media) = self.medias.iter().find(|m| m.mid() == route.mid()) else {
                 continue;
             };
-            let Some(mut header) = RtpHeader::parse(&wire, media.remote_extmap()) else {
+            let Some(mut header) = RtpHeader::parse(&wire, media.send_extmap()) else {
                 continue;
             };
-            let exts = media.remote_extmap();
+            let exts = media.send_extmap();
             let bwe_participating = self
                 .streams
                 .stream_tx_by_midrid(route)

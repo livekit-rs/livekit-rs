@@ -1050,7 +1050,7 @@ impl Transport {
         let exts = self
             .rtc
             .media(mid)
-            .map(|m| m.remote_extmap().clone())
+            .map(|m| m.send_extmap().clone())
             .unwrap_or_else(str0m::rtp::ExtensionMap::empty);
         // Preserve eligible ids even if this stream is currently unmanaged.
         // The encoder checks which fields were stamped on each media packet.

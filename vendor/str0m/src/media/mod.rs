@@ -786,26 +786,25 @@ impl Media {
         self.send_exts = None;
     }
 
-    pub(crate) fn send_extmap(&self) -> &ExtensionMap {
+    /// Outbound RTP extensions including timing IDs shared by bundled video senders.
+    pub fn send_extmap(&self) -> &ExtensionMap {
         self.send_exts.as_deref().unwrap_or(&self.remote_exts)
     }
 
     // Keep the SDP answer and incoming RTP interpretation specific to this MID.
-    pub(crate) fn share_playout_id(&mut self, id: Option<u8>) {
-        use crate::rtp_::Extension;
+    pub(crate) fn share_video_extensions(&mut self, ids: &[(crate::rtp_::Extension, Option<u8>)]) {
         self.send_exts = None;
-        let Some(id) = id else { return };
-        if !self.kind().is_video()
-            || self.disabled()
-            || !self.direction().is_sending()
-            || self.remote_exts.id_of(Extension::PlayoutDelay).is_some()
-            || self.remote_exts.lookup(id).is_some()
-        {
+        if !self.kind().is_video() || self.disabled() || !self.direction().is_sending() {
             return;
         }
-        let mut exts = self.remote_exts.clone();
-        exts.set(id, Extension::PlayoutDelay);
-        self.send_exts = Some(Box::new(exts));
+        for (ext, id) in ids {
+            let Some(id) = *id else { continue };
+            if self.send_extmap().id_of(ext.clone()).is_some() || self.send_extmap().lookup(id).is_some() {
+                continue;
+            }
+            self.send_exts.get_or_insert_with(|| Box::new(self.remote_exts.clone()))
+                .set(id, ext.clone());
+        }
     }
 
     /// The remote PT (payload types) configured for this Media.

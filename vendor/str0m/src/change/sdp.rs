@@ -1106,13 +1106,20 @@ fn ensure_stream_tx(session: &mut Session) {
     }
     // Pion RTPSender.GetParameters shares video extension negotiation
     // across senders. Do not start waiting for playout ACKs with no ID.
-    let mut ids = session.medias.iter()
-        .filter(|m| m.kind().is_video() && !m.disabled())
-        .filter_map(|m| m.remote_extmap().id_of(Extension::PlayoutDelay));
-    let shared = ids.next().filter(|id| ids.all(|other| other == *id));
+    let shared = [
+        Extension::PlayoutDelay,
+        Extension::TransportSequenceNumber,
+        Extension::AbsoluteSendTime,
+    ].map(|ext| {
+        let mut ids = session.medias.iter()
+            .filter(|m| m.kind().is_video() && !m.disabled())
+            .filter_map(|m| m.remote_extmap().id_of(ext.clone()));
+        let id = ids.next().filter(|id| ids.all(|other| other == *id));
+        (ext, id)
+    });
     let mut enabled = std::collections::HashSet::new();
     for media in &mut session.medias {
-        media.share_playout_id(shared);
+        media.share_video_extensions(&shared);
         if media.send_extmap().id_of(Extension::PlayoutDelay).is_some() {
             enabled.insert(media.mid());
         }
@@ -2092,6 +2099,45 @@ mod test {
     }
 
     #[test]
+    fn video_sender_timing_matches_pion_across_sibling_mids() {
+        crate::init_crypto_default();
+        for keep in 0..=2 {
+            let now = Instant::now();
+            let mut client = Rtc::builder().build(now);
+            let mut server = Rtc::builder().build(now);
+            let mut change = client.sdp_api();
+            for _ in 0..2 {
+                change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            }
+            let (offer, _) = change.apply().unwrap();
+            let mut section = 0;
+            let text: String = offer.to_sdp_string().split_inclusive('\n').filter(|line| {
+                if line.starts_with("m=") {
+                    section += 1;
+                }
+                section == keep || (!line.contains("transport-wide") && !line.contains("abs-send-time"))
+            }).collect();
+            let offer = SdpOffer::from_sdp_string(&text).unwrap();
+            let answer = server.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
+            for name in ["transport-wide", "abs-send-time"] {
+                assert_eq!(answer.matches(name).count(), usize::from(keep != 0));
+            }
+            let mut header = crate::rtp_::RtpHeader::default();
+            header.ext_vals.transport_cc = Some(522);
+            header.ext_vals.abs_send_time = Some(now);
+            for (index, media) in server.session.medias.iter().enumerate() {
+                let mut wire = [0; 128];
+                let len = header.write_to(&mut wire, media.send_extmap());
+                let rx = crate::rtp_::RtpHeader::parse(&wire[..len], &server.session.exts).unwrap();
+                assert_eq!(rx.ext_vals.transport_cc, (keep != 0).then_some(522));
+                assert_eq!(rx.ext_vals.abs_send_time.is_some(), keep != 0);
+                assert_eq!(media.remote_extmap().id_of(Extension::TransportSequenceNumber).is_some(),
+                    index + 1 == keep);
+            }
+        }
+    }
+
+    #[test]
     fn playout_negotiation_matches_pion_video_sender_parameters() {
         crate::init_crypto_default();
         for (count, id) in [(0, 6), (1, 6), (2, 6), (1, 42), (2, 246), (1, 247), (1, 0)] {
@@ -2160,12 +2206,12 @@ mod test {
             }
             if count == 1 {
                 let media = &mut server.session.medias[1];
-                media.share_playout_id(None);
+                media.share_video_extensions(&[]);
                 assert!(media.send_extmap().id_of(Extension::PlayoutDelay).is_none());
                 let mut exts = crate::rtp_::ExtensionMap::empty();
                 exts.set(6, Extension::AbsoluteSendTime);
                 media.set_remote_extmap(exts);
-                media.share_playout_id(Some(6));
+                media.share_video_extensions(&[(Extension::PlayoutDelay, Some(6))]);
                 assert_eq!(media.send_extmap().lookup(6), Some(&Extension::AbsoluteSendTime));
                 assert!(media.send_extmap().id_of(Extension::PlayoutDelay).is_none());
             }
