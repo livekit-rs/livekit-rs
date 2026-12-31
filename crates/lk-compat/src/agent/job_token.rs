@@ -22,43 +22,142 @@ pub const JOB_TOKEN_VALID_FOR: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct JobTokenGrants {
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub identity: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub kind: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "read_field", skip_serializing_if = "Vec::is_empty")]
     pub kind_details: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub video: Option<VideoClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sip: Option<SipClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub messaging: Option<MessagingClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent: Option<AgentClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub inference: Option<InferenceClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub observability: Option<ObservabilityClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent_endpoint: Option<AgentEndpointClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent_thread: Option<AgentThreadClaims>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "read_group",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent_database: Option<AgentDatabaseClaims>,
     // Decode the original field before serde_json::Value can collapse duplicate keys.
     #[serde(deserialize_with = "read_room_config", skip_serializing)]
     pub room_config: Option<pb::RoomConfiguration>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub room_preset: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub sha256: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub metadata: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        deserialize_with = "read_field",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub attributes: BTreeMap<String, String>,
+}
+
+// encoding/json leaves a scalar at its zero value on null. The only collections
+// in these fields are []string and map[string]string, where null entries keep
+// their position/key with the string zero value. Keep pointer false distinct.
+fn read_field<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let mut value = Value::deserialize(input)?;
+    let empty_string = |v: &mut Value| {
+        if v.is_null() {
+            *v = Value::String(String::new());
+        }
+    };
+    match &mut value {
+        Value::Null => return Ok(T::default()),
+        Value::Array(items) => items.iter_mut().for_each(empty_string),
+        Value::Object(entries) => entries.values_mut().for_each(empty_string),
+        _ => {}
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
+// Serde also accepts positional arrays for derived structs. Go grant pointers
+// accept only an object or null. Forward the map directly so duplicate fields
+// remain visible to the typed decoder.
+fn read_group<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Group<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Group<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a grant object or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    input.deserialize_any(Group(std::marker::PhantomData))
 }
 
 fn read_room_config<'de, D: serde::Deserializer<'de>>(
@@ -81,7 +180,10 @@ macro_rules! claims {
         #[derive(Debug, Clone, Default, Deserialize, Serialize)]
         #[serde(rename_all = "camelCase", default)]
         pub struct $name {
-            $(#[serde(skip_serializing_if = "omit")] pub $field: $ty,)*
+            $(
+                #[serde(deserialize_with = "read_field", skip_serializing_if = "omit")]
+                pub $field: $ty,
+            )*
         }
     };
 }
@@ -395,6 +497,34 @@ mod tests {
 
     fn claims(json: &str) -> JobTokenGrants {
         parse_job_token_claims(json).expect("parse")
+    }
+
+    #[test]
+    fn job_token_grants_follow_go_null_and_object_semantics() {
+        let grants = claims(
+            r#"{
+            "identity":null,
+            "video":{"roomJoin":null,"canPublish":false,"canSubscribe":null,
+                     "canPublishSources":[null,"camera"]},
+            "attributes":{"a":null},"agentThread":{"threadIds":null}
+        }"#,
+        );
+        assert_eq!(
+            serde_json::to_value(grants).unwrap(),
+            serde_json::json!({
+                "video":{"canPublish":false,"canPublishSources":["","camera"]},
+                "attributes":{"a":""},"agentThread":{}
+            })
+        );
+        for bad in [
+            r#"{"video":[]}"#,
+            r#"{"agentThread":[]}"#,
+            r#"{"video":{"roomJoin":1}}"#,
+            r#"{"video":{"canPublishSources":[false]}}"#,
+            r#"{"attributes":{"a":true}}"#,
+        ] {
+            assert!(parse_job_token_claims(bad).is_err(), "accepted {bad}");
+        }
     }
 
     #[test]
