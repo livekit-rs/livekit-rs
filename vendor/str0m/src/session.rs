@@ -2216,12 +2216,37 @@ impl Session {
             }
         }
 
+        // Pion delivers each RTCP member separately. Start a new batch at
+        // each RR so it sees preceding NACKs and emits its own RTT changes.
+        // Native sessions retain compound dispatch.
+        while !self.feedback_rx.is_empty() {
+            let mut len = self.feedback_rx.len();
+            if self.rtcp_packet_admission.is_some() {
+                len = self.feedback_rx.iter().skip(1)
+                    .position(|packet| matches!(packet, Rtcp::ReceiverReport(_)))
+                    .map_or(len, |i| i + 1);
+            }
+            need_configure_pacer |= self.dispatch_feedback_batch(now, len);
+        }
+
+        // Not in the above if due to lifetime issues, still okay because the method
+        // doesn't do anything when BWE isn't configured.
+        if need_configure_pacer {
+            self.configure_pacer();
+        }
+
+        Some(())
+    }
+
+    fn dispatch_feedback_batch(&mut self, now: Instant, len: usize) -> bool {
+        let mut need_configure_pacer = false;
         // Original DownTrack.handleRTCP consumes ReceiverReport packets only,
         // not report blocks piggybacked on SenderReport. Native RtcpFb erases
         // that origin for transport statistics, so preserve it for this owner.
         let receiver_reports = if self.receiver_report_rtt_enabled || self.fec_egress.has_report_consumer() {
             self.feedback_rx
                 .iter()
+                .take(len)
                 .filter_map(|packet| match packet {
                     Rtcp::ReceiverReport(report) => {
                         Some(report.reports.iter().copied().collect::<Vec<_>>())
@@ -2233,10 +2258,9 @@ impl Session {
             Vec::new()
         };
 
-        // DownTrack.handleRTCP publishes NACK counts after processing the
-        // entire compound datagram. Keep retransmission scheduling immediate.
+        // A leading RR snapshots counters before any later NACK in this batch.
         let mut deferred_nacks = Vec::new();
-        for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..), self.require_fir_media_ssrc) {
+        for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..len), self.require_fir_media_ssrc) {
             if self.remote_feedback_enabled
                 && let RtcpFb::Remb(report) = fb
             {
@@ -2417,7 +2441,7 @@ impl Session {
         }
 
         // DownTrack.handleRTCP reports at most one final changed RTT per
-        // sender for this compound datagram, after processing all RR blocks.
+        // sender for this batch, after processing all RR blocks.
         for stream in self.streams.streams_tx() {
             if let Some(sample) = stream.take_receiver_report_rtt() {
                 if self.receiver_report_rtt_enabled {
@@ -2426,13 +2450,7 @@ impl Session {
             }
         }
 
-        // Not in the above if due to lifetime issues, still okay because the method
-        // doesn't do anything when BWE isn't configured.
-        if need_configure_pacer {
-            self.configure_pacer();
-        }
-
-        Some(())
+        need_configure_pacer
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -7293,6 +7311,63 @@ mod tests {
     }
 
     #[test]
+    fn actual_srtcp_pion_routes_nack_before_the_next_receiver_report() {
+        use crate::streams::RtpWrite;
+        let start = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x41; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.receiver_report_rtt_enabled = true;
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        let params = session.codec_config.params().to_vec();
+        let pt = params
+            .iter()
+            .find(|p| p.spec().codec == crate::format::Codec::Vp8)
+            .unwrap()
+            .pt();
+        let codec_config = session.codec_config.clone();
+        let media = Media::from_direct_api(
+            "v".into(),
+            0,
+            crate::media::MediaKind::Video,
+            ExtensionMap::empty(),
+        );
+        session.rtcp_packet_admission = Some(|_| true);
+        session.streams.declare_stream_tx(101.into(), None, MidRid("v".into(), None))
+            .set_adaptive_playout((100, 200), false);
+        let send = |session: &mut Session, seq: u64, now: Instant| {
+            let stream = session.streams.stream_tx(&101.into()).unwrap();
+            stream.write_rtp(
+                RtpWrite::new(pt, seq.into(), seq as u32 * 3000, now, vec![0x10, 0, 1])
+                    .ext_vals(ExtensionValues {
+                        play_delay_min: Some(MediaTime::from_millis(100)),
+                        play_delay_max: Some(MediaTime::from_millis(200)),
+                        ..Default::default()
+                    }),
+            );
+            stream.handle_timeout(now, || (&media, &codec_config));
+            let mut wire = Vec::new();
+            let packet = stream
+                .poll_packet(now, &ExtensionMap::empty(), None, &params, &mut wire)
+                .unwrap();
+            let ext = &packet.header.ext_vals;
+            (ext.play_delay_min, ext.play_delay_max)
+        };
+        send(&mut session, 100, start);
+        let mut rr = [0u8; 32];
+        rr[..12].copy_from_slice(&[0x81, 201, 0, 7, 0, 0, 0, 9, 0, 0, 0, 101]);
+        rr[16..20].copy_from_slice(&100u32.to_be_bytes());
+        let mut bytes = vec![0x81, 205, 0, 3, 0, 0, 0, 9, 0, 0, 0, 101, 0, 98, 0, 1];
+        bytes.extend_from_slice(&rr);
+        let at = start + Duration::from_secs(1);
+        session.handle_rtcp_receive(at, &peer.protect_rtcp(&bytes));
+        assert_eq!(send(&mut session, 101, at).0, Some(MediaTime::from_millis(180)));
+    }
+
+    #[test]
     fn actual_srtcp_receiver_reports_emit_changed_matched_sender_rtt_and_fence_retired_sources() {
         use crate::streams::RtpWrite;
         let start = Instant::now();
@@ -7456,7 +7531,7 @@ mod tests {
         assert_eq!(send(&mut session, 101, at), (None, None));
 
         // A compound RR + NACK requests two missing packets (98 and 99).
-        // Go updates the NACK counter only after handling every RR in the datagram.
+        // This RR precedes the NACK, so its snapshot excludes those requests.
         let mut compound = vec![0u8; 48];
         compound[..4].copy_from_slice(&[0x81, 201, 0, 7]);
         compound[4..8].copy_from_slice(&999u32.to_be_bytes());
