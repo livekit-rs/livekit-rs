@@ -781,7 +781,7 @@ mod frame_custom_tests {
             flexible: [false; 3],
             predicted: [false; 3],
             reference_diffs: [[0; 3]; 3],
-            ends: [Some(2), Some(4), Some(6)],
+            ends: [Some(5), Some(10), Some(15)],
             temporal: 0,
             switching_up: [false; 3],
             dependent: [false, true, true],
@@ -804,7 +804,11 @@ mod frame_custom_tests {
                         source_sequence: None,
                         sequence_gap: 0,
                         dropped_slot: None,
-                        data: vec![0x80, 0, 0x81, 0, 0x82, 0, 0xc2, 2, 2, 2, 0xc2].into(),
+                        // At MTU 9 each non-flexible layer needs two packets.
+                        data: vec![
+                            0x80, 0, 0, 0, 0, 0x81, 0, 0, 0, 0, 0x82, 0, 0, 0, 0,
+                            0xc2, 5, 5, 5, 0xc2,
+                        ].into(),
                         ext_vals: values.clone(),
                     },
                     9,
@@ -816,6 +820,7 @@ mod frame_custom_tests {
                 .iter()
                 .map(|p| p.ext_vals.rtx_source_spatial)
                 .collect();
+            assert_eq!(sink.0.iter().map(|p| p.payload.len()).collect::<Vec<_>>(), [9, 7, 9, 6, 9, 6]);
             assert_eq!(layers, [0, 0, 1, 1, 2, 2]);
             for packet in &sink.0 {
                 assert_eq!(

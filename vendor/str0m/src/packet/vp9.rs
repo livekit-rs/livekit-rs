@@ -294,10 +294,43 @@ impl Vp9Packetizer {
             }
             let body = &payload[previous..end];
             previous = end;
-            let headroom = 8usize;
-            let Some(capacity) = mtu.checked_sub(headroom).filter(|n| *n > 0) else {
-                return Ok(Vec::new());
+            let flexible = hint.picture_bits > 0 && hint.flexible[spatial];
+            let predicted = if hint.picture_bits > 0 {
+                hint.predicted[spatial]
+            } else {
+                !hint.keyframe
             };
+            let mut references = [0u8; MAX_VP9REF_PICS];
+            let mut ref_count = 0;
+            if flexible && predicted {
+                let mask = if hint.picture_bits == 7 { 0x7f } else { 0x7fff };
+                for diff in hint.reference_diffs[spatial]
+                    .into_iter()
+                    .filter(|d| *d != 0)
+                {
+                    let source = hint.source_picture_id.wrapping_sub(u16::from(diff)) & mask;
+                    let mapped = self
+                        .forwarding_history
+                        .iter()
+                        .rev()
+                        .find(|(input, _)| *input == source)
+                        .map(|(_, output)| *output)
+                        .ok_or(PacketError::ErrVP9CorruptedPacket)?;
+                    let distance = self.picture_id.wrapping_sub(mapped) & 0x7fff;
+                    if distance == 0 || distance > 127 {
+                        return Err(PacketError::ErrVP9CorruptedPacket);
+                    }
+                    references[ref_count] = distance as u8;
+                    ref_count += 1;
+                }
+                if ref_count == 0 {
+                    return Err(PacketError::ErrVP9CorruptedPacket);
+                }
+            }
+            // The translated descriptor is shared by every fragment of
+            // this spatial layer except for the optional first-packet SS.
+            // Flags, extended PID, layer byte, then TL0PICIDX or P_DIFFs.
+            let descriptor = 4 + if flexible { ref_count } else { 1 };
             let mut input = layout.into_iter().flat_map(|layout| {
                 layout.0.iter().rev().enumerate().rev()
                     .filter(|(_, p)| usize::from(p.spatial) == spatial)
@@ -318,41 +351,16 @@ impl Vp9Packetizer {
                     sources.push(source);
                 }
                 let first = offset == 0;
+                let structure = hint.keyframe && first && result.is_empty();
+                let header_len = descriptor + usize::from(structure);
+                let Some(capacity) = mtu.checked_sub(header_len).filter(|n| *n > 0) else {
+                    sources.clear();
+                    return Ok(Vec::new());
+                };
                 let stop = boundary.min(offset.saturating_add(capacity));
                 let part = &body[offset..stop];
                 offset = stop;
                 let last = offset == body.len();
-                let flexible = hint.picture_bits > 0 && hint.flexible[spatial];
-                let predicted = if hint.picture_bits > 0 {
-                    hint.predicted[spatial]
-                } else {
-                    !hint.keyframe
-                };
-                let mut references = Vec::new();
-                if flexible && predicted {
-                    let mask = if hint.picture_bits == 7 { 0x7f } else { 0x7fff };
-                    for diff in hint.reference_diffs[spatial]
-                        .into_iter()
-                        .filter(|d| *d != 0)
-                    {
-                        let source = hint.source_picture_id.wrapping_sub(u16::from(diff)) & mask;
-                        let mapped = self
-                            .forwarding_history
-                            .iter()
-                            .rev()
-                            .find(|(input, _)| *input == source)
-                            .map(|(_, output)| *output)
-                            .ok_or(PacketError::ErrVP9CorruptedPacket)?;
-                        let distance = self.picture_id.wrapping_sub(mapped) & 0x7fff;
-                        if distance == 0 || distance > 127 {
-                            return Err(PacketError::ErrVP9CorruptedPacket);
-                        }
-                        references.push(distance as u8);
-                    }
-                    if references.is_empty() {
-                        return Err(PacketError::ErrVP9CorruptedPacket);
-                    }
-                }
                 let mut flags = 0xa0;
                 if flexible {
                     flags |= 0x10;
@@ -366,13 +374,10 @@ impl Vp9Packetizer {
                 if last {
                     flags |= 0x04;
                 }
-                // SS is emitted once on a real keyframe and describes the
-                // selected output spatial topology, not a flattened SID0.
-                let structure = hint.keyframe && first && result.is_empty();
                 if structure {
                     flags |= 0x02;
                 }
-                let mut packet = Vec::with_capacity(8 + part.len());
+                let mut packet = Vec::with_capacity(header_len + part.len());
                 packet.push(flags);
                 packet.push((self.picture_id >> 8) as u8 | 0x80);
                 packet.push(self.picture_id as u8);
@@ -385,8 +390,8 @@ impl Vp9Packetizer {
                 if !flexible {
                     packet.push(self.tl0picidx);
                 } else if predicted {
-                    for (index, diff) in references.iter().enumerate() {
-                        packet.push((diff << 1) | u8::from(index + 1 < references.len()));
+                    for (index, diff) in references[..ref_count].iter().enumerate() {
+                        packet.push((diff << 1) | u8::from(index + 1 < ref_count));
                     }
                 }
                 if structure {
@@ -2011,15 +2016,28 @@ mod original_reference_translation_tests {
         };
         let layout = Vp9Fragments(vec![
             fragment(0, 1, now),
-            fragment(0, 4, later),
+            fragment(0, 1196, later),
             fragment(1, 2, later),
         ].into());
         let mut frame = hint(1, true, [0; 3]);
-        frame.ends = [Some(5), None, None];
+        frame.ends = [Some(1197), None, None];
+        let payload = [1; 1197];
         let mut sources = Vec::new();
+        // Only the first packet carries SS. The next flexible descriptor
+        // needs four bytes and the original fragment fits exactly.
         let packets = Vp9Packetizer::default()
-            .packetize_fragments(10, &[1, 2, 3, 4, 5], frame, Some(&layout), &mut sources)
+            .packetize_fragments(1200, &payload, frame, Some(&layout), &mut sources)
             .unwrap();
+        assert_eq!(sources, [(now, 2), (later, 1)]);
+        assert_eq!(packets[1].len(), 1200);
+        assert_eq!(packets[1][0] & 12, 4);
+
+        sources.clear();
+        let packets = Vp9Packetizer::default()
+            .packetize_fragments(1199, &payload, frame, Some(&layout), &mut sources)
+            .unwrap();
+        assert_eq!(packets[1].len(), 1199);
+        assert_eq!(packets[2].len(), 5);
         assert_eq!(sources, [(now, 2), (later, 1), (later, 1)]);
         assert_eq!(packets.iter().map(|p| p[0] & 12).collect::<Vec<_>>(), [8, 0, 4]);
     }
