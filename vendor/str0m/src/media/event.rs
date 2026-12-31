@@ -277,6 +277,7 @@ pub struct H26xFragments(pub(crate) std::sync::Arc<[H26xFragment]>);
 
 #[derive(Debug)]
 pub(crate) struct H26xFragment {
+    pub key_frame: bool,
     pub payload: std::sync::Arc<[u8]>,
     pub received: Instant,
     pub capture: Option<CaptureStamp>,

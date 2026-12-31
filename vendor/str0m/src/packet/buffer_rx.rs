@@ -749,6 +749,7 @@ impl DepacketizingBuffer {
             logical_rtp_bytes = logical_rtp_bytes.saturating_add(entry.logical_rtp_bytes);
             if let Some(parts) = &mut h26x_parts {
                 parts.push(crate::media::H26xFragment {
+                    key_frame: entry.meta.header.ext_vals.user_values.get::<crate::FecKeyFrame>().is_some(),
                     payload: if entry.offset == 0 {
                         entry.data.clone()
                     } else {

@@ -149,6 +149,11 @@ impl Payloader {
             let mut nackable = self.pack.nackable();
 
             let mut pkt_ext_vals = ext_vals.clone();
+            // FlexFEC latches key status from the parameter set onward.
+            // Never backdate the frame flag to earlier packets such as SEI.
+            if original.as_ref().is_some_and(|parts| !parts.0[idx].key_frame) {
+                pkt_ext_vals.user_values.remove::<crate::FecKeyFrame>();
+            }
             let mut source_at = wallclock;
             if !first {
                 crate::media::CaptureStamp::apply(None, &mut pkt_ext_vals);
@@ -332,6 +337,52 @@ mod frame_custom_tests {
             self.0.push(packet);
         }
     }
+    #[test]
+    fn h26x_fec_starts_at_parameter_set_not_preceding_sei() {
+        for (codec, units) in [
+            (Codec::H264, [0x06, 0x67, 0x65]),
+            (Codec::H265, [0x4e, 0x42, 0x26]),
+        ] {
+            let spec = CodecSpec {
+                codec,
+                clock_rate: Frequency::NINETY_KHZ,
+                channels: None,
+                format: FormatParams::default(),
+            };
+            let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
+            let mut sink = Sink::default();
+            let now = Instant::now();
+            let parts = units.map(|unit| crate::media::H26xFragment {
+                payload: [unit, 1, 2].into(),
+                received: now,
+                capture: None,
+                marker: unit == units[2],
+                key_frame: unit == units[1],
+            });
+            let mut values = ExtensionValues::default();
+            values.user_values.set(crate::media::H26xForwarding);
+            values.user_values.set(crate::media::H26xFragments(parts.into()));
+            values.user_values.set(crate::FecKeyFrame);
+            payloader.push_sample(ToPayload {
+                pt: Pt::new_with_value(96),
+                rid: None,
+                wallclock: now,
+                rtp_time: MediaTime::from_millis(10),
+                not_before: None,
+                start_of_talk_spurt: false,
+                source_sequence: None,
+                sequence_gap: 0,
+                dropped_slot: None,
+                data: units.into_iter().flat_map(|u| [0, 0, 0, 1, u, 1, 2]).collect::<Vec<_>>().into(),
+                ext_vals: values,
+            }, 1200, &mut sink).unwrap();
+            let flags: Vec<_> = sink.0.iter().map(|packet| {
+                packet.ext_vals.user_values.get::<crate::FecKeyFrame>().is_some()
+            }).collect();
+            assert_eq!(flags, [false, true, false], "{codec:?}");
+        }
+    }
+
     #[test]
     fn h26x_forwarding_keeps_standalone_parameter_sets_on_their_own_timestamp() {
         for (codec, units) in [
