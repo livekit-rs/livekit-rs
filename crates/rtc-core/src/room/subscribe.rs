@@ -6,15 +6,34 @@ use super::*;
 use crate::media_api::{DownTrackSpec, MediaCommand};
 use crate::session::SubscriptionError;
 
+use crate::events::{SubscriptionChange, SubscriptionEvent};
+
+impl Effect {
+    pub(super) fn subscription(
+        room: &RoomInfo,
+        subscriber: &ParticipantSid,
+        track_sid: &TrackSid,
+        change: SubscriptionChange,
+    ) -> Self {
+        Self::Subscription(SubscriptionEvent {
+            room_sid: room.sid.clone(),
+            room_name: room.name.clone(),
+            subscriber: subscriber.clone(),
+            track_sid: track_sid.clone(),
+            change,
+        })
+    }
+}
+
 impl participant::Subscription {
     pub(super) fn record_failure(
         &mut self,
         counters: &mut LifecycleCounters,
         reason: &'static str,
         user: bool,
-    ) {
+    ) -> bool {
         if self.outcome_recorded {
-            return;
+            return false;
         }
         self.outcome_recorded = true;
         self.event_reported = true;
@@ -23,14 +42,17 @@ impl participant::Subscription {
             .subscribe_failures
             .entry((reason, user))
             .or_default() += 1;
+        true
     }
 
-    pub(super) fn resume_attempt(&mut self, counters: &mut LifecycleCounters, now: Instant) {
+    pub(super) fn resume_attempt(&mut self, counters: &mut LifecycleCounters, now: Instant) -> bool {
         if std::mem::take(&mut self.retry_after_user_error) {
             self.subscribe_at = Some(now);
             self.outcome_recorded = false;
             counters.track_subscribe_attempts += 1;
+            return true;
         }
+        false
     }
 }
 
@@ -48,7 +70,11 @@ impl Room {
                 now.saturating_duration_since(start) > error_supervision::SUBSCRIPTION_WAIT
             })
         {
-            sub.record_failure(&mut self.lifecycle, reason, true);
+            if sub.record_failure(&mut self.lifecycle, reason, true) {
+                self.effects.push(Effect::subscription(
+                    &self.info, sid, track, SubscriptionChange::Failed(reason),
+                ));
+            }
         }
     }
 
@@ -198,7 +224,13 @@ impl Room {
             && !sub.requested
             && !sub.attempt_reported
         {
-            self.lifecycle.track_subscribe_attempts += 1;
+            // Go subscribeSynchronous goes straight to addSubscriber.
+            if !synchronous {
+                self.lifecycle.track_subscribe_attempts += 1;
+                self.effects.push(Effect::subscription(
+                    &self.info, sid, track_sid, SubscriptionChange::Requested,
+                ));
+            }
             sub.subscribe_at = Some(sub.desired_since.unwrap_or(now));
             sub.attempt_reported = true;
             sub.outcome_recorded = false;
@@ -443,6 +475,11 @@ impl Room {
                 if sub.desired && !sub.event_reported {
                     self.lifecycle.track_subscribe_cancels += 1;
                     sub.event_reported = true;
+                }
+                if sub.bound && let Some(&kind) = self.track_kinds.get(track_sid) {
+                    self.effects.push(Effect::subscription(
+                        &self.info, sid, track_sid, SubscriptionChange::Unsubscribed(kind),
+                    ));
                 }
                 let requested = sub.requested;
                 let changed = sub.desired;
@@ -739,6 +776,11 @@ impl Room {
         else {
             return;
         };
+        if sub.bound && let Some(&kind) = self.track_kinds.get(track) {
+            self.effects.push(Effect::subscription(
+                &self.info, sid, track, SubscriptionChange::Unsubscribed(kind),
+            ));
+        }
         // Preserve intent, but keep the slot occupied until SubscriptionRemoved.
         // A rapid regrant must not bind the old downtrack to a new attempt.
         sub.requested = false;
@@ -801,7 +843,7 @@ impl Room {
     /// Media bound the down track: TrackSubscribed to the publisher once.
     pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         let publisher = self.track_owner.get(track_sid).cloned();
-        let (notify_on_bind, mark_on_bind) = match self.participants.get_mut(subscriber) {
+        let (notify_on_bind, mark_on_bind, report) = match self.participants.get_mut(subscriber) {
             Some(p) => {
                 let Some(s) = p.subscriptions.get_mut(track_sid) else {
                     return;
@@ -810,7 +852,11 @@ impl Room {
                     return;
                 }
                 s.desired_since = None;
-                s.resume_attempt(&mut self.lifecycle, now);
+                if s.resume_attempt(&mut self.lifecycle, now) {
+                    self.effects.push(Effect::subscription(
+                        &self.info, subscriber, track_sid, SubscriptionChange::Requested,
+                    ));
+                }
                 if !s.outcome_recorded
                     && let Some(kind) = self.track_kinds.get(track_sid)
                     && let Some(start) = s.subscribe_at.take()
@@ -823,7 +869,8 @@ impl Room {
                 if !s.bound {
                     self.lifecycle.track_subscribe_success += 1;
                 }
-                s.event_reported = true;
+                // Go eventSent covers both errors and successful bindings.
+                let report = !std::mem::replace(&mut s.event_reported, true);
                 // Fixed recordAttempt(true) resets the retry attempt counter;
                 // a later real rebind may start another subscription attempt.
                 s.attempt_reported = false;
@@ -832,13 +879,26 @@ impl Room {
                 let mark = !s.synchronous_setup && !s.prepared && !s.bound;
                 let first_bind = !s.bound;
                 s.bound = true;
-                (first_bind && p.downtracks_connected && !p.is_hidden(), mark)
+                (first_bind && p.downtracks_connected && !p.is_hidden(), mark, report)
             }
             None => return,
         };
         let Some(publisher) = publisher else {
             return;
         };
+        if report
+            && let Some(owner) = self.participants.get(&publisher)
+            && let Some(track) = owner.published(track_sid)
+        {
+            self.effects.push(Effect::subscription(
+                &self.info, subscriber, track_sid,
+                SubscriptionChange::Bound {
+                    publisher: publisher.clone(),
+                    identity: owner.info.identity.clone(),
+                    track: Box::new(track.clone()),
+                },
+            ));
+        }
         if mark_on_bind {
             self.mark_route(subscriber, &publisher, track_sid);
         }
@@ -914,7 +974,12 @@ impl Room {
                 .get_mut(sid)
                 .and_then(|p| p.subscriptions.get_mut(track_sid))
             {
-                sub.record_failure(&mut self.lifecycle, "track cannot be found", true);
+                let reason = "track cannot be found";
+                if sub.record_failure(&mut self.lifecycle, reason, true) {
+                    self.effects.push(Effect::subscription(
+                        &self.info, sid, track_sid, SubscriptionChange::Failed(reason),
+                    ));
+                }
             }
             self.unsubscribe(sid, track_sid, now);
             self.signal(
@@ -975,11 +1040,12 @@ impl Room {
             else {
                 return;
             };
-            sub.record_failure(
-                &mut self.lifecycle,
-                "unable to start track, codec is not supported by remote",
-                true,
-            );
+            let reason = "unable to start track, codec is not supported by remote";
+            if sub.record_failure(&mut self.lifecycle, reason, true) {
+                self.effects.push(Effect::subscription(
+                    &self.info, subscriber, track_sid, SubscriptionChange::Failed(reason),
+                ));
+            }
             sub.pace_delays = None;
             self.unsubscribe(subscriber, track_sid, now);
             self.signal(

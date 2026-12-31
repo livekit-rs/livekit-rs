@@ -241,7 +241,12 @@ impl Room {
                         self.lifecycle.record_pubsub_time(direction, kind, false, SUBSCRIPTION_WAIT);
                     }
                 }
-                sub.record_failure(&mut self.lifecycle, "track not bound", false);
+                let reason = "track not bound";
+                if sub.record_failure(&mut self.lifecycle, reason, false) {
+                    self.effects.push(Effect::subscription(
+                        &self.info, &sid, &track, crate::events::SubscriptionChange::Failed(reason),
+                    ));
+                }
             }
             self.signal(
                 &sid,

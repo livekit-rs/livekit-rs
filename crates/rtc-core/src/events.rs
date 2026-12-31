@@ -98,6 +98,27 @@ pub struct MaxLayerEvent {
     pub height: u32,
 }
 
+#[derive(Clone, Debug)]
+pub enum SubscriptionChange {
+    Requested,
+    Failed(&'static str),
+    Bound {
+        publisher: crate::ids::ParticipantSid,
+        identity: crate::ids::Identity,
+        track: Box<TrackInfo>,
+    },
+    Unsubscribed(TrackKind),
+}
+
+#[derive(Clone, Debug)]
+pub struct SubscriptionEvent {
+    pub room_sid: crate::ids::RoomSid,
+    pub room_name: crate::ids::RoomName,
+    pub subscriber: crate::ids::ParticipantSid,
+    pub track_sid: crate::ids::TrackSid,
+    pub change: SubscriptionChange,
+}
+
 pub trait EventSink: Send + Sync + 'static {
     /// Must not block; implementations queue.
     fn emit(&self, event: EngineEvent);
@@ -109,6 +130,7 @@ pub trait EventSink: Send + Sync + 'static {
     /// Dynacast demand is independent of the layers currently arriving.
     fn max_subscribed_quality(&self, _event: MaxLayerEvent, _mime: String) {}
     fn max_layer_changed(&self, _event: MaxLayerEvent) {}
+    fn subscription_event(&self, _event: SubscriptionEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())
     }

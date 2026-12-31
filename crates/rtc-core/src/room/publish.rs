@@ -1279,6 +1279,12 @@ impl Room {
         let mut released = Vec::new();
         for (subscriber, p) in &mut self.participants {
             if let Some(sub) = p.subscriptions.get_mut(track_sid) {
+                if sub.bound {
+                    self.effects.push(Effect::subscription(
+                        &self.info, subscriber, track_sid,
+                        crate::events::SubscriptionChange::Unsubscribed(track.kind),
+                    ));
+                }
                 if sub.requested || sub.closing {
                     released.push(subscriber.clone());
                 }

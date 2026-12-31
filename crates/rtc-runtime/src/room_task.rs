@@ -1595,6 +1595,7 @@ impl RoomTask {
             Effect::MaxSubscribedQuality { event, mime } => {
                 self.events.max_subscribed_quality(event, mime);
             }
+            Effect::Subscription(event) => self.events.subscription_event(event),
             Effect::MaxLayerChanged(event) => self.events.max_layer_changed(event),
             Effect::TrackMuteChanged(event) => self.events.track_mute_changed(event),
             Effect::Event(ev) => {

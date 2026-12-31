@@ -3883,7 +3883,15 @@ fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers
             let at = now + Duration::from_secs(seconds);
             room.take_effects();
             room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at);
-            assert!(room.take_effects().is_empty());
+            let effects = room.take_effects();
+            if seconds == 60 {
+                assert!(matches!(effects.as_slice(), [Effect::Subscription(e)]
+                    if matches!(e.change, crate::events::SubscriptionChange::Failed(
+                        "cannot subscribe without a receiver in place"
+                    ))));
+            } else {
+                assert!(effects.is_empty());
+            }
             let sub = &room.participants[&sid].subscriptions[&track];
             assert!(sub.desired && !sub.requested);
             room.reconcile_missing_subscriptions(at + Duration::from_secs(3));
@@ -3899,6 +3907,33 @@ fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers
         assert!(room.participants[&sid].subscriptions[&track].bound);
         assert_eq!(room.lifecycle_counters().track_subscribe_attempts, attempts + 1);
     }
+}
+
+#[test]
+fn subscription_analytics_once_per_binding() {
+    use crate::events::SubscriptionChange::*;
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let mut join = params("viewer", 17, true);
+    join.auto_subscribe = false;
+    let viewer = room.join(join, now).unwrap().sid;
+    room.take_effects();
+    room.subscribe(&viewer, &track, now);
+    for _ in 0..2 {
+        room.subscription_bound(&viewer, &track, now);
+    }
+    for _ in 0..2 {
+        room.unsubscribe(&viewer, &track, now);
+    }
+    let changes: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::Subscription(e) if e.subscriber == viewer && e.track_sid == track => Some(e.change),
+        _ => None,
+    }).collect();
+    assert!(matches!(changes.as_slice(), [
+        Requested, Bound { publisher, identity, track: info }, Unsubscribed(TrackKind::Video)
+    ] if *publisher == owner.sid && identity.0 == "owner" && info.sid == track));
 }
 
 #[test]
@@ -3928,7 +3963,10 @@ fn subscription_limit_timeout_recovers_as_one_new_attempt() {
     }
     let sub = &room.participants[&sid].subscriptions[&second];
     assert!(sub.desired && sub.event_reported && !sub.requested);
-    assert!(room.take_effects().is_empty());
+    assert!(matches!(room.take_effects().as_slice(), [Effect::Subscription(e)]
+        if matches!(e.change, crate::events::SubscriptionChange::Failed(
+            "participant has exceeded its subscription limit"
+        ))));
     room.unsubscribe(&sid, &first, later);
     room.subscription_removed(&sid, &first, later);
     assert!(room.participants[&sid].subscriptions[&second].requested);
@@ -3940,6 +3978,11 @@ fn subscription_limit_timeout_recovers_as_one_new_attempt() {
         later,
     );
     room.subscription_bound(&sid, &second, later);
+    let changes: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::Subscription(e) if e.track_sid == second => Some(e.change),
+        _ => None,
+    }).collect();
+    assert!(matches!(changes.as_slice(), [crate::events::SubscriptionChange::Requested]));
     assert_eq!(
         room.lifecycle_counters().track_subscribe_attempts,
         attempts + 1

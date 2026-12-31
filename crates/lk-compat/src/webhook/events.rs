@@ -289,6 +289,39 @@ mod tests {
     }
 
     #[test]
+    fn subscription_analytics_match_go_payloads() {
+        use rtc_core::events::{SubscriptionChange::*, SubscriptionEvent};
+        let emit = |change| crate::webhook::analytics::subscription_event(SubscriptionEvent {
+            room_sid: room().sid,
+            room_name: room().name,
+            subscriber: participant().sid,
+            track_sid: track().sid,
+            change,
+        });
+        let request = emit(Requested);
+        assert_eq!(request.r#type, 21);
+        assert_eq!(request.track.unwrap(), pb::TrackInfo {
+            sid: track().sid.0,
+            ..Default::default()
+        });
+        let failed = emit(Failed("track not bound"));
+        assert_eq!((failed.r#type, failed.error.as_str()), (25, "track not bound"));
+        let bound = emit(Bound {
+            publisher: participant().sid,
+            identity: participant().identity,
+            track: Box::new(track()),
+        });
+        assert_eq!(bound.r#type, 6);
+        let publisher = bound.publisher.unwrap();
+        assert_eq!(publisher.sid, participant().sid.0);
+        assert_eq!(publisher.identity, participant().identity.0);
+        assert_eq!(bound.track.unwrap(), crate::convert::track_info_to_proto(&track()));
+        let removed = emit(Unsubscribed(TrackKind::Video));
+        assert_eq!(removed.r#type, 7);
+        assert_eq!(removed.track.unwrap().r#type, pb::TrackType::Video as i32);
+    }
+
+    #[test]
     fn max_subscribed_quality_uses_sparse_track_and_canonical_mime() {
         let event = crate::webhook::analytics::max_subscribed_quality(
             rtc_core::events::MaxLayerEvent {

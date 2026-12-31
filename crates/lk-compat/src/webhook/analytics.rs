@@ -120,6 +120,43 @@ pub(super) fn max_subscribed_quality(
     record
 }
 
+pub(super) fn subscription_event(event: rtc_core::events::SubscriptionEvent) -> AnalyticsEvent {
+    use lk_protocol::livekit::{ParticipantInfo, TrackInfo};
+    use rtc_core::events::SubscriptionChange;
+    let mut track = TrackInfo {
+        sid: event.track_sid.0,
+        ..Default::default()
+    };
+    let mut publisher = None;
+    let mut error = String::new();
+    let kind = match event.change {
+        SubscriptionChange::Requested => AnalyticsEventType::TrackSubscribeRequested,
+        SubscriptionChange::Failed(reason) => {
+            error = reason.into();
+            AnalyticsEventType::TrackSubscribeFailed
+        }
+        SubscriptionChange::Bound { publisher: sid, identity, track: info } => {
+            track = crate::convert::track_info_to_proto(&info);
+            publisher = Some(ParticipantInfo {
+                sid: sid.0,
+                identity: identity.0,
+                ..Default::default()
+            });
+            AnalyticsEventType::TrackSubscribed
+        }
+        SubscriptionChange::Unsubscribed(kind) => {
+            track.r#type = crate::convert::track_kind_to_proto(kind);
+            AnalyticsEventType::TrackUnsubscribed
+        }
+    };
+    let mut record = track_event(
+        kind, &event.room_sid, &event.room_name, &event.subscriber, None, track,
+    );
+    record.publisher = publisher;
+    record.error = error;
+    record
+}
+
 pub(super) fn max_layer_event(event: rtc_core::events::MaxLayerEvent) -> AnalyticsEvent {
     use lk_protocol::livekit::{TrackInfo, TrackType, VideoLayer};
     track_event(

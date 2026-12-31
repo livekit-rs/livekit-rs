@@ -823,6 +823,13 @@ impl Room {
         let Some(mut p) = self.participants.remove(sid) else {
             return;
         };
+        for (track, sub) in &p.subscriptions {
+            if sub.bound && let Some(&kind) = self.track_kinds.get(track) {
+                self.effects.push(Effect::subscription(
+                    &self.info, sid, track, crate::events::SubscriptionChange::Unsubscribed(kind),
+                ));
+            }
+        }
         // A departing subscriber is unbound from every data track it held a handle for
         // (`participant.go:4980-4982`, `subscriptionmanager.go:175` -- and unbound the same way whether
         // or not it is expected to resume), so each of those publishers starts its pause countdown now.

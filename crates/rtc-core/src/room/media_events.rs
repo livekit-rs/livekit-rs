@@ -171,7 +171,11 @@ impl Room {
                     && sub.requested
                 {
                     sub.desired_since = None;
-                    sub.resume_attempt(&mut self.lifecycle, now);
+                    if sub.resume_attempt(&mut self.lifecycle, now) {
+                        self.effects.push(Effect::subscription(
+                            &self.info, &subscriber, &track_sid, crate::events::SubscriptionChange::Requested,
+                        ));
+                    }
                     sub.prepared = true;
                     if let (Some(pacer), Some(delays)) =
                         (&self.subscribe_pacer, sub.pace_delays.take())

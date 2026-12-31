@@ -752,6 +752,12 @@ impl EventSink for WebhookNotifier {
         }
     }
 
+    fn subscription_event(&self, event: rtc_core::events::SubscriptionEvent) {
+        if !self.inner.analytics.detached() {
+            self.inner.analytics.emit(analytics::subscription_event(event));
+        }
+    }
+
     fn max_layer_changed(&self, event: rtc_core::events::MaxLayerEvent) {
         if !self.inner.analytics.detached() {
             self.inner.analytics.emit(analytics::max_layer_event(event));
