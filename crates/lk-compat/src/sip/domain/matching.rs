@@ -32,6 +32,22 @@ pub fn match_numbers(number: &str, allowed: &[String]) -> bool {
     let number = normalized(number);
     allowed.iter().any(|a| normalized(a) == number)
 }
+
+// Both list paths filter the same catalog page. Normalize each requested
+// number once, including during the pre-write conflict scan.
+pub(crate) fn inbound_matcher(
+    req: &pb::ListSipInboundTrunkRequest,
+) -> impl Fn(&pb::SipInboundTrunkInfo) -> bool + '_ {
+    let ids: HashSet<_> = req.trunk_ids.iter().collect();
+    let numbers: HashSet<_> = req.numbers.iter().map(|n| normalized(n)).collect();
+    move |v| {
+        (ids.is_empty() || ids.contains(&v.sip_trunk_id))
+            && (numbers.is_empty()
+                || v.numbers.is_empty()
+                || v.numbers.iter().any(|n| numbers.contains(&normalized(n))))
+    }
+}
+
 fn valid_mask(mask: &str) -> bool {
     !mask.contains(['(', ')', '+', '*', ';', ',', ' ', '\t', '\n', '\r']) && !mask.contains("://")
 }
@@ -152,55 +168,30 @@ fn numbers(values: &[String]) -> String {
 }
 /// Exact fixed conflict validation, separate from runtime best-match selection.
 pub fn validate_inbound_conflicts(trunks: &[pb::SipInboundTrunkInfo]) -> Result<(), String> {
-    let mut buckets: HashMap<String, HashMap<String, &pb::SipInboundTrunkInfo>> = HashMap::new();
+    let mut index = ConflictIndex::new();
     for trunk in trunks {
-        let called: Vec<String> = if trunk.numbers.is_empty() {
-            vec![String::new()]
-        } else {
-            trunk.numbers.iter().map(|n| normalize_number(n)).collect()
+        // Go deduplicates both number lists and permits the same trunk ID
+        // during replacement. The first original spelling appears in errors.
+        let Some(([_, caller], other)) = index.insert(
+            trunk,
+            "",
+            [&trunk.numbers, &trunk.allowed_numbers],
+            |_, raw| normalized(raw),
+            |other| other.sip_trunk_id != trunk.sip_trunk_id,
+        ) else {
+            continue;
         };
-        let mut seen = HashSet::new();
-        for called in called {
-            if !seen.insert(called.clone()) {
-                continue;
-            }
-            let bucket = buckets.entry(called).or_default();
-            if trunk.allowed_numbers.is_empty() {
-                if let Some(other) = bucket
-                    .get("")
-                    .filter(|other| other.sip_trunk_id != trunk.sip_trunk_id)
-                {
-                    return Err(format!(
-                        "Conflicting inbound SIP Trunks: {} and {}, using the same number(s) {} without AllowedNumbers set",
-                        quote(id(&trunk.sip_trunk_id)),
-                        quote(id(&other.sip_trunk_id)),
-                        numbers(&trunk.numbers)
-                    ));
-                }
-                bucket.insert(String::new(), trunk);
-            } else {
-                let mut seen = HashSet::new();
-                for n in &trunk.allowed_numbers {
-                    let normalized = normalize_number(n);
-                    if !seen.insert(normalized.clone()) {
-                        continue;
-                    }
-                    if let Some(other) = bucket
-                        .get(&normalized)
-                        .filter(|other| other.sip_trunk_id != trunk.sip_trunk_id)
-                    {
-                        return Err(format!(
-                            "Conflicting inbound SIP Trunks: {} and {}, using the same number(s) {} and AllowedNumber {}",
-                            quote(id(&trunk.sip_trunk_id)),
-                            quote(id(&other.sip_trunk_id)),
-                            numbers(&trunk.numbers),
-                            quote(n)
-                        ));
-                    }
-                    bucket.insert(normalized, trunk);
-                }
-            }
-        }
+        let qualifier = match trunk.allowed_numbers.get(caller) {
+            None => "without AllowedNumbers set".to_owned(),
+            Some(value) => format!("and AllowedNumber {}", quote(value)),
+        };
+        return Err(format!(
+            "Conflicting inbound SIP Trunks: {} and {}, using the same number(s) {} {}",
+            quote(id(&trunk.sip_trunk_id)),
+            quote(id(&other.sip_trunk_id)),
+            numbers(&trunk.numbers),
+            qualifier,
+        ));
     }
     Ok(())
 }
@@ -238,39 +229,77 @@ pub fn validate_dispatch_conflicts(rules: &[pb::SipDispatchRuleInfo]) -> Result<
 pub(crate) fn validate_dispatch_refs<'a>(
     rules: impl IntoIterator<Item = &'a pb::SipDispatchRuleInfo>,
 ) -> Result<(), String> {
-    // The Go validator visits (trunk, caller, callee) in that order.
-    // Store independent axes so a large rule never needs a Cartesian product.
-    type Axis = HashMap<usize, usize>;
-    let mut values = HashMap::<std::borrow::Cow<'a, str>, usize>::new();
-    let mut postings: [HashMap<(&str, usize), Vec<usize>>; 3] = Default::default();
-    let mut previous: Vec<(&pb::SipDispatchRuleInfo, [Axis; 3])> = Vec::new();
+    let mut index = ConflictIndex::new();
     for rule in rules {
         let (pin, _) = rule_pin_room(rule)?;
-        let mut first: Option<([usize; 3], &pb::SipDispatchRuleInfo)> = None;
-        let fields = [&rule.trunk_ids, &rule.inbound_numbers, &rule.numbers];
-        let axes: [Axis; 3] = std::array::from_fn(|axis| {
+        if let Some((_, other)) = index.insert(
+            rule,
+            pin,
+            [&rule.trunk_ids, &rule.inbound_numbers, &rule.numbers],
+            |axis, raw| {
+                if axis == 0 {
+                    raw.into()
+                } else {
+                    normalized(raw)
+                }
+            },
+            |_| true,
+        ) {
+            return Err(format!(
+                "Dispatch rule for the same trunk, inbound number, number, and PIN combination already exists in dispatch rule {} {}",
+                quote(id(&other.sip_dispatch_rule_id)),
+                quote(name(&other.name))
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Keep each field independently. Comparing first positions lexicographically
+// reproduces the nested Go loops without allocating every combination.
+type Axis = HashMap<usize, usize>;
+struct ConflictIndex<'a, T, const N: usize> {
+    values: HashMap<std::borrow::Cow<'a, str>, usize>,
+    postings: [HashMap<(&'a str, usize), Vec<usize>>; N],
+    previous: Vec<(&'a T, [Axis; N])>,
+}
+impl<'a, T, const N: usize> ConflictIndex<'a, T, N> {
+    fn new() -> Self {
+        Self {
+            values: HashMap::new(),
+            postings: std::array::from_fn(|_| HashMap::new()),
+            previous: Vec::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        rule: &'a T,
+        pin: &'a str,
+        fields: [&'a [String]; N],
+        encode: impl Fn(usize, &'a str) -> std::borrow::Cow<'a, str>,
+        conflicts: impl Fn(&T) -> bool,
+    ) -> Option<([usize; N], &'a T)> {
+        let mut first: Option<([usize; N], &'a T)> = None;
+        let axes: [Axis; N] = std::array::from_fn(|axis| {
             let mut positions = Axis::new();
             if fields[axis].is_empty() {
                 positions.insert(0, 0);
             }
             for (position, raw) in fields[axis].iter().enumerate() {
-                let key = if axis == 0 {
-                    raw.as_str().into()
-                } else {
-                    normalized(raw)
-                };
-                let next = values.len() + 1;
+                let key = encode(axis, raw);
+                let next = self.values.len() + 1;
                 let key = if key.is_empty() {
                     0
                 } else {
-                    *values.entry(key).or_insert(next)
+                    *self.values.entry(key).or_insert(next)
                 };
                 if let std::collections::hash_map::Entry::Vacant(entry) = positions.entry(key) {
                     entry.insert(position);
-                } else {
+                } else if conflicts(rule) {
                     // A repeated value collides with this rule at the first
                     // combination using its second occurrence.
-                    let mut at = [0; 3];
+                    let mut at = [0; N];
                     at[axis] = position;
                     if first.is_none_or(|(best, _)| at < best) {
                         first = Some((at, rule));
@@ -281,26 +310,29 @@ pub(crate) fn validate_dispatch_refs<'a>(
         });
 
         // Start with the least common axis for this PIN. A previous rule
-        // conflicts iff it intersects the current rule on all three axes.
-        let rarest = (0..3)
+        // conflicts iff it intersects the current rule on every axis.
+        let rarest = (0..N)
             .min_by_key(|&axis| {
                 axes[axis]
                     .keys()
-                    .filter_map(|key| postings[axis].get(&(pin, *key)))
+                    .filter_map(|key| self.postings[axis].get(&(pin, *key)))
                     .map(Vec::len)
                     .sum::<usize>()
             })
             .unwrap();
         let mut visited = HashSet::new();
-        for &index in axes[rarest]
+        'candidate: for &index in axes[rarest]
             .keys()
-            .filter_map(|key| postings[rarest].get(&(pin, *key)))
+            .filter_map(|key| self.postings[rarest].get(&(pin, *key)))
             .flatten()
         {
             if !visited.insert(index) {
                 continue;
             }
-            let (other, prior) = &previous[index];
+            let (other, prior) = &self.previous[index];
+            if !conflicts(other) {
+                continue;
+            }
             let overlap = |axis: usize| {
                 let current = &axes[axis];
                 let old = &prior[axis];
@@ -313,28 +345,29 @@ pub(crate) fn validate_dispatch_refs<'a>(
                         .min()
                 }
             };
-            if let (Some(t), Some(a), Some(b)) = (overlap(0), overlap(1), overlap(2))
-                && first.is_none_or(|(best, _)| [t, a, b] < best)
-            {
-                first = Some(([t, a, b], *other));
+            let mut at = [0; N];
+            for (axis, pos) in at.iter_mut().enumerate() {
+                let Some(i) = overlap(axis) else {
+                    continue 'candidate;
+                };
+                *pos = i;
+            }
+            if first.is_none_or(|(best, _)| at < best) {
+                first = Some((at, *other));
             }
         }
-        if let Some((_, other)) = first {
-            return Err(format!(
-                "Dispatch rule for the same trunk, inbound number, number, and PIN combination already exists in dispatch rule {} {}",
-                quote(id(&other.sip_dispatch_rule_id)),
-                quote(name(&other.name))
-            ));
+        if first.is_some() {
+            return first;
         }
         for (axis, positions) in axes.iter().enumerate() {
             for &key in positions.keys() {
-                postings[axis]
+                self.postings[axis]
                     .entry((pin, key))
                     .or_default()
-                    .push(previous.len());
+                    .push(self.previous.len());
             }
         }
-        previous.push((rule, axes));
+        self.previous.push((rule, axes));
+        None
     }
-    Ok(())
 }

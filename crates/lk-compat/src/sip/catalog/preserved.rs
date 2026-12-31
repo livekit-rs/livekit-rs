@@ -153,9 +153,10 @@ impl SipCatalog {
                 .iter()
                 .map(|v| legacy_as_inbound(v).map(Stored::typed)),
         );
+        let matches = inbound_matcher(req);
         values.retain(|v| {
             v.as_ref()
-                .is_none_or(|v| inbound_filter(req, v) && after(p, &v.sip_trunk_id))
+                .is_none_or(|v| matches(v) && after(p, &v.sip_trunk_id))
         });
         go_sort::sort_by(&mut values, |a, b| {
             optional_trunk_id(a.as_ref().map(|v| v.sip_trunk_id.as_str())).cmp(optional_trunk_id(

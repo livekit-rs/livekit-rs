@@ -830,3 +830,26 @@ fn large_dispatch_rules_preserve_first_conflict_without_expanding_combinations()
             .contains("\"all\"")
     );
 }
+
+#[test]
+fn inbound_conflicts_follow_called_then_caller_order_without_expanding_all_pairs() {
+    let mut bulk = inbound("bulk");
+    bulk.numbers = (0..10000).map(|i| i.to_string()).collect();
+    bulk.allowed_numbers = bulk.numbers.clone();
+    bulk.allowed_numbers.push("+9-99".into());
+    validate_inbound_conflicts(&[bulk.clone(), bulk]).unwrap();
+
+    let mut a = inbound("first");
+    a.allowed_numbers = vec!["1".into()];
+    let mut b = inbound("second");
+    b.numbers = vec!["456".into()];
+    b.allowed_numbers = vec!["2".into()];
+    let mut c = inbound("new");
+    c.numbers = vec!["4-56".into(), "123".into()];
+    c.allowed_numbers = vec!["1".into(), "(2)".into(), "+2".into()];
+    let error = validate_inbound_conflicts(&[a, b, c]).unwrap_err();
+    assert_eq!(
+        error,
+        r#"Conflicting inbound SIP Trunks: "new" and "second", using the same number(s) ["4-56" "123"] and AllowedNumber "(2)""#
+    );
+}

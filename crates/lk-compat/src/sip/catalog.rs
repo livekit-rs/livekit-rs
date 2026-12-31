@@ -360,9 +360,10 @@ impl SipCatalog {
                 .iter()
                 .map(legacy_as_inbound),
         );
+        let matches = inbound_matcher(req);
         values.retain(|v| {
             v.as_ref()
-                .is_none_or(|v| inbound_filter(req, v) && after(page, &v.sip_trunk_id))
+                .is_none_or(|v| matches(v) && after(page, &v.sip_trunk_id))
         });
         go_sort::sort_by(&mut values, |a, b| {
             optional_trunk_id(a.as_ref().map(|v| v.sip_trunk_id.as_str())).cmp(optional_trunk_id(
@@ -516,16 +517,13 @@ pub fn outbound_as_legacy(v: &SipOutboundTrunkInfo) -> SipTrunkInfo {
     }
 }
 
+use super::domain::inbound_matcher;
 pub use super::domain::normalize_number;
 
 pub fn inbound_filter(req: &ListSipInboundTrunkRequest, v: &SipInboundTrunkInfo) -> bool {
-    (req.trunk_ids.is_empty() || req.trunk_ids.contains(&v.sip_trunk_id))
-        && (req.numbers.is_empty()
-            || v.numbers.is_empty()
-            || v.numbers
-                .iter()
-                .any(|n| super::domain::match_numbers(n, &req.numbers)))
+    inbound_matcher(req)(v)
 }
+
 pub fn outbound_filter(req: &ListSipOutboundTrunkRequest, v: &SipOutboundTrunkInfo) -> bool {
     (req.trunk_ids.is_empty() || req.trunk_ids.contains(&v.sip_trunk_id))
         && (req.numbers.is_empty()
