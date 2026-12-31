@@ -582,12 +582,19 @@ impl UpTrack {
         }
     }
 
-    fn reset_cost_measurements(&mut self, now: Instant) {
-        self.dd_bitrate_aggregated = false;
-        self.ordinary_av1_base = false;
+    fn reset_receiver_measurements(&mut self, now: Instant) {
         self.max_seen_temporal = None;
         self.svc_published = None;
         self.temporal_sample_at = now;
+        self.reset_cost_measurements(now);
+    }
+
+    // StreamTrackerManager.RemoveAllTrackers drops live prices, but its
+    // one-second reporter and published spatial and temporal ceilings survive.
+    // Recovery ranking uses those ceilings even before new reports arrive.
+    fn reset_cost_measurements(&mut self, now: Instant) {
+        self.dd_bitrate_aggregated = false;
+        self.ordinary_av1_base = false;
         self.update_layer_quality(now);
         self.reset_bitrate_epoch(now);
     }
@@ -699,7 +706,11 @@ impl UpTrack {
             }
             self.media_sizes = Default::default();
             self.red_chain = Default::default();
-            self.reset_cost_measurements(now);
+            if new_receiver {
+                self.reset_receiver_measurements(now);
+            } else {
+                self.reset_cost_measurements(now);
+            }
         }
     }
 
@@ -743,7 +754,7 @@ impl UpTrack {
         if self.mime != mime {
             self.publisher_reports = [None; 3];
             self.seeders = Default::default();
-            self.reset_cost_measurements(now);
+            self.reset_receiver_measurements(now);
             self.mime = mime.to_string();
             self.media_sizes = Default::default();
             self.reset_video_source();
@@ -3116,7 +3127,7 @@ pub(crate) mod svc_tests {
     }
 
     #[test]
-    fn svc_published_ceiling_survives_pause_until_source_reset() {
+    fn svc_published_ceiling_survives_tracker_reset_until_receiver_replacement() {
         let now = Instant::now();
         let mut up = track(now);
         up.svc = true;
@@ -3125,6 +3136,8 @@ pub(crate) mod svc_tests {
         up.observe_frame(0, None, now);
         assert_eq!(up.svc_published, Some(2));
         up.reset_cost_measurements(now);
+        assert_eq!(up.svc_published, Some(2));
+        up.renegotiate_receiver(Vec::new(), true, now);
         assert_eq!(up.svc_published, None);
     }
 
@@ -3144,7 +3157,7 @@ pub(crate) mod svc_tests {
     }
 
     #[test]
-    fn temporal_ceiling_survives_quiet_windows_until_the_source_changes() {
+    fn temporal_ceiling_survives_quiet_windows_and_restart_until_receiver_replacement() {
         let now = Instant::now();
         let mut up = track(now);
         for temporal in 0..=2 {
@@ -3158,8 +3171,27 @@ pub(crate) mod svc_tests {
         up.roll_bitrate_window(later + Duration::from_secs(1));
         assert_eq!(up.bitrate_observation().bitrates[0], [8000, 0, 0, 0]);
         assert_eq!(up.max_seen_temporal, Some(2));
-        up.reset_cost_measurements(later + Duration::from_secs(2));
+        let restart = later + Duration::from_millis(1250);
+        let audio = AudioLevelParams {
+            active_level: 35,
+            min_percentile: 40,
+            update_interval: Duration::from_millis(500),
+            smooth_intervals: 2,
+        };
+        up.bitrate_intervals = Some([Some(Duration::from_millis(250)); 3]);
+        up.advance_bitrate_reports(later + Duration::from_secs(1));
+        let next = Some(now + Duration::from_secs(3));
+        up.detected_source_restart(None, &audio, restart);
+        assert_eq!(up.max_seen_temporal, Some(2));
+        assert_eq!(up.next_temporal_sample(), next);
+        assert_eq!(up.bitrate_observation().bitrates, [[0; 4]; 3]);
+        let rids = vec!["q".into(), "f".into()];
+        up.renegotiate_receiver(rids.clone(), false, restart);
+        assert_eq!(up.max_seen_temporal, Some(2));
+        assert_eq!(up.next_temporal_sample(), next);
+        up.renegotiate_receiver(rids, true, restart);
         assert_eq!(up.max_seen_temporal, None);
+        assert_eq!(up.temporal_sample_at, restart);
     }
 
     #[test]
