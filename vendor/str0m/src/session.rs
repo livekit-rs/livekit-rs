@@ -1866,6 +1866,15 @@ impl Session {
             }
             (receipt, data)
         } else if is_red && !self.rtp_mode {
+            // Go admits a carrier to the publisher bucket before RedPrimaryReceiver
+            // sees it. Preserve wire reception, but do not consume recovery slots
+            // or advance the primary timestamp with an undeliverable packet.
+            if publisher_nack && logical_rtp_bytes > MAX_BUFFERED_RTP_BYTES {
+                if self.livekit_red_recovery && receipt_outer.is_new_packet {
+                    stream.reject_red_carrier(seq_no);
+                }
+                return;
+            }
             // Frame mode: RED rides the main SSRC/seq. Decode to the primary (Opus) payload
             // and rewrite the header PT; drop the packet if the RED structure is malformed.
             // Like Go, count an authenticated carrier in the recovery window

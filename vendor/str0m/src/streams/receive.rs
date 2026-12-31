@@ -101,6 +101,8 @@ pub struct StreamRx {
     /// sequence number. Bounded by `RED_RECENT_PACKETS`.
     red_recent: VecDeque<(SeqNo, u64)>,
     highest_red_seq: Option<SeqNo>,
+    // Received on the wire but absent from the RED depacketizer's eight slots.
+    rejected_red: Vec<SeqNo>,
     red_primary_highest: (u64, u64),
 
     /// Last observed media time in an RTP packet.
@@ -848,6 +850,7 @@ impl StreamRx {
         }
         self.red_recent.clear();
         self.highest_red_seq = None;
+        self.rejected_red.clear();
         self.red_primary_highest = (0, 0);
         self.pending_request_keyframe = None;
         self.pending_request_remb = None;
@@ -925,6 +928,7 @@ impl StreamRx {
             previous_repair: None,
             red_recent: VecDeque::new(),
             highest_red_seq: None,
+            rejected_red: Vec::new(),
             red_primary_highest: (0, 0),
             last_time: None,
             pending_request_keyframe: None,
@@ -1314,9 +1318,18 @@ impl StreamRx {
         8u64.saturating_sub(*highest - *carrier).min(2) as usize
     }
 
+    pub(crate) fn reject_red_carrier(&mut self, seq: SeqNo) {
+        // Only the eight most recent sequence positions can be recovered.
+        let high = self.rejected_red.iter().copied().max().unwrap_or(seq).max(seq);
+        self.rejected_red.retain(|old| *high - **old < 8);
+        if *high - *seq < 8 && !self.rejected_red.contains(&seq) {
+            self.rejected_red.push(seq);
+        }
+    }
+
     pub(crate) fn red_missing_at(&self, carrier: SeqNo, distance: usize) -> Option<SeqNo> {
         let seq = SeqNo::from((*carrier).checked_sub(distance as u64)?);
-        self.register.as_ref()?.accepts(seq).then_some(seq)
+        (self.register.as_ref()?.accepts(seq) || self.rejected_red.contains(&seq)).then_some(seq)
     }
 
     /// Work out which (still missing) sequence number a RED redundant block belongs to.
@@ -1410,6 +1423,7 @@ impl StreamRx {
     /// not counted as received (reception reports still show the loss), but it must neither be
     /// NACKed nor recovered again.
     pub(crate) fn mark_red_recovered(&mut self, seq_no: SeqNo, time: u64) {
+        self.rejected_red.retain(|&seq| seq != seq_no);
         if let Some(register) = &mut self.register {
             register.mark_recovered(seq_no);
             if let Some(queue) = &mut self.publisher_nack {
@@ -1637,6 +1651,7 @@ impl StreamRx {
         self.reset_media_events();
         self.red_recent.clear();
         self.highest_red_seq = None;
+        self.rejected_red.clear();
         self.red_primary_highest = (0, 0);
         self.pending_request_keyframe = None;
         self.pending_request_remb = None;
@@ -2112,6 +2127,7 @@ impl StreamRx {
         }
         self.red_recent.clear();
         self.highest_red_seq = None;
+        self.rejected_red.clear();
         self.red_primary_highest = (0, 0);
         self.reset_roc = Some(roc);
     }

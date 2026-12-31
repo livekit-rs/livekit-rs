@@ -875,3 +875,32 @@ fn livekit_red_primary_order_uses_arrival_before_jitter_reordering() {
         .collect();
     assert_eq!(primary, [100, 101, 102, 103, 104]);
 }
+
+#[test]
+fn livekit_oversized_red_does_not_consume_a_later_recovery() {
+    let mut t = raw::connect(None);
+    t.r.rtc.enable_publisher_nack_timing();
+    t.r.rtc.set_livekit_red_recovery(true);
+    let pt = *t.opus_pt;
+    let red = pt | 0x80;
+    // Packet 101 is missing. Both carriers contain it, but only 103 fits
+    // in the publisher bucket. Both missing frames must come from 103.
+    let mut oversized = vec![red, 15, 0, 1, pt, 201, 102];
+    oversized.resize(1490, 0);
+    for (sn, body) in [
+        (100u32, vec![pt, 100]),
+        (102, oversized),
+        (103, vec![red, 30, 0, 1, red, 15, 0, 1, pt, 101, 102, 103]),
+        (104, vec![pt, 104]),
+    ] {
+        let pkt = str0m::rtp::RtpWrite::new(t.red_pt, u64::from(sn).into(), sn * 960, t.l.start, body);
+        t.l.direct_api().stream_tx(&t.ssrc).unwrap().write_rtp(pkt);
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let settle = t.l.duration() + Duration::from_secs(1);
+    while t.l.duration() < settle {
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let frames: Vec<_> = t.media().into_iter().map(|m| m.data[0]).collect();
+    assert_eq!(frames, [100, 101, 102, 103, 104]);
+}
