@@ -887,6 +887,22 @@ impl Forwarder {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn assert_wire_descriptor(first: &[u8], actual: &[u8], original: &[u8]) {
+    if actual == original {
+        return;
+    }
+    // Older Go writers missed cheaper same-layer templates. Only accept a
+    // shorter encoding if it reconstructs exactly the same dependencies.
+    assert!(actual.len() < original.len(), "{actual:x?} vs {original:x?}");
+    let structure = descriptor::parse(first, None).unwrap().attached.unwrap();
+    let decode = |bytes: &[u8]| {
+        let d = descriptor::parse(bytes, Some(&structure)).unwrap();
+        (d.first, d.last, d.frame, d.dependency, d.attached, d.active)
+    };
+    assert_eq!(decode(actual), decode(original));
+}
+
 /// Test-owned original-wire three independent S decode targets. This is not
 /// used by production packetization; production always parses actual peer DD.
 #[cfg(test)]

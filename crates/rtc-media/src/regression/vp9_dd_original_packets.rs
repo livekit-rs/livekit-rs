@@ -513,6 +513,7 @@ fn vp9_dd_original_packets_case(
     };
     let selected = [true, false, false, true, true, true, true, true, false];
     let mut wire_receipts = Vec::new();
+    let mut descriptors = Vec::new();
     let mut wire_padding = Vec::new();
     for tick in 0..4800u64 {
         let now = negotiated + Duration::from_millis(tick);
@@ -722,6 +723,7 @@ fn vp9_dd_original_packets_case(
                             if packet.header.marker { 0x40 } else { 0x80 },
                             "actual first and final flags remain per fragment"
                         );
+                        descriptors.push(raw.0.clone());
                         wire_receipts.push((frame, *packet.seq_no, packet.header.marker));
                         frames.push(packet.payload.to_vec());
                     }
@@ -805,6 +807,11 @@ fn vp9_dd_original_packets_case(
         );
         for (i, row) in rows.iter().enumerate() {
             let (frame, sequence, marker) = wire_receipts[i];
+            let original = row["dd_hex"].as_str().unwrap();
+            let bytes: Vec<_> = (0..original.len()).step_by(2)
+                .map(|n| u8::from_str_radix(&original[n..n + 2], 16).unwrap())
+                .collect();
+            crate::av1::assert_wire_descriptor(&descriptors[0], &descriptors[i], &bytes);
             assert_eq!(row["frame"].as_u64(), Some(u64::from(frame)));
             assert_eq!(row["sequence"].as_u64(), Some(sequence));
             assert_eq!(row["part"].as_u64(), Some((i % 2) as u64));

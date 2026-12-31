@@ -16,7 +16,6 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/pion/interceptor"
-	"github.com/pion/transport/v4/vnet"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 	"testing"
@@ -65,7 +64,11 @@ func newSourceVp9DownTrack(t *testing.T, target int32) *downTrackHarness {
 	p := pacer.NewPassThrough(logger.GetLogger(), newNullBWE())
 	t.Cleanup(p.Stop)
 	codec := webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP9, ClockRate: 90000, SDPFmtpLine: "", RTCPFeedback: vnettest.VideoRTCPFeedback()}, PayloadType: 98}
-	pc := func(net *vnet.Net) *webrtc.PeerConnection {
+	pc := func(offer bool) *webrtc.PeerConnection {
+		net := h.AnswerNet
+		if offer {
+			net = h.OfferNet
+		}
 		me := &webrtc.MediaEngine{}
 		require.NoError(t, me.RegisterCodec(codec, webrtc.RTPCodecTypeVideo))
 		require.NoError(t, me.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: dd.ExtensionURI}, webrtc.RTPCodecTypeVideo))
@@ -77,7 +80,7 @@ func newSourceVp9DownTrack(t *testing.T, target int32) *downTrackHarness {
 		t.Cleanup(func() { _ = conn.Close() })
 		return conn
 	}
-	sender, sub := pc(h.OfferNet), pc(h.AnswerNet)
+	sender, sub := pc(true), pc(false)
 	capture := captureTrack(sub)
 	receiver := newFakeTrackReceiver(codec)
 	receiver.VideoLayerModeReturns(livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM)
@@ -90,7 +93,16 @@ func newSourceVp9DownTrack(t *testing.T, target int32) *downTrackHarness {
 	vnettest.SignalPair(t, sender, sub)
 	dt.SetConnected()
 	require.Eventually(t, dt.IsWritableForTest, 10*time.Second, 20*time.Millisecond)
-	dt.ForceForwardLayerForTest(buffer.VideoLayer{Spatial: target, Temporal: 0})
+	// Acquire the current layer on the first packet, as a real subscriber does.
+	dt.SetMaxSpatialLayer(target)
+	dt.SetMaxTemporalLayer(0)
+	var rates Bitrates
+	rates[target][0] = 300_000
+	receiver.GetLayeredBitrateReturns([]int32{target}, rates)
+	dt.UpTrackMaxPublishedLayerChange(target)
+	dt.UpTrackMaxTemporalLayerSeenChange(0)
+	allocation := dt.AllocateOptimal(false, false)
+	require.Equal(t, buffer.VideoLayer{Spatial: target, Temporal: 0}, allocation.TargetLayer)
 	return &downTrackHarness{dt: dt, receiver: receiver, pacer: p, capture: capture, sender: sender, sub: sub}
 }
 

@@ -108,7 +108,7 @@ func TestOriginalVp9FragmentsUnknownDependencyLateRepairAndDroppedSlotActualSrtp
 							require.Equal(t, frame, decoded.FrameNumber)
 							require.Equal(t, part == 0, decoded.FirstPacketInFrame)
 							require.Equal(t, part == 1, decoded.LastPacketInFrame)
-							raw, err := json.Marshal(map[string]interface{}{"dropped_slot": dropSlot, "frame": frame, "part": part, "sequence": packet.SequenceNumber, "payload": packet.Payload, "payload_hex": fmt.Sprintf("%x", packet.Payload), "marker": packet.Marker, "input_marker": ep.Packet.Marker, "frame_diffs": decoded.FrameDependencies.FrameDiffs, "dd_len": len(packet.GetExtension(uint8(extID))), "input_attached": descriptor.AttachedStructure != nil, "output_attached": decoded.AttachedStructure != nil, "active_present": decoded.ActiveDecodeTargetsBitmask != nil})
+							raw, err := json.Marshal(map[string]interface{}{"dropped_slot": dropSlot, "frame": frame, "part": part, "sequence": packet.SequenceNumber, "payload": packet.Payload, "payload_hex": fmt.Sprintf("%x", packet.Payload), "marker": packet.Marker, "input_marker": ep.Packet.Marker, "frame_diffs": decoded.FrameDependencies.FrameDiffs, "dd_hex": fmt.Sprintf("%x", packet.GetExtension(uint8(extID))), "dd_len": len(packet.GetExtension(uint8(extID))), "input_attached": descriptor.AttachedStructure != nil, "output_attached": decoded.AttachedStructure != nil, "active_present": decoded.ActiveDecodeTargetsBitmask != nil})
 							require.NoError(t, err)
 							fmt.Println("SOURCE_VP9_ORIGINAL_PACKET " + string(raw))
 							mediaRows++
