@@ -244,6 +244,7 @@ impl Room {
                 return;
             }
         }
+        let mut sync_retry_start = None;
         if let Some(sub) = self
             .participants
             .get_mut(sid)
@@ -253,8 +254,16 @@ impl Room {
             && !sub.requested
             && !sub.attempt_reported
         {
-            // Go subscribeSynchronous goes straight to addSubscriber.
             if !synchronous {
+                // subscribeSynchronous bypasses recordAttempt. A successful first
+                // worker retry keeps setDesired's bind clock. If it fails, the
+                // next retry uses the worker's first lookup time instead.
+                if sub.synchronous_setup
+                    && !sub.outcome_recorded
+                    && sub.reported_allowed == Some(true)
+                {
+                    sync_retry_start = sub.desired_since;
+                }
                 // Go restarts both clocks when reconciliation admits a new
                 // attempt after an outcome, excluding the old teardown wait.
                 if sub.outcome_recorded {
@@ -272,7 +281,7 @@ impl Room {
             if !synchronous {
                 sub.desired_since = Some(now);
             }
-            sub.attempt_reported = true;
+            sub.attempt_reported = !synchronous;
             sub.outcome_recorded = false;
             sub.retry_after_user_error = false;
         }
@@ -390,24 +399,25 @@ impl Room {
                 adaptive_stream: p.adaptive_stream,
             }
         };
-        if let Some(p) = self.participants.get_mut(sid)
-            && let Some(sub) = p.subscriptions.get_mut(track_sid)
-        {
-            // Reserve before media setup, even when it fails. Only a new
-            // downtrack emits SubscriptionPrepared and records the sample.
-            sub.pace_delays = if track.kind == TrackKind::Video && !synchronous {
-                self.subscribe_pacer.as_ref().map(|pacer| pacer.take(now))
-            } else {
-                None
-            };
-            sub.synchronous_setup = synchronous;
-            sub.requested = true;
-            sub.desired_since.get_or_insert(now);
-        }
+        let Some(sub) = self.participants.get_mut(sid)
+            .and_then(|p| p.subscriptions.get_mut(track_sid))
+        else {
+            return;
+        };
+        // Reserve before media setup, even when it fails. Only a new
+        // downtrack emits SubscriptionPrepared and records the sample.
+        sub.pace_delays = if track.kind == TrackKind::Video && !synchronous {
+            self.subscribe_pacer.as_ref().map(|pacer| pacer.take(now))
+        } else {
+            None
+        };
+        sub.synchronous_setup = synchronous;
+        sub.requested = true;
+        let started = *sub.desired_since.get_or_insert(now);
         self.subscription_monitors
             .entry((sid.clone(), track_sid.clone()))
             .or_insert(error_supervision::SubscriptionMonitor {
-                started: now,
+                started: sync_retry_start.unwrap_or(started),
                 failed: None,
                 notified_at: None,
             });
@@ -1057,6 +1067,11 @@ impl Room {
                 .remove(&(subscriber.clone(), track_sid.clone()));
             sub.requested = false;
             sub.pace_delays = None;
+            // The synchronous caller returns ErrNoReceiver directly. Only
+            // the background resolver records timeouts and terminal failures.
+            if sub.synchronous_setup {
+                return;
+            }
             let start = sub.desired_since;
             // The media worker looks up an upstream receiver, not the room
             // publication. Only a missing publication starts terminal cleanup.

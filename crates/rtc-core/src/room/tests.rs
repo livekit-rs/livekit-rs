@@ -3883,11 +3883,16 @@ fn one_shot_receiver_retry_observes_unpublish() {
     room.subscribe(&sid, &track, now);
     let initial = &room.participants[&sid].subscriptions[&track];
     assert!(!initial.observing_source && initial.pace_delays.is_none());
+    room.take_effects();
     room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, now);
     let retry = now + Duration::from_secs(3);
     room.reconcile_missing_subscriptions(retry);
     let pending = &room.participants[&sid].subscriptions[&track];
     assert!(pending.requested && pending.observing_source && pending.pace_delays.is_some());
+    assert_eq!(room.take_effects().iter().filter(|e| matches!(e,
+        Effect::Subscription(event) if event.track_sid == track &&
+            matches!(event.change, crate::events::SubscriptionChange::Requested)
+    )).count(), 1);
     room.unpublish_track(&owner.sid, &track, true, TrackClose::Announce, retry);
     room.reconcile_missing_subscriptions(now + Duration::from_secs(6));
     assert!(!room.participants[&sid].subscriptions.contains_key(&track));
@@ -3909,7 +3914,8 @@ fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers
         join.capabilities.one_shot = one_shot;
         let sid = room.join(join, now).unwrap().sid;
         room.subscribe(&sid, &track, now);
-        let attempts = room.lifecycle_counters().track_subscribe_attempts;
+        // A failed synchronous setup enters the regular worker with zero attempts.
+        let attempts = room.lifecycle_counters().track_subscribe_attempts + u64::from(one_shot);
         for seconds in [0, 60, 63] {
             let at = now + Duration::from_secs(seconds);
             room.take_effects();
@@ -3937,6 +3943,39 @@ fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers
         room.subscription_bound(&sid, &track, now + Duration::from_secs(67));
         assert!(room.participants[&sid].subscriptions[&track].bound);
         assert_eq!(room.lifecycle_counters().track_subscribe_attempts, attempts + 1);
+    }
+}
+
+#[test]
+fn one_shot_receiver_retry_only_restarts_bind_clock_on_async_failure() {
+    for fails_again in [false, true] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        join.capabilities.one_shot = true;
+        let sid = room.join(join, now).unwrap().sid;
+        room.subscribe(&sid, &track, now);
+        room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, now);
+        let retry = now + Duration::from_secs(3);
+        room.reconcile_missing_subscriptions(retry);
+        let prepared = if fails_again {
+            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, retry);
+            let next = retry + Duration::from_secs(3);
+            room.reconcile_missing_subscriptions(next);
+            next
+        } else {
+            retry
+        };
+        room.handle_media_event(MediaEvent::SubscriptionPrepared {
+            subscriber: sid.clone(),
+            track_sid: track.clone(),
+        }, prepared);
+        let monitor = &room.subscription_monitors[&(sid.clone(), track.clone())];
+        assert_eq!(monitor.started, if fails_again { retry } else { now });
+        assert_eq!(room.participants[&sid].subscriptions[&track].subscribe_at, Some(now));
     }
 }
 
