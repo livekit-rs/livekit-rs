@@ -36,7 +36,7 @@ pub(crate) fn feedback_video_usage(
 ) -> u64 {
     let tid = t.id();
     downs.iter()
-        .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated && d.close_deadline.is_none())
+        .filter(|(_, d)| d.allocator_transport() == Some(tid))
         .map(|(_, d)| {
             let grant = d.last_grant;
             let Some(up) = ups.get(d.up).filter(|_| grant.valid()) else {
@@ -801,9 +801,7 @@ impl MediaEngine {
         if !t.allocates_subscriptions() {
             return;
         }
-        let video = |d: &DownTrack| {
-            d.transport == Some(tid) && d.negotiated && !d.codec_failed && d.is_video()
-        };
+        let video = |d: &DownTrack| d.allocator_transport() == Some(tid);
         if bound.is_empty() {
             // ICE connected after SDP. All negotiated tracks become writable.
             if self.downs.iter().any(|(_, d)| video(d)) {
@@ -3108,7 +3106,7 @@ impl MediaEngine {
         }
         let video: Vec<usize> = downs
             .iter()
-            .filter(|(_, d)| d.transport == Some(tid) && d.is_video() && d.negotiated && d.close_deadline.is_none())
+            .filter(|(_, d)| d.allocator_transport() == Some(tid))
             .map(|(i, _)| i)
             .collect();
         let audio_count = downs

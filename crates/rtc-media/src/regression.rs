@@ -6338,6 +6338,25 @@ fn bitrate_feedback_reprices_the_live_target_between_allocations() {
 }
 
 #[test]
+fn failed_video_codec_releases_feedback_usage_and_allocator_budget() {
+    let now = Instant::now();
+    let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);
+    e.allocate_transport(tid, now);
+    let d = e.downs.get_mut(di).unwrap();
+    assert!(d.negotiated);
+    d.last_requested_bps = 900_000;
+    // A payload mismatch can fail a bound subscription before teardown.
+    d.codec_failed = true;
+    let t = e.transports.get_mut(&tid).unwrap();
+    assert_eq!(crate::forward::feedback_video_usage(t, &e.downs, &e.ups, now), 0);
+    e.allocate_transport(tid, now);
+    let t = &e.transports[&tid];
+    assert_eq!(t.allocated_bps, 0);
+    assert_eq!(t.paused_video_tracks, 0);
+    assert!(!t.allocator_deficient);
+}
+
+#[test]
 fn allocation_refresh_keeps_measured_target_on_bitrate_availability_change() {
     check_temporal_deficit(true);
 }
