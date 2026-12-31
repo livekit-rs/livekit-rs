@@ -741,6 +741,7 @@ impl DepacketizingBuffer {
             _ => false,
         };
         let mut h26x_parts = preserve.then(|| Vec::with_capacity(stop - start + 1));
+        let mut vp9_keys = 0u8;
         let mut vp9_parts = (start != stop && matches!(self.depack, CodecDepacketizer::Vp9(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
         for entry in self.queue.range_mut(start..=stop) {
@@ -820,6 +821,9 @@ impl DepacketizingBuffer {
             }
             if let CodecDepacketizer::Vp9(vp9) = &self.depack {
                 if vp9.l {
+                    if vp9.b && super::vp9::detect_vp9_keyframe_bitstream(&data[offset..]) {
+                        vp9_keys |= 1 << vp9.sid;
+                    }
                     if let Some(parts) = &mut vp9_parts {
                         parts.push(crate::media::Vp9Fragment {
                             spatial: vp9.sid,
@@ -871,6 +875,9 @@ impl DepacketizingBuffer {
                 }
             }
             meta.push(packet_meta);
+        }
+        if vp9_keys != 0 && let Some(last) = meta.last_mut() {
+            last.header.ext_vals.user_values.set(crate::media::Vp9KeyLayers(vp9_keys));
         }
         if let Some(parts) = vp9_parts.filter(|p| p.len() == meta.len())
             && let Some(last) = meta.last_mut()

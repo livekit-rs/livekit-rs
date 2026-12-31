@@ -225,6 +225,19 @@ fn spatial_case(
                 !engine.transports.contains_key(tid) || peer.is_connected()
             });
         if ready && temporal_probe && primed < 9 && (primed == 0 || tick >= last_prime + 50) {
+            if matches!(primed, 4 | 5) {
+                for (_, down) in engine.downs.iter() {
+                    let tid = down.transport.unwrap();
+                    let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+                    let stream = api.stream_tx_by_mid(down.mid.unwrap(), None).unwrap();
+                    if primed == 4 {
+                        stream.set_nack_throttled(true);
+                    } else {
+                        assert_eq!(stream.nack_throttled(), tid == subscribers[0].0,
+                            "only the subscriber receiving the SID 2 refresh can resume RTX");
+                    }
+                }
+            }
             for spatial in 0..3u16 {
                 // Picture 4 refreshes only SID 2. Lower layers of picture 5
                 // still reference picture 3, including on the low-only peer.

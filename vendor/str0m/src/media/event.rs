@@ -535,6 +535,10 @@ impl fmt::Debug for MediaData {
     }
 }
 
+/// Spatial layers whose beginning packet carries a VP9 key frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vp9KeyLayers(pub u8);
+
 /// Actual original VP9 layer flags, retained outside Event's inline layout.
 #[derive(Clone, Copy, Debug)]
 pub struct Vp9PacketInfo {

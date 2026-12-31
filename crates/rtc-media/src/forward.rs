@@ -1264,6 +1264,7 @@ impl MediaEngine {
                     wire: values.get::<str0m::media::Vp8WirePicture>().copied(),
                 }
             });
+            let vp9_keys = values.get::<str0m::media::Vp9KeyLayers>().copied().unwrap_or_default();
             let mut first_vp9 = None;
             let mut vp9_flags = [0u8; 3];
             let mut vp9_up_components = [false; 3];
@@ -1327,7 +1328,7 @@ impl MediaEngine {
                     let temporal_limit = d.forwarded_temporal_limit(up);
                     let (verdict, mask, complete) = d.select_vp9_picture(
                         svc,
-                        keyframe,
+                        vp9_keys.0,
                         temporal_limit,
                         vp9_flags,
                         vp9_up_components,
@@ -1596,7 +1597,13 @@ impl MediaEngine {
                         w = w.user_extension_value(parts.clone());
                     }
                 }
-                if keyframe {
+                // Go clears the NACK throttle only after forwarding a key
+                // packet. An independent refresh can be absent from this downtrack.
+                let forwarded_key = vp9_output.map_or(keyframe, |(mask, _)| mask & vp9_keys.0 != 0);
+                if forwarded_key {
+                    if vp9_output.is_some() {
+                        w = w.user_extension_value(vp9_keys);
+                    }
                     w = w.user_extension_value(str0m::FecKeyFrame);
                 }
                 if d.spec.strip_packet_trailer {
@@ -1661,7 +1668,7 @@ impl MediaEngine {
                         dependent: dependencies.map(|d| d.unwrap_or(false)),
                         target_spatial: mask.ilog2() as u8,
                         complete,
-                        keyframe,
+                        keyframe: forwarded_key,
                     });
                     payload.data.clone()
                 } else if let Some(prepared) = &av1_prepared {
@@ -1757,7 +1764,7 @@ impl MediaEngine {
                     if let Some(reference) = reference {
                         d.observe_reference_layer(reference);
                     }
-                    if keyframe
+                    if forwarded_key
                         && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
                         && stream.nack_throttled()
                     {
