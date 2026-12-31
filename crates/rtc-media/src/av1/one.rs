@@ -60,10 +60,21 @@ pub(crate) struct OneSelector {
 impl OneSelector {
     pub fn observe_payload(&mut self, padding: bool, has_descriptor: bool) {
         if !padding && !has_descriptor {
-            self.disabled = true;
+            self.disable_descriptor();
         }
     }
 
+    pub(crate) fn disable_descriptor(&mut self) {
+        if self.disabled {
+            return;
+        }
+        // Go discards the DD forwarder on payload fallback. A later receiver
+        // must not inherit its clock. Keep the layer used for VP8 selection.
+        self.disabled = true;
+        self.resync();
+        self.frame_offset = 0;
+        self.last_frame = None;
+    }
 
     // Go switches DDTemporal to the VP8 munger on the first PictureID.
     // That choice survives RID changes and individual packets omitting I.
@@ -349,6 +360,17 @@ mod tests {
         );
         d.restart_receiver();
         assert_eq!(number(d.descriptor(2, &packet(8, 8, 0), 0)), Some(1104));
+    }
+
+    #[test]
+    fn receiver_replacement_only_inherits_an_active_descriptor_clock() {
+        for (padding, expected) in [(true, 1001), (false, 8)] {
+            let mut selector = OneSelector::default();
+            assert_eq!(number(selector.descriptor(1, &packet(1000, 1000, 0), 0)), Some(1000));
+            selector.observe_payload(padding, false);
+            selector.restart_receiver();
+            assert_eq!(number(selector.descriptor(2, &packet(8, 8, 0), 0)), Some(expected));
+        }
     }
 
     #[test]

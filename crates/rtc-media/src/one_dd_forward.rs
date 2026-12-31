@@ -229,7 +229,7 @@ impl MediaEngine {
                             if let Some(down) = self.downs.get_mut(di)
                                 && crate::forward::downtrack_writable(down, &self.transports)
                             {
-                                down.one_dd.disabled = true;
+                                down.one_dd.disable_descriptor();
                             }
                         }
                     }

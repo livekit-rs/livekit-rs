@@ -1408,7 +1408,7 @@ impl DownTrack {
     ) -> Forward {
         // Ordinary VP8 has no DD. Go retires DD before spatial filtering,
         // including when this frame belongs to a different RID.
-        self.one_dd.disabled = true;
+        self.one_dd.disable_descriptor();
         let before = self.current;
         let verdict = self.on_frame(spatial, frame.is_keyframe, now);
         // Go runs translateCodecHeader on the selected RID before applying
