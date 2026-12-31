@@ -871,3 +871,28 @@ fn single_layer_svc_share_uses_negotiated_codec_layers_for_exemption() {
         );
     }
 }
+
+#[test]
+fn only_registered_unmanaged_shares_skip_bandwidth_estimation() {
+    let now = Instant::now();
+    let (mut engine, tid, share, _, _) =
+        fixture(now, FeedbackMode::NativeSendSide, true, false, true);
+    let mid = engine.downs.get(share).unwrap().mid.unwrap();
+    for (negotiated, failed, participating) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let down = engine.downs.get_mut(share).unwrap();
+        down.negotiated = negotiated;
+        down.codec_failed = failed;
+        engine.allocate_transport(tid, now);
+        let t = engine.transports.get_mut(&tid).unwrap();
+        let mut api = t.rtc.direct_api();
+        assert_eq!(
+            api.stream_tx_by_mid(mid, None).unwrap().bwe_participating(),
+            participating,
+            "negotiated={negotiated}, failed={failed}"
+        );
+    }
+}

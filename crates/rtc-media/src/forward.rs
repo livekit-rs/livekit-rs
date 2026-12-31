@@ -3088,7 +3088,7 @@ impl MediaEngine {
         // never the whole transport containing other managed video.
         for (_, down) in downs.iter().filter(|(_, d)| d.transport == Some(tid)) {
             let Some(mid) = down.mid else { continue };
-            let unmanaged = down.is_video()
+            let unmanaged = down.allocator_transport() == Some(tid)
                 && ups
                     .get(down.up)
                     .is_some_and(|up| down.unmanaged_screenshare(up));
