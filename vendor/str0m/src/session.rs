@@ -1950,6 +1950,9 @@ impl Session {
         let mut packet = stream.handle_rtp(
             now, header, payload, seq_no, receipt.time, rx_bytes, supported,
         );
+        // BufferBase inserts before maybeGrowBucket. The packet completing
+        // a rate sample must still evict entries using the old capacity.
+        let fec_capacity = stream.video_source_capacity();
         if receipt.is_new_packet {
             stream.observe_source_packet(now, &packet);
         }
@@ -2055,8 +2058,7 @@ impl Session {
         // matches Go feeding duplicates too: the decoder's own state only moves on a new
         // sequence number.
         if let Some((ssrc, wire)) = fec_media {
-            self.fec
-                .push(crate::fec_repair::FecInput::Media { ssrc, wire });
+            self.fec.push_media(ssrc, wire, fec_capacity);
         }
     }
 

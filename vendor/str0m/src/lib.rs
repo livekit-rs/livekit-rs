@@ -1618,6 +1618,12 @@ impl Rtc {
         self.session.fec.take()
     }
 
+    /// Drain FlexFEC inputs with the publisher bucket capacity at media insertion.
+    /// Repair packets and resets do not insert a primary packet.
+    pub fn take_fec_inputs_with_capacity(&mut self) -> Vec<(FecInput, Option<usize>)> {
+        self.session.fec.take_with_capacity()
+    }
+
     /// Commit a media packet the application rebuilt with `str0m`-independent FlexFEC recovery.
     /// Returns whether the packet joined the receive pipeline.
     pub fn inject_fec_recovered(&mut self, now: Instant, wire: &[u8]) -> bool {

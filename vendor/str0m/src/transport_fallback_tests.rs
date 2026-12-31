@@ -775,6 +775,20 @@ fn publisher_twcc_uses_mid_extension_and_independent_rtx_feedback() {
 }
 
 #[test]
+fn fec_inputs_keep_the_capacity_before_each_rate_sample() {
+    let mut leg = RepairLeg::with_publisher(true, true);
+    leg.media(100);
+    let rx = leg.session.streams.stream_rx(&101.into()).unwrap();
+    let _ = rx.video_source_window(500, 0, 100);
+    leg.now += std::time::Duration::from_secs(1);
+    leg.media(480);
+    leg.media(481);
+    let capacities: Vec<_> = leg.session.fec.take_with_capacity()
+        .into_iter().filter_map(|(_, capacity)| capacity).collect();
+    assert_eq!(capacities, [300, 300, 600]);
+}
+
+#[test]
 fn fec_twcc_uses_the_primary_mids_extension_and_codec_feedback() {
     let mut leg = RepairLeg::with_publisher(true, true);
     leg.session.enable_twcc_feedback = true;

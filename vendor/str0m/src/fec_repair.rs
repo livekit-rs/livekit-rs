@@ -99,7 +99,7 @@ pub struct FecIngress {
     pairs: HashMap<Ssrc, FecPair>,
     protected: HashSet<Ssrc>,
     pub(crate) negotiated_mids: Option<HashSet<Mid>>,
-    inputs: VecDeque<FecInput>,
+    inputs: VecDeque<(FecInput, Option<usize>)>,
 }
 
 impl FecIngress {
@@ -123,13 +123,13 @@ impl FecIngress {
         if self.pairs.values().any(|other| other.media == old.media) {
             // Other repair streams still use this media and its reset markers.
             // Repair inputs are keyed by media, so check the RTP sender too.
-            self.inputs.retain(|input| !matches!(input,
+            self.inputs.retain(|(input, _)| !matches!(input,
                 FecInput::Repair { ssrc, wire }
                     if *ssrc == old.media && crate::fec_egress::wire_ssrc(wire) == Some(repair)
             ));
         } else {
             self.protected.remove(&old.media);
-            self.inputs.retain(|input| input.ssrc() != old.media);
+            self.inputs.retain(|(input, _)| input.ssrc() != old.media);
         }
     }
 
@@ -164,18 +164,26 @@ impl FecIngress {
     /// decoder. The negotiated mapping can survive an SSRC restart.
     pub(crate) fn retire_receiver(&mut self, ssrc: Ssrc) {
         if self.protects(ssrc) {
-            self.inputs.retain(|input| input.ssrc() != ssrc);
-            self.inputs.push_back(FecInput::Reset { ssrc });
+            self.inputs.retain(|(input, _)| input.ssrc() != ssrc);
+            self.push(FecInput::Reset { ssrc });
         }
     }
 
     pub fn push(&mut self, input: FecInput) {
-        self.inputs.push_back(input);
+        self.inputs.push_back((input, None));
+    }
+
+    pub(crate) fn push_media(&mut self, ssrc: Ssrc, wire: Vec<u8>, capacity: usize) {
+        self.inputs.push_back((FecInput::Media { ssrc, wire }, Some(capacity)));
     }
 
     /// Drain everything collected since the last call. The engine owns the decoder, so the
     /// queue only has to survive one input/poll cycle.
     pub fn take(&mut self) -> Vec<FecInput> {
+        self.inputs.drain(..).map(|(input, _)| input).collect()
+    }
+
+    pub(crate) fn take_with_capacity(&mut self) -> Vec<(FecInput, Option<usize>)> {
         self.inputs.drain(..).collect()
     }
 }

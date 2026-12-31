@@ -903,20 +903,25 @@ impl Transport {
     /// sequence number that was just recovered. Draining right after `Input::Receive` and before
     /// the output poll keeps that ordering.
     pub(crate) fn drain_fec(&mut self, now: Instant) {
-        let inputs = self.rtc.take_fec_inputs();
+        let inputs = self.rtc.take_fec_inputs_with_capacity();
         if inputs.is_empty() {
             return;
         }
-        for input in &inputs {
+        for (input, capacity) in &inputs {
             let media = *input.ssrc();
             let Some(flow) = self.fec_flows.get_mut(&media) else {
                 continue;
             };
-            if let Some(rx) = self.rtc.direct_api().stream_rx(&input.ssrc()) {
-                flow.set_media_capacity(rx.video_source_capacity());
+            if let Some(capacity) = capacity {
+                flow.set_media_capacity(*capacity);
             }
             let recovered = flow.ingest(input, &mut self.fec_stats);
             for wire in recovered {
+                // Each recovered packet is a separate insertion, which can
+                // itself trigger growth before the next reconstruction.
+                if let Some(rx) = self.rtc.direct_api().stream_rx(&input.ssrc()) {
+                    flow.set_media_capacity(rx.video_source_capacity());
+                }
                 if self.rtc.inject_fec_recovered(now, &wire) {
                     // Injection can detect a restart on this stream. Apply its
                     // reset before caching the first packet of the new source.
