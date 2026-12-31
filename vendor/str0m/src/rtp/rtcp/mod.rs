@@ -130,7 +130,10 @@ impl Rtcp {
             // through Header.Length, including a final padding word. Keep
             // normal padding removal for other feedback and native users.
             let pion_nack = pion_nack_framing && buf[1] == 205 && buf[0] & 31 == 1;
-            let body_end = if has_padding && !pion_nack {
+            // Pion also uses the declared FIR length for both destination
+            // routing and FullIntraRequest.Unmarshal.
+            let pion_fir = require_fir_media_ssrc && buf[1] == 206 && buf[0] & 31 == 4;
+            let body_end = if has_padding && !pion_nack && !pion_fir {
                 let pad = buf[full_length - 1] as usize;
                 if full_length < pad {
                     debug!("buf.len() is less than padding: {} < {}", full_length, pad);

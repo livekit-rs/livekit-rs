@@ -200,6 +200,7 @@ pub(crate) struct Session {
     pub(crate) last_abs_send_time: Option<Instant>,
     send_side_observer: Option<crate::send_side_feedback::SendSideObserver>,
     rtcp_admission: Option<fn(&[u8]) -> bool>,
+    pub(crate) rtcp_packet_admission: Option<fn(&[u8]) -> bool>,
     pending_receiver_estimates: VecDeque<(Bitrate, Vec<u32>, u64)>,
     receiver_estimate_drops: u64,
     remote_padding: crate::remote_padding::PaddingExecutor,
@@ -262,6 +263,30 @@ struct LastRrtr {
     lrr: u32,
     /// When the RRTR arrived locally.
     received_at: Instant,
+}
+
+// Pion SRTCP frames the entire datagram before routing its members.
+// Compact in place and defer all dispatch until the last boundary is valid.
+fn retain_rtcp_packets(raw: &mut Vec<u8>, admit: fn(&[u8]) -> bool) -> Option<()> {
+    let mut read = 0;
+    let mut kept = 0;
+    while read < raw.len() {
+        let header = raw.get(read..read + 4)?;
+        if header[0] >> 6 != 2 {
+            return None;
+        }
+        let len = (usize::from(u16::from_be_bytes([header[2], header[3]])) + 1) * 4;
+        let end = read.checked_add(len)?;
+        if admit(raw.get(read..end)?) {
+            if read != kept {
+                raw.copy_within(read..end, kept);
+            }
+            kept += len;
+        }
+        read = end;
+    }
+    raw.truncate(kept);
+    (kept != 0).then_some(())
 }
 
 // DownTrack echoes the middle 32 bits of the first RRTR verbatim. Going
@@ -372,6 +397,7 @@ impl Session {
             last_abs_send_time: None,
             send_side_observer: None,
             rtcp_admission: None,
+            rtcp_packet_admission: None,
             pending_receiver_estimates: VecDeque::new(),
             receiver_estimate_drops: 0,
             remote_padding: Default::default(),
@@ -2119,7 +2145,7 @@ impl Session {
 
     fn handle_rtcp(&mut self, now: Instant, buf: &[u8]) -> Option<()> {
         let srtp: &mut SrtpContext = self.srtp_rx.as_mut()?;
-        let unprotected = srtp.unprotect_rtcp(buf)?;
+        let mut unprotected = srtp.unprotect_rtcp(buf)?;
 
         // Validate the whole authenticated datagram before *any* native RTCP
         // dispatch, including REMB, repeated NACK, TWCC, stats and raw events.
@@ -2129,6 +2155,9 @@ impl Session {
             .is_some_and(|admit| !admit(&unprotected))
         {
             return None;
+        }
+        if let Some(admit) = self.rtcp_packet_admission {
+            retain_rtcp_packets(&mut unprotected, admit)?;
         }
         if let Some(observer) = &mut self.send_side_observer {
             observer.report(now, &unprotected);
@@ -7064,6 +7093,67 @@ mod tests {
         assert_eq!(rate.as_u64(), 120_000);
         assert_eq!(targets, [101]);
         assert_eq!(session.streams.poll_keyframe_request().unwrap().mid, Mid::from("a"));
+    }
+
+    #[test]
+    fn actual_srtcp_member_rejection_preserves_siblings_only_with_valid_framing() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        for (ssrc, mid) in [(101, "a"), (102, "b")] {
+            session
+                .streams
+                .declare_stream_tx(ssrc.into(), None, MidRid(mid.into(), None));
+        }
+
+        session.rtcp_packet_admission = Some(|packet| packet[0] != 0x84);
+        let bytes = [
+            0x81, 205, 0, 3, 0, 0, 0, 9, 0, 0, 0, 101, 0, 42, 0, 1,
+            0x84, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 101,
+            0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 101,
+        ];
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes[..bytes.len() - 4]));
+        assert_eq!(session.node_traffic.nacks_received, 0);
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+        assert_eq!(session.node_traffic.nacks_received, 2);
+        assert_eq!(session.streams.poll_keyframe_request().unwrap().mid, Mid::from("a"));
+    }
+
+    #[test]
+    fn actual_srtcp_padded_fir_routes_by_pion_declared_length() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        for (ssrc, mid) in [(101, "a"), (102, "b")] {
+            session
+                .streams
+                .declare_stream_tx(ssrc.into(), None, MidRid(mid.into(), None));
+        }
+
+        // The second FCI word pair doubles as eight bytes of padding.
+        // Native decoding uses only the first target, Pion reads both.
+        let bytes = [
+            0xa4, 206, 0, 6, 0, 0, 0, 9, 0, 0, 0, 101,
+            0, 0, 0, 102, 1, 0, 0, 0, 0, 0, 0, 101, 2, 0, 0, 8,
+        ];
+        for (strict, expected) in [(false, "b"), (true, "a")] {
+            session.require_fir_media_ssrc = strict;
+            session.handle_rtcp_receive(now, &peer.protect_rtcp(&bytes));
+            let request = session.streams.poll_keyframe_request().unwrap();
+            assert_eq!(request.mid, Mid::from(expected));
+            assert_eq!(request.kind, KeyframeRequestKind::Fir);
+            assert!(session.streams.poll_keyframe_request().is_none());
+        }
     }
 
     #[test]

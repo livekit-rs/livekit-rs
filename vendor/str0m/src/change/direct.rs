@@ -93,6 +93,13 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.restart_receive_traffic(mid);
     }
 
+    /// Apply a pure predicate to individual authenticated RTCP packets after
+    /// whole-datagram admission. Bad framing discards the entire datagram.
+    /// Rejected members never reach native or external feedback handlers.
+    pub fn set_rtcp_packet_admission(&mut self, admission: Option<fn(&[u8]) -> bool>) {
+        self.rtc.session.rtcp_packet_admission = admission;
+    }
+
     /// Set an optional whole-datagram RTCP admission policy. Default is None,
     /// preserving native parsing behavior. Called only after successful SRTCP
     /// authentication/decryption, before any RTCP handler or feedback/statistic

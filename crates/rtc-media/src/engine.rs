@@ -729,10 +729,10 @@ impl MediaEngine {
         );
         rtc.set_rtp_stream_restart_detection(rtc_cfg.enable_rtp_stream_restart_detection);
         rtc.set_forwarding_timing_enabled(rtc_cfg.forward_stats.is_some());
-        // Pion RTCP readers unmarshal the entire authenticated compound before
-        // delivering any REMB/NACK/TWCC, in every feedback mode and direction.
+        // SessionSRTCP checks compound framing, then routes each RTCP
+        // packet independently. A bad FIR must not discard adjacent NACKs.
         rtc.direct_api()
-            .set_rtcp_admission(Some(crate::pion_gcc::admit_compound));
+            .set_rtcp_packet_admission(Some(crate::pion_gcc::admit_compound));
         // Diagnostic collection is registration-local and default-off. Select
         // it once from the application logger, never from native callsite state.
         rtc.bwe()
