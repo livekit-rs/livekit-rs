@@ -622,13 +622,30 @@ fn track_config_out(v: &core::TrackConfigPolicy) -> pb::TrackEgressConfig {
 /// through `storage_in!`; every other field of the mirrored pair round-trips.
 pub fn room_egress_in(v: &pb::RoomEgress) -> core::AutomaticRecording {
     use prost::Message;
+    fn room_wire(request: &pb::StartEgressRequest) -> Vec<u8> {
+        // Prost elides both signs of zero. Go preserves -0 in the advanced
+        // options, including across the opaque room policy used by JWT refresh.
+        if let Some(pb::start_egress_request::Encoding::Advanced(options)) = &request.encoding
+            && options.key_frame_interval.to_bits() == (-0.0_f64).to_bits()
+        {
+            let mut base = request.clone();
+            base.encoding = None;
+            let mut wire = base.encode_to_vec();
+            let mut advanced = options.encode_to_vec();
+            prost::encoding::double::encode(10, &options.key_frame_interval, &mut advanced);
+            prost::encoding::bytes::encode(6, &advanced, &mut wire);
+            wire
+        } else {
+            request.encode_to_vec()
+        }
+    }
     core::AutomaticRecording {
         room: v.room.as_ref().map(composite_in),
         participant: v.participant.as_ref().map(participant_in),
         tracks: v.tracks.as_ref().map(track_in),
         participant_config: v.participant_egress.as_ref().map(participant_config_in),
         track_config: v.track_egress.as_ref().map(track_config_in),
-        room_egress_wire: v.room_egress.as_ref().map(|v| v.encode_to_vec()),
+        room_egress_wire: v.room_egress.as_ref().map(room_wire),
     }
 }
 /// The create request and RoomInternal use different names for the same

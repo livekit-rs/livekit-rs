@@ -176,20 +176,9 @@ pub fn claims_json(
 pub(crate) fn room_config_json(
     config: &lk_protocol::livekit::RoomConfiguration,
 ) -> Result<Value, MintError> {
-    use lk_protocol::livekit as pb;
     let mut value: Value = serde_json::from_slice(&lk_protocol::json::encode_default(config)?)?;
     if let Some(egress) = &config.egress {
-        let participant = egress.participant.as_ref().and_then(|p| match &p.options {
-            Some(pb::auto_participant_egress::Options::Advanced(options)) => Some(options),
-            _ => None,
-        });
-        let room = egress.room.as_ref().and_then(|p| match &p.options {
-            Some(pb::room_composite_egress_request::Options::Advanced(options)) => Some(options),
-            _ => None,
-        });
-        // EncodingOptions.key_frame_interval is the pinned RoomConfiguration
-        // graph's only float field. The descriptor regression guards this set.
-        for (role, options) in [("participant", participant), ("room", room)] {
+        for (role, _, options) in super::claims::room_encodings!(egress, as_ref) {
             if let Some(options) = options {
                 let n = options.key_frame_interval;
                 if n == 0.0 && n.is_sign_negative() {
@@ -629,7 +618,16 @@ mod room_config_jwt_source_tests {
             "f99-owned-secret".into(),
         )]));
         let minter = TokenMinter::new(keys.clone());
-        for role in ["participant", "room"] {
+        for (role, canonical) in [
+            ("participant", "participant"),
+            ("room", "room"),
+            ("roomEgress", "roomEgress"),
+            ("participantEgress", "participantEgress"),
+            ("trackEgress", "trackEgress"),
+            ("room_egress", "roomEgress"),
+            ("participant_egress", "participantEgress"),
+            ("track_egress", "trackEgress"),
+        ] {
             for field in ["keyFrameInterval", "key_frame_interval"] {
                 for value in [json!(-0.0), json!("-0")] {
                     let input = json!({"egress":{(role):{"advanced":{(field):value}}}});
@@ -659,7 +657,7 @@ mod room_config_jwt_source_tests {
                         room_config_to_proto(verified.grants.room_config.as_ref().unwrap());
                     let encoded = room_config_json(&projected).unwrap();
                     let number = encoded
-                        .pointer(&format!("/egress/{role}/advanced/keyFrameInterval"))
+                        .pointer(&format!("/egress/{canonical}/advanced/keyFrameInterval"))
                         .unwrap()
                         .as_f64()
                         .unwrap();

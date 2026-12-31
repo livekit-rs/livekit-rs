@@ -100,6 +100,34 @@ fn video_grant(o: GoObject<'_>) -> Result<(VideoGrant, Option<bool>), DecodeErro
 }
 
 /// Actual JWT RoomConfiguration wrapper uses permissive descriptor ProtoJSON.
+// Keep the read and write sides of the JWT on the same set of encoding
+// oneofs. Borrow mutably on decode and immutably on refresh.
+macro_rules! room_encodings {
+    ($egress:ident, $borrow:ident) => {{
+        use lk_protocol::livekit as pb;
+        macro_rules! advanced {
+            ($json:literal, $field:ident, $oneof:ident, $variant:path) => {
+                (
+                    $json,
+                    stringify!($field),
+                    $egress.$field.$borrow().and_then(|p| match p.$oneof.$borrow() {
+                        Some($variant(v)) => Some(v),
+                        _ => None,
+                    }),
+                )
+            };
+        }
+        [
+            advanced!("participant", participant, options, pb::auto_participant_egress::Options::Advanced),
+            advanced!("room", room, options, pb::room_composite_egress_request::Options::Advanced),
+            advanced!("roomEgress", room_egress, encoding, pb::start_egress_request::Encoding::Advanced),
+            advanced!("participantEgress", participant_egress, encoding, pb::participant_egress_config::Encoding::Advanced),
+            advanced!("trackEgress", track_egress, encoding, pb::track_egress_config::Encoding::Advanced),
+        ]
+    }};
+}
+pub(super) use room_encodings;
+
 /// Preserve the pinned floating negative zero across the intermediate wire
 /// projection; implicit-default comparison in prost otherwise drops its sign.
 pub(crate) fn decode_room_config_proto(
@@ -116,8 +144,18 @@ pub(crate) fn decode_room_config_bytes(
 ) -> Result<pb::RoomConfiguration, DecodeError> {
     let mut config: pb::RoomConfiguration = lk_protocol::json::decode(bytes)
         .map_err(|e| DecodeError(format!("proto: (line 1): {e}")))?;
-    for role in ["participant", "room"] {
-        let raw = value.pointer(&format!("/egress/{role}/advanced"));
+    let Some(egress) = &mut config.egress else {
+        return Ok(config);
+    };
+    let Some(raw_egress) = value.get("egress") else {
+        return Ok(config);
+    };
+    for (role, alias, options) in room_encodings!(egress, as_mut) {
+        let Some(options) = options else { continue };
+        let raw = raw_egress
+            .get(role)
+            .or_else(|| raw_egress.get(alias))
+            .and_then(|v| v.get("advanced"));
         let number = raw.and_then(|v| {
             v.get("keyFrameInterval")
                 .or_else(|| v.get("key_frame_interval"))
@@ -129,24 +167,8 @@ pub(crate) fn decode_room_config_bytes(
                 _ => None,
             })
             .is_some_and(|v| v == 0.0 && v.is_sign_negative());
-        if negative_zero && let Some(egress) = &mut config.egress {
-            let options = if role == "participant" {
-                egress
-                    .participant
-                    .as_mut()
-                    .and_then(|p| match &mut p.options {
-                        Some(pb::auto_participant_egress::Options::Advanced(v)) => Some(v),
-                        _ => None,
-                    })
-            } else {
-                egress.room.as_mut().and_then(|p| match &mut p.options {
-                    Some(pb::room_composite_egress_request::Options::Advanced(v)) => Some(v),
-                    _ => None,
-                })
-            };
-            if let Some(options) = options {
-                options.key_frame_interval = -0.0;
-            }
+        if negative_zero {
+            options.key_frame_interval = -0.0;
         }
     }
     Ok(config)
