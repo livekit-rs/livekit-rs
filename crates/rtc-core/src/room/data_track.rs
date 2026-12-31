@@ -420,32 +420,35 @@ impl Room {
                 }
                 Some(sp.is_recorder() || pp.allows_subscriber(&track, &sp.info.identity))
             });
-            if let (Some(allowed), Some(publisher_sid)) = (permission, publisher.as_ref())
-                && let Some(sub) = self.participants.get_mut(&subscriber)
-                    .and_then(|p| p.data_subscriptions.get_mut(&track))
-            {
+            let Some(sub) = self.participants.get_mut(&subscriber)
+                .and_then(|p| p.data_subscriptions.get_mut(&track))
+            else {
+                continue;
+            };
+            let bound = sub.handle.is_some();
+            let mut after_close = None;
+            if let (Some(allowed), Some(publisher_sid)) = (permission, publisher.as_ref()) {
                 sub.observing_source = true;
                 if sub.reported_allowed != Some(allowed) {
                     if allowed {
                         sub.desired_since = now;
                     }
                     sub.reported_allowed = Some(allowed);
-                    self.signal(
-                        &subscriber,
-                        SignalEvent::SubscriptionPermissionUpdate {
-                            participant_sid: publisher_sid.clone(),
-                            track_sid: track.clone(),
-                            allowed,
-                        },
-                    );
+                    let update = SignalEvent::SubscriptionPermissionUpdate {
+                        participant_sid: publisher_sid.clone(),
+                        track_sid: track.clone(),
+                        allowed,
+                    };
+                    // Go closes a revoked downtrack and sends its handle map
+                    // before the queued resolver reports the new denial.
+                    if bound && !allowed {
+                        after_close = Some(update);
+                    } else {
+                        self.signal(&subscriber, update);
+                    }
                 }
             }
             let allowed = permission == Some(true);
-            let bound = self.participants
-                .get(&subscriber)
-                .and_then(|p| p.data_subscriptions.get(&track))
-                .and_then(|sub| sub.handle)
-                .is_some();
             if bound == allowed {
                 continue;
             }
@@ -480,6 +483,9 @@ impl Room {
             // Go reports the current map after each successful subscribe and
             // each DataDownTrack close, even when one grant changes many tracks.
             self.send_data_handles(&subscriber);
+            if let Some(update) = after_close {
+                self.signal(&subscriber, update);
+            }
         }
     }
 

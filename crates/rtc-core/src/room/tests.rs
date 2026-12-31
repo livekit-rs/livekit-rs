@@ -5839,18 +5839,18 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .is_empty()
     );
     activate_data_participant(&mut room, &subscriber.sid, now);
-    let permissions = |effects: &[Effect]| {
-        signals_to(effects, &subscriber.sid)
-            .into_iter()
-            .filter_map(|event| match event {
-                SignalEvent::SubscriptionPermissionUpdate {
-                    participant_sid, track_sid, allowed,
-                } if participant_sid == publisher.sid && track_sid == track => Some(allowed),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+    let changes = |effects: &[Effect]| {
+        signals_to(effects, &subscriber.sid).into_iter().filter_map(|event| match event {
+            SignalEvent::SubscriptionPermissionUpdate { participant_sid, track_sid, allowed }
+                if participant_sid == publisher.sid && track_sid == track => Some(if allowed { "grant" } else { "deny" }),
+            SignalEvent::DataTrackSubscriberHandles(handles) => {
+                Some(if handles.is_empty() { "withdraw" } else { "attach" })
+            }
+            _ => None,
+        }).collect::<Vec<_>>()
     };
-    assert_eq!(permissions(&room.take_effects()), [true]);
+    let initial = room.take_effects();
+    assert_eq!(changes(&initial), ["grant", "attach"]);
     let first = room.participants[&subscriber.sid].data_subscriptions[&track]
         .handle
         .unwrap();
@@ -5869,7 +5869,8 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             .is_none()
     );
     room.reconcile_data_subscriptions(&subscriber.sid, now);
-    assert_eq!(permissions(&room.take_effects()), [false]);
+    let revoked = room.take_effects();
+    assert_eq!(changes(&revoked), ["withdraw", "deny"]);
     room.data_received(
         &publisher.sid,
         DataKind::Lossy,
@@ -5893,7 +5894,8 @@ fn data_track_auto_subscription_waits_for_active_and_permission_revocation_stops
             > first
     );
     room.reconcile_data_subscriptions(&subscriber.sid, now);
-    assert_eq!(permissions(&room.take_effects()), [true]);
+    let restored = room.take_effects();
+    assert_eq!(changes(&restored), ["grant", "attach"]);
     room.remove_participant(&publisher.sid, DisconnectReason::ClientInitiated, true, now);
     assert!(
         !room.participants[&subscriber.sid]
