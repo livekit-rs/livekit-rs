@@ -375,6 +375,43 @@ mod source_history_tests {
     }
 
     #[test]
+    fn detected_restart_retains_grown_capacity_but_replaces_source_windows() {
+        let now = Instant::now();
+        for (audio, step, limit) in [(false, 300, 512), (true, 70, 128)] {
+            let mut stream = StreamRx::new(
+                7.into(),
+                MidRid("mid".into(), None),
+                false,
+                Duration::from_millis(1500),
+            );
+            let window = |history: &mut SourceHistory| {
+                if audio {
+                    history.audio_window(limit, 0)
+                } else {
+                    history.window(limit, 0, 0)
+                }
+            };
+            stream.history.observe(now, 0, false);
+            let old = window(&mut stream.history);
+            stream.history.grow(step + 1);
+            assert_eq!(stream.history.slots, 2 * step);
+            stream.reset_detected_source();
+            assert!(!old.readable());
+            stream.history.observe(now, 0, false);
+            let fresh = window(&mut stream.history);
+            stream.history.observe(now, step, false);
+            assert!(fresh.readable());
+            stream.history.observe(now, step * 2, false);
+            assert!(!fresh.readable());
+
+            // Binding a different publication still creates a fresh buffer.
+            stream.rebind_publication(None);
+            window(&mut stream.history);
+            assert_eq!(stream.history.slots, step);
+        }
+    }
+
+    #[test]
     fn gaps_wrap_padding_and_late_repair_share_one_ring() {
         let now = Instant::now();
         let mut history = SourceHistory::default();
@@ -595,11 +632,11 @@ impl StreamRx {
     }
     // Loss, redundant audio and pending feedback belong to one publication.
     // Leave the transport replay register intact when a MID is reused.
-    fn reset_source_recovery(&mut self) {
+    fn reset_source_recovery(&mut self, history: SourceHistory) {
         self.last_report_arrival = None;
         // Drop the old floor so cached subscriber packets lose their weak
         // source windows, even if the new sequence space starts lower.
-        self.history = SourceHistory::default();
+        self.history = history;
         if let Some(register) = &mut self.register {
             register.forget_publisher_history();
         }
@@ -647,7 +684,7 @@ impl StreamRx {
         // A retained transport must not pause a new publication on the
         // old receiver's deadline, or deliver its queued transition.
         self.reset_media_events();
-        self.reset_source_recovery();
+        self.reset_source_recovery(SourceHistory::default());
         self.receive_traffic = tracker;
     }
     pub(crate) fn new(
@@ -1719,7 +1756,14 @@ impl StreamRx {
     }
 
     pub(crate) fn reset_detected_source(&mut self) {
-        self.reset_source_recovery();
+        // BufferBase restarts the same bucket with ResyncOnNextPacket.
+        // Keep its allocation, but start fresh sequence, padding and rate state.
+        self.reset_source_recovery(SourceHistory {
+            slots: self.history.slots,
+            limit: self.history.limit,
+            audio: self.history.audio,
+            ..SourceHistory::default()
+        });
         self.reset_primary_reports();
     }
 
