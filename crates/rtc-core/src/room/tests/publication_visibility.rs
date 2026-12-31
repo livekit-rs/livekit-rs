@@ -2012,11 +2012,15 @@ fn repair_before_join_reaches_both_track_views_without_republishing() {
     }
     room.handle_media_event(mapping(transport, 44), now);
     let mut conflict = snapshot;
-    conflict[0].repair_ssrc = 45;
-    room.handle_media_event(frame(conflict), now);
-    let track = &room.participants[&alice.sid].info.tracks[0];
-    assert_eq!(track.layers[0].repair_ssrc, 43);
-    assert_eq!(track.codecs[0].layers[0].repair_ssrc, 43);
+    for (ssrc, repair) in [(42, 45), (0, 0), (88, 89)] {
+        conflict[0].ssrc = ssrc;
+        conflict[0].repair_ssrc = repair;
+        room.handle_media_event(frame(conflict.clone()), now);
+        let track = &room.participants[&alice.sid].info.tracks[0];
+        for layer in [&track.layers[0], &track.codecs[0].layers[0]] {
+            assert_eq!((layer.ssrc, layer.repair_ssrc), (42, 43));
+        }
+    }
     assert!(room.take_effects().is_empty());
 }
 

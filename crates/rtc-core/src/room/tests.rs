@@ -432,6 +432,7 @@ fn add_track_legacy_ack_does_not_infer_simulcast_from_common_layers() {
         );
         let info = room.participants[&publisher.sid].published(sid).unwrap();
         assert_eq!(info.simulcast, expected, "second layer SSRC {ssrc}");
+        assert_eq!(info.layers[1].ssrc, if expected { 202 } else { 0 });
     }
 }
 

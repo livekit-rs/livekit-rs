@@ -806,28 +806,37 @@ fn update_receiver_metadata(
         .iter()
         .position(|codec| codec.mime_type.eq_ignore_ascii_case(mime_type))
         .unwrap_or(0);
-    // A queued frame snapshot can predate the RTX notification. Keep the first
-    // mapping for this receiver without carrying it across sources or codecs.
+    // Go keeps receiver bindings by codec and quality. A delayed frame
+    // snapshot may predate the SDP mapping or a separate RTX notification.
     let previous = track.codecs.get(codec_index)
         .map_or(&track.layers, |codec| &codec.layers);
     for layer in &mut layers {
-        // Frame snapshots may predate native size observations even before join.
+        let Some(old) = previous.iter().find(|old| old.quality == layer.quality) else {
+            continue;
+        };
         if (one_shot || track.source == TrackSource::ScreenShare)
-            && let Some(old) = previous.iter().find(|old| old.quality == layer.quality)
             && (old.width != 0 || old.height != 0)
         {
             layer.width = old.width;
             layer.height = old.height;
         }
-        if layer.ssrc != 0
-            && let Some(bound) = previous.iter().find(|old| {
-                old.quality == layer.quality
-                    && old.ssrc == layer.ssrc
-                    && old.rid == layer.rid
-                    && old.repair_ssrc != 0
+        if old.ssrc != 0 {
+            // Never attach a different source's repair stream to this primary.
+            if old.ssrc != layer.ssrc || old.repair_ssrc != 0 {
+                layer.repair_ssrc = old.repair_ssrc;
+            }
+            layer.ssrc = old.ssrc;
+        } else if layer.ssrc != 0
+            && track.codecs.get(codec_index).is_some_and(|codec| {
+                codec.layer_mode != VideoLayerMode::MultipleSpatialLayersPerStream
+            })
+            && previous.iter().any(|other| {
+                other.ssrc == layer.ssrc && other.spatial_layer != layer.spatial_layer
             })
         {
-            layer.repair_ssrc = bound.repair_ssrc;
+            // A repeated simulcast source cannot bind a second spatial layer.
+            layer.ssrc = 0;
+            layer.repair_ssrc = 0;
         }
     }
     // A backup receiver must not replace the primary TrackInfo metadata.
