@@ -100,9 +100,11 @@ impl Room {
         }
 
         let sid = ParticipantSid::generate();
-        let single_pc = params.single_pc;
+        // Go TransportManager shares the publisher PC for one-shot sessions
+        // even when the join did not opt into single-PC fast start.
+        let shared_transport = params.single_pc || params.capabilities.one_shot;
         let subscriber_primary =
-            !single_pc && params.capabilities.subscriber_primary && permission.can_subscribe;
+            !shared_transport && params.capabilities.subscriber_primary && permission.can_subscribe;
         let allow_pause = params
             .subscriber_allow_pause
             .unwrap_or(self.policy.allow_pause);
@@ -117,7 +119,7 @@ impl Room {
 
         let mut transports = Vec::new();
 
-        let primary = if single_pc {
+        let primary = if shared_transport {
             let t = TransportId::next();
             transports.push((t, PcRole::Single));
             t
@@ -330,7 +332,7 @@ impl Room {
 
         // Subscribe to existing tracks before the first subscriber offer (fast
         // start, v>7) or for single PC; otherwise this happens at ACTIVE.
-        let fast_start = single_pc || (subscriber_primary && params.capabilities.fast_start);
+        let fast_start = params.single_pc || (subscriber_primary && params.capabilities.fast_start);
         if fast_start {
             self.subscribe_to_existing(&sid, now);
         }

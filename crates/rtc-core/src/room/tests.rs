@@ -1534,6 +1534,37 @@ fn single_pc_negotiated_channels_require_protocol_18_and_regular_signaling() {
 }
 
 #[test]
+fn one_shot_transport_is_shared_even_without_single_pc_negotiation() {
+    for single in [false, true] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 20, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        room.take_effects();
+        let mut join = params("viewer", 20, single);
+        join.capabilities.one_shot = true;
+        let viewer = room.join(join, now).unwrap().sid;
+        let effects = room.take_effects();
+        let specs: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            Effect::Media(MediaCommand::CreateTransport(spec)) => Some(spec),
+            _ => None,
+        }).collect();
+        assert_eq!(specs.len(), 1);
+        let spec = specs[0];
+        assert_eq!(spec.role, PcRole::Single);
+        assert!(spec.primary && !spec.server_data_channels);
+        assert!(matches!(&signals_to(&effects, &viewer)[0],
+            SignalEvent::Join(info) if !info.subscriber_primary));
+        assert_eq!(room.participants[&viewer].subscriptions.contains_key(&track), single);
+        room.handle_media_event(MediaEvent::TransportConnected {
+            participant: viewer.clone(), transport: spec.id,
+        }, now);
+        assert!(room.participants[&viewer].is_active());
+        assert!(room.participants[&viewer].subscriptions[&track].requested);
+    }
+}
+
+#[test]
 fn single_pc_is_never_subscriber_primary() {
     let (mut room, now) = room();
     let joined = room.join(params("alice", 16, true), now).unwrap();
@@ -6238,13 +6269,13 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
         "legacy clients need the primary codec dimensions"
     );
     assert_eq!(updated.version, track.version);
-    let effects = room.take_effects();
-    assert!(effects.iter().any(|e|matches!(e,Effect::Media(MediaCommand::UpdatePublishedTrack{track}) if track.codecs[0].layers[0].width==640)));
-    assert_eq!(
-        effects.len(),
-        1,
-        "source size update is receiver-only: no participant signaling, webhook, or store-change effect"
-    );
+    let expected = updated.clone();
+    assert!(matches!(
+        room.take_effects().as_slice(),
+        [Effect::TrackPublishedUpdate(event), Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
+            if event.participant == publisher.sid && event.track == expected
+                && track.codecs[0].layers[0].width == 640
+    ));
     room.handle_media_event(
         MediaEvent::TrackVideoSizeChanged {
             participant: publisher.sid.clone(),
@@ -6319,9 +6350,11 @@ fn one_shot_actual_video_sizes_update_real_track_codec_and_media_effect_without_
     let shared = &room.participants[&publisher.sid].info.tracks[0];
     assert_eq!((shared.width, shared.height), (1280, 720));
     assert_eq!(shared.layers, shared.codecs[0].layers);
+    let expected = shared.clone();
     assert!(matches!(
         room.take_effects().as_slice(),
-        [Effect::Media(MediaCommand::UpdatePublishedTrack { .. })]
+        [Effect::TrackPublishedUpdate(event), Effect::Media(MediaCommand::UpdatePublishedTrack { .. })]
+            if event.participant == publisher.sid && event.track == expected
     ));
     room.participants
         .get_mut(&publisher.sid)
