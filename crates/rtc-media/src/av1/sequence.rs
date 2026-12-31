@@ -12,6 +12,7 @@ pub(crate) struct Sequences {
     highest: Option<u64>,
     last_out: u64,
     resume_pending: bool,
+    pub(crate) source_ssrc: Option<u32>,
 }
 pub(crate) enum Slot {
     Media(u64),
@@ -44,6 +45,7 @@ impl Sequences {
 
     pub fn reset(&mut self, input: u64, output: u64) {
         self.resume_pending = false;
+        self.source_ssrc = None;
         self.ranges.clear();
         self.ranges.push_back(Range {
             start: input,

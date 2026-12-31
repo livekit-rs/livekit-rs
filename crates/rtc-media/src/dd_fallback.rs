@@ -650,14 +650,16 @@ impl MediaEngine {
                 };
                 stream.set_rtx_max_spatial(d.rtx_max_spatial());
                 let starting = d.av1_packet_sequences.needs_fallback_start(selected, was_active);
-                if starting {
-                    d.av1_packet_sequences
-                        .reset(*packet.seq_no, *stream.next_source_seq_no(*packet.seq_no));
-                    d.resume_packet_clock(
-                        packet.time,
-                        (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
-                        packet.timestamp,
-                    );
+                if selected && !d.prepare_svc_source(
+                    *packet.header.ssrc,
+                    *packet.seq_no,
+                    packet.time,
+                    (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
+                    packet.timestamp,
+                    starting,
+                    || *stream.next_source_seq_no(*packet.seq_no),
+                ) {
+                    continue;
                 }
                 let late = d.av1_packet_sequences.is_late(*packet.seq_no);
                 let Some(slot) = d.av1_packet_sequences.translate(*packet.seq_no, selected) else {

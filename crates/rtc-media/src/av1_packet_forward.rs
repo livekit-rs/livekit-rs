@@ -396,16 +396,16 @@ impl MediaEngine {
                 let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                     continue;
                 };
-                if !d.av1_packet_sequences.is_initialized() || (selection.is_some() && resuming) {
-                    d.av1_packet_sequences
-                        .reset(*packet.seq_no, *stream.next_source_seq_no(*packet.seq_no));
-                }
-                if resuming {
-                    d.resume_packet_clock(
-                        packet.time,
-                        (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
-                        packet.timestamp,
-                    );
+                if selection.is_some() && !d.prepare_svc_source(
+                    *packet.header.ssrc,
+                    *packet.seq_no,
+                    packet.time,
+                    (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
+                    packet.timestamp,
+                    resuming,
+                    || *stream.next_source_seq_no(*packet.seq_no),
+                ) {
+                    continue;
                 }
                 let late = d.av1_packet_sequences.is_late(*packet.seq_no);
                 let Some(slot) = d

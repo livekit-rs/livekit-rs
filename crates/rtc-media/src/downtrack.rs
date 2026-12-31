@@ -874,6 +874,31 @@ impl DownTrack {
         }
     }
 
+    // Go processSourceSwitch rebases even while the selected layer stays
+    // active. A rejected clock must not consume an outgoing sequence number.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_svc_source(
+        &mut self,
+        ssrc: u32,
+        sequence: u64,
+        time: MediaTime,
+        mapped: Option<u32>,
+        arrival: Instant,
+        starting: bool,
+        next: impl FnOnce() -> u64,
+    ) -> bool {
+        if starting {
+            self.resume_packet_clock(time, mapped, arrival);
+        } else if self.av1_packet_sequences.source_ssrc == Some(ssrc) {
+            return true;
+        } else if !self.rebase_one_dd_clock(time, mapped) {
+            return false;
+        }
+        self.av1_packet_sequences.reset(sequence, next());
+        self.av1_packet_sequences.source_ssrc = Some(ssrc);
+        true
+    }
+
     pub(crate) fn rebase_one_dd_clock(&mut self, input: MediaTime, mapped: Option<u32>) -> bool {
         // The synthetic clock has no upstream sender report to map yet.
         if self.startup_origin.is_some() {
@@ -3641,6 +3666,35 @@ mod tests {
         d.restart_receiver();
         assert!(!d.accepts_packet_order(true));
         assert!(d.accepts_packet_order(false));
+    }
+
+    #[test]
+    fn svc_source_switch_keeps_output_continuous_and_maps_late_repair() {
+        use crate::av1::PacketSlot;
+        let now = Instant::now();
+        let mut d = video(now);
+        let mut next = 1000;
+        for (ssrc, sn, ts, expected) in [
+            (1, 1000, 6000, 1000),
+            (2, 42, 9000, 1001),
+            (2, 45, 12000, 1004),
+            (2, 43, 10000, 1002),
+        ] {
+            let time = MediaTime::new(ts, Frequency::NINETY_KHZ);
+            assert!(d.prepare_svc_source(ssrc, sn, time, Some(ts as u32), now, ssrc == 1, || next));
+            let late = d.av1_packet_sequences.is_late(sn);
+            let Some(PacketSlot::Media(out)) = d.av1_packet_sequences.translate(sn, true) else {
+                panic!("missing media at {sn}");
+            };
+            assert_eq!(out, expected);
+            assert_eq!(d.out_original_packet_time(time, now, late).numer(), ts);
+            d.media_started();
+            next = next.max(out + 1);
+        }
+        assert_eq!(d.last_out.unwrap().numer, 12000);
+        let stale = MediaTime::new(1000, Frequency::NINETY_KHZ);
+        assert!(!d.prepare_svc_source(3, 1, stale, Some(1000), now, false, || panic!()));
+        assert_eq!(d.av1_packet_sequences.source_ssrc, Some(2));
     }
 
     #[test]
