@@ -690,3 +690,15 @@ fn active_one_shot_accepts_unlabeled_messages_before_reliable_replay() {
     assert_eq!(bodies_for(&effects, &ordinary), vec![b"wrapped".to_vec()]);
     assert_eq!(bodies_for(&effects, &whip.sid), vec![b"raw".to_vec()]);
 }
+
+#[test]
+fn rpc_reports_join_queue_overflow_without_dropping_earlier_requests() {
+    let (mut room, now) = room();
+    let (sub, _) = active_but_unreplayed_subscriber(&mut room, now);
+    assert!(room.send_rpc_request(sub.clone(), vec![1; 100_000]));
+    assert!(!room.send_rpc_request(sub.clone(), vec![2]));
+    assert_eq!(queue_state(&room, &sub), (1, 100_000));
+    assert_eq!(room.participants[&sub].joining_reliable_dropped, 1);
+    assert!(!room.send_rpc_request(ParticipantSid("stale".into()), vec![3]));
+    assert!(bodies_for(&room.take_effects(), &sub).is_empty());
+}

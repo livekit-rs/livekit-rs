@@ -411,3 +411,30 @@ async fn two_members_on_one_topic_run_the_handler_once_per_publish() {
     second.close().await;
     rpc.shutdown().await;
 }
+
+#[tokio::test]
+async fn perform_rpc_rejects_full_join_queue_before_ack_timeout() {
+    let (state, net) = crate::test_support::state().await;
+    let key = state.room_key("rpc-queue-limit");
+    let room = state
+        .manager
+        .create_room(key.clone(), Default::default())
+        .await
+        .unwrap();
+    let session = state.manager.join(params(key.clone())).await.unwrap();
+    let owner = state.manager.capture_room_owner(&key, &room.sid).unwrap();
+    owner
+        .send_rpc_request(session.participant_sid.clone(), vec![0; 100_000])
+        .await
+        .unwrap();
+    let result =
+        crate::rpc::perform_rpc(&state, &key, &Identity("receiver".into()), "echo", "", 2500).await;
+    assert!(
+        matches!(result, Err(RpcFailure::Api(rtc_runtime::ApiError::Internal(ref msg)))
+        if msg == "data channel is not available"),
+        "{result:?}"
+    );
+    assert_eq!(state.rpc.pending_count(), 0);
+    state.manager.delete_room(&key).await.unwrap();
+    net.shutdown();
+}

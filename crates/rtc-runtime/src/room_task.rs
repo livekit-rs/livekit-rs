@@ -56,6 +56,7 @@ pub(crate) enum ApiCall {
     ListStoredParticipants(oneshot::Sender<Vec<ParticipantInfo>>),
     GetStoredParticipant(Identity, oneshot::Sender<Result<ParticipantInfo, OpError>>),
     GetParticipant(Identity, oneshot::Sender<Result<ParticipantInfo, OpError>>),
+    SendRpc(ParticipantSid, Vec<u8>, oneshot::Sender<bool>),
     RpcParticipant(
         Identity,
         oneshot::Sender<Result<(ParticipantSid, u32), OpError>>,
@@ -1048,6 +1049,9 @@ impl RoomTask {
             ApiCall::ListParticipants(reply) => {
                 self.project_directory();
                 let _ = reply.send(self.room.list_participants());
+            }
+            ApiCall::SendRpc(sid, payload, reply) => {
+                let _ = reply.send(self.room.send_rpc_request(sid, payload));
             }
             ApiCall::RpcParticipant(identity, reply) => {
                 let _ = reply.send(self.room.rpc_participant(&identity));

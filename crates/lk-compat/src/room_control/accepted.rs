@@ -253,13 +253,13 @@ pub(super) async fn register_perform_rpc(
                             ));
                         }
                         let payload = crate::rpc::perform_rpc_bound(
-                            &state,
-                            owner.key(),
+                            &state.rpc,
+                            &owner,
                             &Identity(request.destination_identity),
                             &request.method,
                             &request.payload,
                             request.response_timeout_ms,
-                            Some(&owner),
+                            None,
                         )
                         .await
                         .map_err(|failure| {

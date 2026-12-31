@@ -18,7 +18,6 @@ use std::time::Duration;
 use lk_protocol::livekit as pb;
 use prost::Message;
 use rtc_core::ids::{Identity, ParticipantSid, RoomKey};
-use rtc_core::media_api::DataKind;
 use rtc_runtime::ApiError;
 use tokio::sync::oneshot;
 
@@ -441,42 +440,17 @@ pub async fn perform_rpc(
         .capture_room_owner(room, &info.sid)
         .map_err(RpcFailure::Api)?;
     perform_rpc_bound(
-        state,
-        room,
+        &state.rpc,
+        &owner,
         destination,
         method,
         payload,
         response_timeout_ms,
-        Some(&owner),
+        None,
     )
     .await
 }
 
-/// Accepted PSRPC work retains the exact owner actor across name reuse.
-pub(crate) async fn perform_rpc_bound(
-    state: &AppState,
-    room: &RoomKey,
-    destination: &Identity,
-    method: &str,
-    payload: &str,
-    response_timeout_ms: u32,
-    owner: Option<&rtc_runtime::RoomOwnerHandle>,
-) -> Result<String, RpcFailure> {
-    perform_rpc_impl(
-        RpcCallContext {
-            registry: &state.rpc,
-            state: Some(state),
-            owner,
-            expected_sid: None,
-        },
-        room,
-        destination,
-        method,
-        payload,
-        response_timeout_ms,
-    )
-    .await
-}
 pub(crate) async fn perform_rpc_owned(
     registry: &RpcRegistry,
     owner: &rtc_runtime::RoomOwnerHandle,
@@ -486,71 +460,40 @@ pub(crate) async fn perform_rpc_owned(
     response_timeout_ms: u32,
     expected_sid: &ParticipantSid,
 ) -> Result<String, RpcFailure> {
-    perform_rpc_impl(
-        RpcCallContext {
-            registry,
-            state: None,
-            owner: Some(owner),
-            expected_sid: Some(expected_sid),
-        },
-        owner.key(),
+    perform_rpc_bound(
+        registry,
+        owner,
         destination,
         method,
         payload,
         response_timeout_ms,
+        Some(expected_sid),
     )
     .await
 }
-/// The execution context `perform_rpc_impl` runs a data-channel RPC in: which
-/// registry answers it, whether standalone state or an accepted owner actor
-/// resolves the participant, and the SID a bound call must match. Bundling these
-/// fixes clippy's `too_many_arguments` on that function.
-struct RpcCallContext<'a> {
-    registry: &'a RpcRegistry,
-    state: Option<&'a AppState>,
-    owner: Option<&'a rtc_runtime::RoomOwnerHandle>,
-    expected_sid: Option<&'a ParticipantSid>,
-}
-async fn perform_rpc_impl(
-    context: RpcCallContext<'_>,
-    room: &RoomKey,
+
+/// Accepted PSRPC work retains the exact owner across room-name and identity reuse.
+pub(crate) async fn perform_rpc_bound(
+    registry: &RpcRegistry,
+    owner: &rtc_runtime::RoomOwnerHandle,
     destination: &Identity,
     method: &str,
     payload: &str,
     response_timeout_ms: u32,
+    expected_sid: Option<&ParticipantSid>,
 ) -> Result<String, RpcFailure> {
-    let RpcCallContext {
-        registry,
-        state,
-        owner,
-        expected_sid,
-    } = context;
     let timeout_ms = response_budget_ms(response_timeout_ms);
-    // Like Go RoomManager.PerformRpc, resolve the accepted target before
-    // ParticipantImpl.PerformRpc validates the request payload.
-    let lookup = match owner {
-        Some(owner) => owner.rpc_participant(destination.clone()).await,
-        None => {
-            let state = state.expect("standalone caller state");
-            let info = state.manager.get_participant(room, destination).await;
-            match info {
-                Ok(info) => Ok((info.sid, 0)),
-                Err(error) => Err(error),
-            }
-        }
-    };
-    let (participant, media_rtt_ms) = match lookup {
-        Ok(participant) => participant,
-        // A participant topic already accepted this call. A departure
-        // during dispatch differs from a topic with no responders.
-        Err(e @ ApiError::NotFound(_)) if owner.is_some() => return Err(RpcFailure::Api(e)),
-        Err(ApiError::NotFound(_)) | Err(ApiError::Unavailable(_)) => {
-            return Err(RpcFailure::Api(ApiError::Unavailable(
-                "no response from servers".into(),
-            )));
-        }
-        Err(e) => return Err(RpcFailure::Api(e)),
-    };
+    // Resolve the participant before checking the payload, as in RoomManager.PerformRpc.
+    let (participant, media_rtt_ms) =
+        owner
+            .rpc_participant(destination.clone())
+            .await
+            .map_err(|e| match e {
+                ApiError::Unavailable(_) => {
+                    RpcFailure::Api(ApiError::Unavailable("no response from servers".into()))
+                }
+                other => RpcFailure::Api(other),
+            })?;
 
     if expected_sid.is_some_and(|expected| expected != &participant) {
         return Err(RpcFailure::Api(ApiError::Unavailable(
@@ -580,34 +523,7 @@ async fn perform_rpc_impl(
         payload,
         wire_budget_ms(timeout_ms, media_rtt_ms),
     );
-    let sending = async {
-        match owner {
-            Some(owner) => {
-                owner
-                    .send_data_with_nonce(
-                        DataKind::Reliable,
-                        packet,
-                        Vec::new(),
-                        vec![participant.clone()],
-                        Vec::new(),
-                    )
-                    .await
-            }
-            None => {
-                state
-                    .expect("standalone caller state")
-                    .manager
-                    .send_data(
-                        room,
-                        DataKind::Reliable,
-                        packet,
-                        vec![destination.clone()],
-                        Vec::new(),
-                    )
-                    .await
-            }
-        }
-    };
+    let sending = owner.send_rpc_request(participant, packet);
     let result = send_with_outcome(
         started,
         sending,
@@ -742,13 +658,13 @@ mod tests {
         let owner = state.manager.capture_room_owner(&key, &room.sid).unwrap();
         for payload in ["x".repeat(MAX_PAYLOAD_BYTES + 1), String::new()] {
             let result = perform_rpc_bound(
-                &state,
-                &key,
+                &state.rpc,
+                &owner,
                 &Identity("departed".into()),
                 "echo",
                 &payload,
                 0,
-                Some(&owner),
+                None,
             )
             .await;
             assert!(

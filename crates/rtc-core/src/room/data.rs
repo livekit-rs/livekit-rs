@@ -67,19 +67,43 @@ impl ReliableCache {
 }
 
 impl Participant {
-    pub(super) fn hold_server_message(&mut self, payload: std::borrow::Cow<'_, [u8]>) {
+    pub(super) fn hold_server_message(&mut self, payload: std::borrow::Cow<'_, [u8]>) -> bool {
         // Count encoded bytes, including the envelope. Reject the whole
         // message on overflow and report drops once the replay finishes.
         if payload.len() > 100_000_usize.saturating_sub(self.joining_reliable_bytes) {
             self.joining_reliable_dropped = self.joining_reliable_dropped.saturating_add(1);
-            return;
+            return false;
         }
         self.joining_reliable_bytes += payload.len();
         self.joining_reliable.push_back(payload.into_owned());
+        true
     }
 }
 
 impl Room {
+    /// PerformRpc targets one participant and observes admission failures.
+    /// RoomService.SendData broadcasts still ignore individual send errors.
+    pub fn send_rpc_request(&mut self, to: ParticipantSid, payload: Vec<u8>) -> bool {
+        let Some(p) = self.participants.get_mut(&to) else {
+            return false;
+        };
+        if p.is_disconnected() {
+            return false;
+        }
+        if !p.can_write_reliable && !p.joining_replay_in_progress {
+            return p.hold_server_message(payload.into());
+        }
+        if !p.is_active() {
+            return false;
+        }
+        self.media(MediaCommand::SendData {
+            to,
+            kind: DataKind::Reliable,
+            payload,
+        });
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn data_received(
         &mut self,

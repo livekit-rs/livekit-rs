@@ -134,6 +134,25 @@ pub struct RoomOwnerHandle {
     inbox: mpsc::Sender<RoomInput>,
 }
 impl RoomOwnerHandle {
+    pub async fn send_rpc_request(
+        &self,
+        sid: ParticipantSid,
+        payload: Vec<u8>,
+    ) -> Result<(), ApiError> {
+        let (reply, response) = oneshot::channel();
+        let accepted = call(
+            &self.inbox,
+            RoomInput::Api(ApiCall::SendRpc(sid, payload, reply)),
+            response,
+        )
+        .await?;
+        if !accepted {
+            return Err(ApiError::Internal("data channel is not available".into()));
+        }
+        Ok(())
+    }
+
+
     pub async fn rpc_participant(
         &self,
         identity: Identity,
