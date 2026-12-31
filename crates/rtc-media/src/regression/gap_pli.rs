@@ -95,6 +95,25 @@ fn keyframe_request_keeps_the_packet_rid_before_a_frame_and_across_restart() {
 }
 
 #[test]
+fn paused_buffer_keeps_seeding_until_dynacast_stops_the_layer() {
+    let start = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(start);
+    let ui = engine.downs.get(di).unwrap().up;
+    engine.remove_down(di, start);
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.set_expected_at(0, start);
+    up.bind_video_source(None, start);
+    let sid = up.sid.clone();
+    engine.set_publisher_muted(&sid, true, start);
+    let initial = engine.io.plis;
+    engine.down_timers(start + Duration::from_secs(1));
+    assert_eq!(engine.io.plis, initial + 1);
+    engine.ups.get_mut(ui).unwrap().set_expected_at(-1, start + Duration::from_secs(1));
+    engine.down_timers(start + Duration::from_secs(2));
+    assert_eq!(engine.io.plis, initial + 1);
+}
+
+#[test]
 fn receiver_seeds_keyframes_without_a_subscriber_and_stops_on_keyframe() {
     let start = Instant::now();
     let (mut engine, publisher_tid, di) = peer_stats_allocation_fixture(start);

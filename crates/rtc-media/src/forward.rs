@@ -174,7 +174,24 @@ pub(crate) fn request_pli(
     dirty: &mut Vec<TransportId>,
     now: Instant,
 ) {
-    if up.kind != TrackKind::Video || up.muted {
+    if !up.muted {
+        send_buffer_pli(transports, up, spatial, throttle, io, dirty, now);
+    }
+}
+
+// BufferBase.SetPaused leaves the keyframe seeder running. Dynacast
+// stops it when the layer leaves the expected range. Both paths share
+// the buffer throttle, including across mute and resume.
+fn send_buffer_pli(
+    transports: &mut HashMap<TransportId, Transport>,
+    up: &mut UpTrack,
+    spatial: i32,
+    throttle: &PliThrottle,
+    io: &mut IoCounters,
+    dirty: &mut Vec<TransportId>,
+    now: Instant,
+) {
+    if up.kind != TrackKind::Video {
         return;
     }
     let Some(t) = transports.get_mut(&up.transport).filter(|t| t.usable()) else {
@@ -1840,7 +1857,7 @@ impl MediaEngine {
             }
             for layer in 0..=MAX_SPATIAL {
                 if up.seed_due(layer as usize, now) {
-                    request_pli(
+                    send_buffer_pli(
                         &mut self.transports,
                         up,
                         layer,
