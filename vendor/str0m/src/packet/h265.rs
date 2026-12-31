@@ -248,13 +248,12 @@ impl H265Packetizer {
             if donl.is_some() && i > 0 {
                 buf.push(0);
             }
-            buf.extend_from_slice(&(nal_unit.len() as u16).to_be_bytes());
-            buf.extend_from_slice(nal_unit);
-
-            // Check if we exceeded max size
-            if buf.len() > max_size {
+            // Avoid copying a large parameter set only to fragment it afterwards.
+            if buf.len() + 2 + nal_unit.len() > max_size {
                 return false;
             }
+            buf.extend_from_slice(&(nal_unit.len() as u16).to_be_bytes());
+            buf.extend_from_slice(nal_unit);
         }
 
         true
@@ -419,32 +418,16 @@ impl H265Packetizer {
                 // DON should be N + count. (RFC 7798 §4.4.2)
                 self.increment_donl_by(count as u16);
             } else {
-                // AP exceeds MTU. Fall back to emitting parameter sets as individual
-                // Single NAL Unit packets (RFC 7798 §4.4.1).
-                let vps = self.vps_nalu.take();
-                let sps = self.sps_nalu.take();
-                let pps = self.pps_nalu.take();
-
-                for nal_unit in [&vps, &sps, &pps].into_iter().flatten() {
-                    if nal_unit.len() <= mtu {
-                        if let Some(ref mut donl_value) = self.donl {
-                            // Single NAL with DONL per RFC 7798 §4.4.1:
-                            // [PayloadHdr(2B)] [DONL(2B)] [NAL_payload_data]
-                            self.pkt_buf.clear();
-                            self.pkt_buf
-                                .extend_from_slice(&nal_unit[..H265NALU_HEADER_SIZE]);
-                            self.pkt_buf.extend_from_slice(&donl_value.to_be_bytes());
-                            self.pkt_buf
-                                .extend_from_slice(&nal_unit[H265NALU_HEADER_SIZE..]);
-                            out.push(self.pkt_buf.clone());
-                            *donl_value = donl_value.wrapping_add(1);
-                        } else {
-                            out.push(nal_unit.clone());
-                        }
-                    }
-                    // If parameter set is larger than MTU, we could fragment it as FU, but in practice
-                    // VPS/SPS/PPS are typically small. Silently dropping oversized parameter sets
-                    // is acceptable as a fallback.
+                // Use the normal FU path for large parameter sets as well.
+                for unit in [
+                    self.vps_nalu.take(),
+                    self.sps_nalu.take(),
+                    self.pps_nalu.take(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.emit_unit(&unit, mtu, out);
                 }
             }
 
@@ -455,9 +438,15 @@ impl H265Packetizer {
             self.pps_nalu = None;
         }
 
+        self.emit_unit(nalu, mtu, out);
+    }
+
+    fn emit_unit(&mut self, nalu: &[u8], mtu: usize, out: &mut Vec<Vec<u8>>) {
+        let original_type = H265NALUHeader::new(nalu[0], nalu[1]).nalu_type();
+        let donl_overhead = if self.donl.is_some() { 2 } else { 0 };
         // Single NAL Unit packetization (RFC 7798 §4.4.1).
         // https://datatracker.ietf.org/doc/html/rfc7798#section-4.4.1
-        if nalu.len() <= mtu {
+        if nalu.len() + donl_overhead <= mtu {
             // Write DONL field if enabled (2 bytes after NAL header)
             if let Some(donl_value) = self.donl {
                 self.pkt_buf.clear();
@@ -490,7 +479,6 @@ impl H265Packetizer {
 
         let payload = &nalu[H265NALU_HEADER_SIZE..];
 
-        let donl_overhead = if self.donl.is_some() { 2 } else { 0 };
         let donl_bytes = self.donl.map(u16::to_be_bytes);
 
         // Clamp to buffer capacity to avoid overflow
@@ -4164,6 +4152,25 @@ mod test {
     mod donl_tests {
         use super::*;
 
+        #[test]
+        fn h265_oversized_parameter_set_preserves_donl_and_packet_budget() -> Result<()> {
+            let mut p = H265Packetizer::default();
+            p.with_donl(true);
+            p.packetize(8, &[0x42, 1, 1, 2, 3, 4, 5, 6, 7])?;
+            p.packetize(8, &[0x44, 1, 8])?;
+            let packets = p.packetize(8, &[0x26, 1, 9])?;
+            assert_eq!(
+                packets,
+                [
+                    vec![0x62, 1, 0xa1, 0, 0, 1, 2, 3],
+                    vec![0x62, 1, 0x61, 4, 5, 6, 7],
+                    vec![0x44, 1, 0, 1, 8],
+                    vec![0x26, 1, 0, 2, 9],
+                ]
+            );
+            Ok(())
+        }
+
         /// Test DONL field in single NAL unit packets.
         /// Verifies DONL is added during packetization and removed during depacketization.
         #[test]
@@ -4829,14 +4836,19 @@ mod test {
 
             // Create a large NAL that fits MTU
             let mut large_nalu = vec![0x02, 0x01];
-            large_nalu.extend(vec![0xEE; 1197]); // Total 1199 bytes
+            large_nalu.extend(vec![0xEE; MAX_PACKET_SIZE - 4]);
 
             let packets = packetizer.packetize(MAX_PACKET_SIZE, &large_nalu)?;
 
             // With Vec buffer, large packets within MTU are produced successfully
             assert_eq!(packets.len(), 1);
-            // Packet should have NAL header (2) + DONL (2) + payload (1197)
-            assert_eq!(packets[0].len(), 1199 + 2); // Original + DONL
+            assert_eq!(packets[0].len(), MAX_PACKET_SIZE);
+
+            // One more byte fits before DONL insertion but requires two FUs on wire.
+            large_nalu.push(0xEE);
+            let packets = packetizer.packetize(MAX_PACKET_SIZE, &large_nalu)?;
+            assert_eq!(packets.len(), 2);
+            assert!(packets.iter().all(|p| p.len() <= MAX_PACKET_SIZE));
 
             Ok(())
         }

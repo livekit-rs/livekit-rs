@@ -124,7 +124,6 @@ impl H264Packetizer {
         }
 
         let nalu_type = nalu[0] & NALU_TYPE_BITMASK;
-        let nalu_ref_idc = nalu[0] & NALU_REF_IDC_BITMASK;
 
         if nalu_type == AUD_NALU_TYPE || nalu_type == FILLER_NALU_TYPE {
             return;
@@ -135,25 +134,32 @@ impl H264Packetizer {
             self.pps_nalu = Some(nalu.to_vec());
             return;
         } else if let (Some(sps_nalu), Some(pps_nalu)) = (&self.sps_nalu, &self.pps_nalu) {
-            // Pack current NALU with SPS and PPS as STAP-A
-            let sps_len = (sps_nalu.len() as u16).to_be_bytes();
-            let pps_len = (pps_nalu.len() as u16).to_be_bytes();
-
-            let mut stap_a_nalu = Vec::with_capacity(1 + 2 + sps_nalu.len() + 2 + pps_nalu.len());
-            stap_a_nalu.push(OUTPUT_STAP_AHEADER);
-            stap_a_nalu.extend(sps_len);
-            stap_a_nalu.extend_from_slice(sps_nalu);
-            stap_a_nalu.extend(pps_len);
-            stap_a_nalu.extend_from_slice(pps_nalu);
-            if stap_a_nalu.len() <= mtu {
-                payloads.push(stap_a_nalu);
+            let size = 5 + sps_nalu.len() + pps_nalu.len();
+            if size <= mtu
+                && u16::try_from(sps_nalu.len()).is_ok()
+                && u16::try_from(pps_nalu.len()).is_ok()
+            {
+                let mut stap = Vec::with_capacity(size);
+                stap.push(OUTPUT_STAP_AHEADER);
+                for unit in [sps_nalu, pps_nalu] {
+                    stap.extend_from_slice(&(unit.len() as u16).to_be_bytes());
+                    stap.extend_from_slice(unit);
+                }
+                payloads.push(stap);
+            } else {
+                // Bypass the parameter cache when emitting separate NALs.
+                Self::emit_unit(sps_nalu, mtu, payloads);
+                Self::emit_unit(pps_nalu, mtu, payloads);
             }
-        }
-
-        if self.sps_nalu.is_some() && self.pps_nalu.is_some() {
             self.sps_nalu = None;
             self.pps_nalu = None;
         }
+        Self::emit_unit(nalu, mtu, payloads);
+    }
+
+    fn emit_unit(nalu: &[u8], mtu: usize, payloads: &mut Vec<Vec<u8>>) {
+        let nalu_type = nalu[0] & NALU_TYPE_BITMASK;
+        let nalu_ref_idc = nalu[0] & NALU_REF_IDC_BITMASK;
 
         // Single NALU
         if nalu.len() <= mtu {
@@ -740,6 +746,25 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn h264_stap_overflow_preserves_fragmented_sps_before_pps_and_idr() {
+        let mut p = H264Packetizer::default();
+        let sps = [0x67, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        p.packetize(8, &sps).unwrap();
+        p.packetize(8, &[0x68, 2]).unwrap();
+        let packets = p.packetize(8, &[0x65, 3]).unwrap();
+        assert_eq!(
+            packets,
+            [
+                vec![0x7c, 0x87, 1, 2, 3, 4, 5, 6],
+                vec![0x7c, 0x47, 7, 8, 9],
+                vec![0x68, 2],
+                vec![0x65, 3],
+            ]
+        );
+        assert_eq!(p.packetize(8, &[0x41, 4]).unwrap(), [vec![0x41, 4]]);
     }
 
     #[test]
