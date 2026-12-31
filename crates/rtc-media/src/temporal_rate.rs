@@ -27,7 +27,7 @@ pub(crate) struct Hevc {
 }
 
 impl Hevc {
-    pub(crate) fn observe(&mut self, seq: u16, ts: u32, temporal: usize) -> bool {
+    pub(crate) fn observe(&mut self, seq: u16, ts: u32, temporal: usize, clock: u32) -> bool {
         if temporal >= self.rates.len() {
             return false;
         }
@@ -77,7 +77,7 @@ impl Hevc {
             if counts[3] == MINIMUM[3] {
                 for (i, rate) in self.rates.iter_mut().enumerate() {
                     if i == 0 || counts[i] != counts[i - 1] {
-                        *rate = 90_000.0 / ticks as f32 * counts[i] as f32;
+                        *rate = clock as f32 / ticks as f32 * counts[i] as f32;
                     }
                 }
                 self.frames = Vec::new();

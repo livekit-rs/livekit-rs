@@ -128,6 +128,7 @@ pub(crate) struct Receivers {
 /// needs sequence plus header extensions, the VP9 calculator needs the picture
 /// identifier in the payload, and both need the RTP timestamp.
 pub(crate) struct PacketObs<'a> {
+    clock: u32,
     paused: bool,
     pub(crate) sequence: u64,
     pub(crate) timestamp: u32,
@@ -165,6 +166,7 @@ impl Receivers {
         packet: PacketObs<'_>,
     ) {
         let PacketObs {
+            clock,
             paused,
             sequence,
             timestamp,
@@ -195,7 +197,7 @@ impl Receivers {
             if sample && let Some(temporal) = hevc_temporal(payload) {
                 encoding.using_dd = false;
                 encoding.calculated = encoding.hevc.get_or_insert_with(Default::default)
-                    .observe(sequence as u16, timestamp, usize::from(temporal));
+                    .observe(sequence as u16, timestamp, usize::from(temporal), clock);
             }
             return;
         }
@@ -225,7 +227,7 @@ impl Receivers {
                         packet.temporal,
                         timestamp,
                         &packet.diffs,
-                        90000,
+                        clock,
                     );
                     encoding.calculated = encoding.dd.completed();
                 }
@@ -245,7 +247,7 @@ impl Receivers {
         }
         if codec == Codec::Vp8 && sample {
             if let Some((picture, temporal)) = vp8_header(payload) {
-                encoding.vpx[0].observe(picture, temporal, timestamp, 90000);
+                encoding.vpx[0].observe(picture, temporal, timestamp, clock);
                 encoding.calculated = encoding.vpx[0].completed();
             }
         } else if codec == Codec::Vp9
@@ -253,7 +255,7 @@ impl Receivers {
             && let Some((picture, spatial, temporal)) = vp9_header(payload)
         {
             if let Some(rate) = encoding.vpx.get_mut(spatial) {
-                rate.observe(picture, temporal, timestamp, 90000)
+                rate.observe(picture, temporal, timestamp, clock)
             }
             encoding.calculated = encoding.vpx.iter().all(Vpx::completed);
         }
@@ -309,6 +311,7 @@ impl MediaEngine {
             per_encoding,
             data.params.spec().codec,
             PacketObs {
+                clock: data.params.spec().clock_rate.get(),
                 paused: up.muted,
                 sequence: *data.packet.seq_no,
                 timestamp: data.packet.time.numer() as u32,
@@ -434,6 +437,7 @@ mod receiver_domain_tests {
         values: &'a str0m::rtp::ExtensionValues,
     ) -> PacketObs<'a> {
         PacketObs {
+            clock: 90_000,
             paused: false,
             sequence,
             timestamp,
@@ -441,6 +445,20 @@ mod receiver_domain_tests {
             values,
         }
     }
+    #[test]
+    fn hevc_rates_follow_the_rtp_clock() {
+        let values = Default::default();
+        for (clock, expected) in [(48_000, 30.0), (90_000, 56.25)] {
+            let mut receivers = Receivers::default();
+            for frame in 1..=61u32 {
+                let mut packet = obs(u64::from(frame), frame * 1600, &[0x02, 1, 0x80], &values);
+                packet.clock = clock;
+                receivers.observe(7, 0, false, Codec::H265, packet);
+            }
+            assert_eq!(receivers.rates(0)[0], expected);
+        }
+    }
+
     #[test]
     fn vp8_dd_rejects_truncated_media_but_retains_the_template() {
         let mut receivers = Receivers::default();
