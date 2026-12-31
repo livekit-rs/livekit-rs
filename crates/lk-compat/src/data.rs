@@ -25,13 +25,19 @@ pub const RELIABLE_LABEL: &str = "_reliable";
 pub const LOSSY_LABEL: &str = "_lossy";
 pub const DATA_TRACK_LABEL: &str = "_data_track";
 
+pub mod stream_stats;
+
 pub struct LiveKitDataHandler {
+    pub streams: Arc<stream_stats::StreamStats>,
     rpc: Arc<RpcRegistry>,
 }
 
 impl LiveKitDataHandler {
     pub fn new(rpc: Arc<RpcRegistry>) -> Self {
-        Self { rpc }
+        Self {
+            rpc,
+            streams: Arc::default(),
+        }
     }
 
     /// Message on a `_reliable`/`_lossy` channel: a `DataPacket`.
@@ -65,6 +71,9 @@ impl LiveKitDataHandler {
             && !dp.participant_identity.is_empty()
             && dp.participant_identity != sender.identity.0;
 
+        if let Some(Value::StreamHeader(header)) = &dp.value {
+            self.streams.record(header, dp.destination_identities.len());
+        }
         match dp.value.as_mut() {
             Some(Value::User(u)) => {
                 if sender.hidden {

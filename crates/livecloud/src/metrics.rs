@@ -23,6 +23,7 @@ struct MetricsState {
     node_id: String,
     webhook: Arc<WebhookStats>,
     twirp: Arc<lk_compat::twirp::stats::TwirpStats>,
+    streams: Arc<lk_compat::data::stream_stats::StreamStats>,
 }
 
 pub fn router(
@@ -31,6 +32,7 @@ pub fn router(
     node_id: String,
     webhook: Arc<WebhookStats>,
     twirp: Arc<lk_compat::twirp::stats::TwirpStats>,
+    streams: Arc<lk_compat::data::stream_stats::StreamStats>,
 ) -> Router {
     // `pkg/service/server.go:153-168` hands the exposition handler (`:154`) straight to
     // `&http.Server{Handler: promHandler}` (`:165-167`), with the optional negroni BasicAuth stack
@@ -44,6 +46,7 @@ pub fn router(
         node_id,
         webhook,
         twirp,
+        streams,
     })
 }
 
@@ -193,6 +196,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_room_duration(&mut out, &st.node_id, &s);
     append_peer_connection_states(&mut out, &st.node_id, &st.manager.peer_connection_states());
     append_subscribe_pace(&mut out, &st.node_id, &st.manager.subscribe_pace_shadow());
+    append_streams(&mut out, &st.node_id, &st.streams);
     append_quality(&mut out, &st.node_id, &s);
     append_rtcp_nack(&mut out, &st.node_id, &s);
     append_rtx_capped(&mut out, &st.node_id, &s);
@@ -2603,5 +2607,119 @@ mod fec_metric_tests {
         assert!(out.contains("livekit_fec_total{direction=\"outgoing\",node_id=\"ND_bKCDf4dja9Ck\",node_type=\"SERVER\",type=\"sent\"} 18"));
         assert_eq!(out.matches("# EOF").count(), 1);
         assert!(out.ends_with("# EOF\n"));
+    }
+}
+
+fn append_streams(
+    out: &mut String,
+    node_id: &str,
+    stats: &lk_compat::data::stream_stats::StreamStats,
+) {
+    use lk_compat::data::stream_stats::{BYTES, DESTINATIONS};
+    let rows = stats.snapshot();
+    if rows.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let node = escape(node_id);
+    for (family, bounds) in [("bytes", &BYTES[..]), ("dest_count", &DESTINATIONS[..])] {
+        let name = format!("livekit_datapacket_stream_{family}");
+        let mut started = false;
+        for ((mime, kind), row) in &rows {
+            let (buckets, count, sum) = if family == "bytes" {
+                (&row.bytes.buckets[..], row.bytes.count, row.bytes.sum)
+            } else {
+                (
+                    &row.destinations.buckets[..],
+                    row.destinations.count,
+                    row.destinations.sum,
+                )
+            };
+            if count == 0 {
+                continue;
+            }
+            if !started {
+                out.push_str(&format!("# HELP {name} \n# TYPE {name} histogram\n"));
+                started = true;
+            }
+            let labels = format!(
+                "mime_type=\"{mime}\",node_id=\"{node}\",node_type=\"SERVER\",type=\"{kind}\""
+            );
+            append_histogram_samples(out, &name, &labels, bounds, buckets, count, sum);
+        }
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn datapacket_stream_observes_headers_before_fanout() {
+    use lk_compat::data::{LiveKitDataHandler, RELIABLE_LABEL};
+    use lk_protocol::livekit::{
+        DataPacket,
+        data_packet::Value,
+        data_stream::{Header, header::ContentHeader},
+    };
+    use prost::Message;
+    use rtc_core::{
+        data::{DataHandler, DataSender, DataVerdict},
+        ids::{Identity, ParticipantSid},
+        media_api::DataKind,
+        model::ParticipantKind,
+    };
+    let handler = LiveKitDataHandler::new(Arc::new(lk_compat::rpc::RpcRegistry::new()));
+    let sender = DataSender {
+        sid: &ParticipantSid("PA_1".into()),
+        identity: &Identity("alice".into()),
+        hidden: false,
+        is_agent: false,
+        kind: ParticipantKind::Standard,
+    };
+    let publish = |total_length, destination_identities| {
+        let packet = DataPacket {
+            destination_identities,
+            value: Some(Value::StreamHeader(Header {
+                mime_type: "TeXT/plain".into(),
+                content_header: Some(ContentHeader::TextHeader(Default::default())),
+                total_length,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            handler.inbound(
+                &sender,
+                DataKind::Reliable,
+                RELIABLE_LABEL,
+                &packet.encode_to_vec()
+            ),
+            DataVerdict::Forward { .. }
+        ));
+    };
+    publish(None, vec![]);
+    let mut out = String::from("# EOF\n");
+    append_streams(&mut out, "n", &handler.streams);
+    assert!(!out.contains("datapacket_stream_bytes"));
+    publish(Some(0), vec!["a".into(), "b".into()]);
+    publish(Some(129), vec![]);
+    out.clear();
+    append_streams(&mut out, "n", &handler.streams);
+    let labels = r#"mime_type="text",node_id="n",node_type="SERVER",type="text""#;
+    for (family, suffix, value) in [
+        ("dest_count_count", "", "3"),
+        ("dest_count_sum", "", "2"),
+        ("dest_count_bucket", ",le=\"1\"", "2"),
+        ("bytes_count", "", "2"),
+        ("bytes_sum", "", "129"),
+        ("bytes_bucket", ",le=\"128\"", "1"),
+        ("bytes_bucket", ",le=\"512\"", "2"),
+    ] {
+        assert!(
+            out.contains(&format!(
+                "livekit_datapacket_stream_{family}{{{labels}{suffix}}} {value}\n"
+            )),
+            "{out}"
+        );
     }
 }

@@ -37,6 +37,7 @@ pub struct AppState {
     /// `TwirpRequestStatusReporter` + `TwirpLogger` (`pkg/service/server.go:109-113`): the
     /// per-request `livekit_node_twirp_request_*` observations, read by the metrics listener.
     pub(crate) twirp_stats: Arc<crate::twirp::stats::TwirpStats>,
+    streams: Arc<crate::data::stream_stats::StreamStats>,
     pub(crate) rpc: Arc<RpcRegistry>,
     pub(crate) tokens: Arc<TokenMinter>,
     pub(crate) turn_auth: Arc<TurnAuth>,
@@ -178,6 +179,7 @@ impl CompatServices {
     }
     pub fn assemble(self, net: NetRouter, events: Arc<dyn EventSink>) -> AppState {
         let routing_events = Arc::new(crate::room_control::events::RoutingEvents::new(events));
+        let streams = self.data.streams.clone();
         let deps = RuntimeDeps {
             config: self.config.clone(),
             net,
@@ -246,6 +248,7 @@ impl CompatServices {
             config: self.config,
             keys: self.keys,
             revocations: Arc::new(crate::token_revocation::TokenRevocation::default()),
+            streams,
             twirp_stats: Arc::new(crate::twirp::stats::TwirpStats::new()),
             rpc: self.rpc,
             tokens: self.tokens,
@@ -288,6 +291,10 @@ impl AppState {
     /// (`server.go:200` hands the store to `NewWebTransportHandler`).
     pub fn token_revocations(&self) -> Arc<crate::token_revocation::TokenRevocation> {
         self.revocations.clone()
+    }
+
+    pub fn stream_stats(&self) -> Arc<crate::data::stream_stats::StreamStats> {
+        self.streams.clone()
     }
 
     /// The per-request twirp counters, handed to the metrics listener the way Go's process-wide

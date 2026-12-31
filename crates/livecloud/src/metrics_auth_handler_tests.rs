@@ -109,6 +109,7 @@ async fn actual_handler_matches_fixed_go21_for_all_17_wire_headers() {
                 // never dispatched, as the pinned Go binary does.
                 webhook: Arc::new(WebhookStats::new()),
                 twirp: Arc::new(lk_compat::twirp::stats::TwirpStats::new()),
+                streams: Arc::default(),
                 basic_auth: Some((
                     case["username"].as_str().unwrap().into(),
                     case["password"].as_str().unwrap().into(),
@@ -288,6 +289,7 @@ async fn forward_stats_shared_collector_reaches_actual_metrics_handler_and_node_
             node_id: "ND_forward_owned".into(),
             webhook: webhook.clone(),
             twirp: Arc::new(lk_compat::twirp::stats::TwirpStats::new()),
+            streams: Arc::default(),
             basic_auth: None,
         }),
         HeaderMap::new(),
@@ -395,6 +397,7 @@ async fn scrape(manager: &RoomManager, node_id: &str) -> String {
             node_id: node_id.into(),
             webhook: Arc::new(WebhookStats::new()),
             twirp: Arc::new(lk_compat::twirp::stats::TwirpStats::new()),
+            streams: Arc::default(),
             basic_auth: None,
         }),
         HeaderMap::new(),

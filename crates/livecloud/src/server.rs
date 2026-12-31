@@ -1025,6 +1025,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
             cfg.node_id.clone(),
             webhook_stats.clone(),
             state.twirp_stats(),
+            state.stream_stats(),
         );
         let shutdown = Shutdown(stop_rx.clone());
         listeners.push(tokio::spawn(async move {
