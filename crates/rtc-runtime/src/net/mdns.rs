@@ -233,6 +233,13 @@ fn response_ip(packet: &[u8], name: &str) -> Option<IpAddr> {
     }
     let questions = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let answers = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    // Pion Conn.readLoop dispatches question-heavy messages to the
+    // responder, even when they carry known answers.
+    if questions > answers || answers == 0 {
+        return None;
+    }
+    let authorities = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+    let additional = u16::from_be_bytes([packet[10], packet[11]]) as usize;
     let mut offset = 12;
     for _ in 0..questions {
         let (_, next) = read_name(packet, offset)?;
@@ -241,7 +248,10 @@ fn response_ip(packet: &[u8], name: &str) -> Option<IpAddr> {
             return None;
         }
     }
-    for _ in 0..answers {
+    // Check record boundaries throughout the datagram before accepting
+    // the first match. Only the answer section resolves ICE candidates.
+    let mut matched = None;
+    for index in 0..answers + authorities + additional {
         let (owner, next) = read_name(packet, offset)?;
         offset = next;
         if offset + 10 > packet.len() {
@@ -254,25 +264,26 @@ fn response_ip(packet: &[u8], name: &str) -> Option<IpAddr> {
         if end > packet.len() {
             return None;
         }
-        if owner.eq_ignore_ascii_case(name) {
-            let rdata = &packet[offset..end];
-            if record == 1 && rdata.len() == 4 {
-                return Some(IpAddr::from([rdata[0], rdata[1], rdata[2], rdata[3]]));
-            }
-            if record == 28 && rdata.len() == 16 {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(rdata);
-                return Some(IpAddr::V6(Ipv6Addr::from(octets)));
-            }
+        let address = match record {
+            1 => Some(IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(&packet[offset..end]).ok()?,
+            ))),
+            28 => Some(IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(&packet[offset..end]).ok()?,
+            ))),
+            _ => None,
+        };
+        if index < answers && matched.is_none() && owner.eq_ignore_ascii_case(name.as_bytes()) {
+            matched = address;
         }
         offset = end;
     }
-    None
+    matched
 }
 
 /// DNS name decoder with compression-pointer support.
-fn read_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
+fn read_name(packet: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    let mut name = Vec::new();
     let mut offset = start;
     let mut next = None;
     let mut jumps = 0;
@@ -287,7 +298,15 @@ fn read_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
                 let from = offset + 1;
                 let to = from.checked_add(len as usize)?;
                 let label = packet.get(from..to)?;
-                labels.push(String::from_utf8_lossy(label).into_owned());
+                // Match dnsmessage.Name unpacking without collapsing a
+                // dotted label into two labels or replacing non-UTF8 bytes.
+                if !name.is_empty() {
+                    name.push(b'.');
+                }
+                if label.contains(&b'.') || name.len() + label.len() >= 254 {
+                    return None;
+                }
+                name.extend_from_slice(label);
                 offset = to;
             }
             0xc0 => {
@@ -295,7 +314,7 @@ fn read_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
                 let pointer = (((len & 0x3f) as usize) << 8) | low as usize;
                 next.get_or_insert(offset + 2);
                 jumps += 1;
-                if jumps > 16 || pointer >= packet.len() {
+                if jumps > 10 || pointer >= packet.len() {
                     return None;
                 }
                 offset = pointer;
@@ -303,7 +322,7 @@ fn read_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
             _ => return None,
         }
     }
-    Some((labels.join("."), next.unwrap_or(offset)))
+    Some((name, next.unwrap_or(offset)))
 }
 
 #[cfg(test)]
@@ -495,6 +514,30 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)))
         );
         assert_eq!(response_ip(&packet, "other.local"), None);
+    }
+
+    #[test]
+    fn only_complete_answer_messages_resolve_candidates() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+        let reply = test_support::responder_answer("peer.local", ip);
+        let mut dotted = reply.clone();
+        dotted[12] = 10;
+        dotted[17] = b'.';
+        assert_eq!(response_ip(&dotted, "peer.local"), None);
+        let mut probe = reply[..12].to_vec();
+        probe[5] = 2;
+        for record in [RecordType::A, RecordType::Aaaa] {
+            probe.extend_from_slice(&query_packet("peer.local", record)[12..]);
+        }
+        probe.extend_from_slice(&reply[12..]);
+        assert_eq!(response_ip(&probe, "peer.local"), None);
+        for count in [7, 9, 11] {
+            let mut packet = reply.clone();
+            packet[count] += 1;
+            assert_eq!(response_ip(&packet, "peer.local"), None);
+            packet.extend_from_slice(&reply[12..]);
+            assert_eq!(response_ip(&packet, "peer.local"), Some(ip));
+        }
     }
 
     #[tokio::test]
