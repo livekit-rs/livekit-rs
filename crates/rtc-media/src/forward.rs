@@ -3918,7 +3918,6 @@ impl MediaEngine {
             s.primary_expected,
             s.primary_received,
             s.primary_padding,
-            s.primary_out_of_order,
         );
     }
 
