@@ -152,13 +152,11 @@ impl Receiver {
             self.changed_at = previous.changed_at;
             self.structure_frame = previous.frame;
         }
-        let mut mask_changed = false;
         if let Some(mask) = values.user_values.get::<super::PendingMask>() {
             // Reconstruct the rejected packet's position relative to this
             // packet, which may itself have arrived out of order.
             let position = source_position + mask.offset;
             if self.active_sequence.is_none_or(|old| position > old) {
-                mask_changed = self.active != mask.active;
                 self.active = mask.active;
                 self.active_sequence = Some(position);
             }
@@ -194,7 +192,9 @@ impl Receiver {
         } else {
             self.structure.clone()?
         };
-        let mut active_targets_updated = updated || pending.is_some() || (mask_changed && !restarted);
+        // Filtered packets update the source state only. Go reports an
+        // update on the packet carrying the structure or new mask itself.
+        let mut active_targets_updated = updated;
         if let Some(active) = dd.active
             && self.active_sequence.is_none_or(|old| source_position > old)
         {

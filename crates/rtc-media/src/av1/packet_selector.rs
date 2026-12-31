@@ -34,6 +34,7 @@ pub(crate) struct Selector {
     keyframe: Option<u64>,
     valid: bool,
     target_layers: Vec<(u8, u8)>,
+    active_targets: u32,
     decodable: u8,
     marker_timestamp: u64,
     wrapper: FrameNumberWrapper,
@@ -57,7 +58,7 @@ impl Selector {
         // before returning, even if the forwarded spatial layer did not move.
         self.decodable = 0;
         for (target, &(s, _)) in self.target_layers.iter().enumerate() {
-            if parsed.active & (1 << target) != 0
+            if self.active_targets & (1 << target) != 0
                 && (parsed.structure.chains == 0
                     || parsed
                         .structure
@@ -74,6 +75,7 @@ impl Selector {
     pub fn restart(&mut self) {
         self.decodable = 0;
         self.target_layers.clear();
+        self.active_targets = 0;
         self.marker_timestamp = 0;
         self.state = Default::default();
         self.valid = false;
@@ -114,6 +116,12 @@ impl Selector {
             self.valid = true;
             self.keyframe = Some(parsed.keyframe);
         }
+        // A late keyframe installs its own targets even when the source
+        // parser has already seen a newer mask. Retain the subscriber's
+        // mask until another update actually reaches this selector.
+        if parsed.active_targets_updated && let Some(mask) = dd.active {
+            self.active_targets = mask;
+        }
         if !dropped && self.keyframe != Some(parsed.keyframe) {
             self.state.record_source_decision(parsed.frame, false);
             self.valid = false;
@@ -124,8 +132,8 @@ impl Selector {
             packet_layers: vec![],
             packet_frames: vec![],
             structure: parsed.structure.clone(),
-            active_targets: parsed.active,
-            frame_target_masks: vec![parsed.active],
+            active_targets: self.active_targets,
+            frame_target_masks: vec![self.active_targets],
             units: vec![],
             highest: i32::from(dd.dependency.spatial),
             temporal: dd.dependency.temporal,
@@ -325,4 +333,27 @@ mod original_wrapper_oracle {
             "source early/late/unknown references and every GOP offset transition required"
         );
     }
+}
+
+#[test]
+fn late_structure_restores_subscriber_targets_until_the_next_mask_update() {
+    use super::{PacketReceiver, RawDescriptor};
+    let mut rx = PacketReceiver::default();
+    let mut selector = Selector::default();
+    let now = std::time::Instant::now();
+    let mut receive = |seq: u8, raw: &[u8]| {
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(RawDescriptor(Arc::from(raw)));
+        let parsed = rx.parse(&ext, seq.into(), now, false).unwrap();
+        let selected = selector.select(&parsed, 0, 0, true, 0, u64::from(seq) * 3000);
+        (parsed.active, selected.is_some())
+    };
+    let key = |seq| [0xc0, 0, seq, 0x80, 1, 0xba, 0x20];
+    assert_eq!(receive(1, &key(1)), (3, true));
+    assert_eq!(receive(3, &[0xc0, 0, 3, 64]), (0, false));
+    // The upstream mask stays at zero. The late key carries its own mask.
+    assert_eq!(receive(2, &key(2)), (0, true));
+    assert_eq!(receive(4, &[0xc0, 0, 4]), (0, true));
+    assert_eq!(receive(5, &[0xc0, 0, 5, 70]), (3, true));
+    assert_eq!(receive(6, &[0xc0, 0, 6, 64]), (0, false));
 }
