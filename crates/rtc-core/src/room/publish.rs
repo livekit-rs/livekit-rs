@@ -1614,6 +1614,12 @@ impl Room {
             published_spec(info, cid)
         } else if let Some(d) = p.deferred_publications.iter().find(|d| &d.info.sid == track_sid) {
             published_spec(&d.info, &d.pending.request.cid)
+        } else if let Some(head) = p.pending.iter().find(|t| {
+            &t.info.sid == track_sid && t.info.kind == TrackKind::Video
+        }) {
+            // BindTrack consumes the spec cached by ExpectTrack before the
+            // receiver is registered. Only the current declaration owns it.
+            published_spec(&head.info, &head.request.cid)
         } else {
             return;
         };

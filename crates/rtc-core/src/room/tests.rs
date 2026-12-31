@@ -8573,7 +8573,7 @@ fn old_public_update_video_pending_matching_kind_dimensions_no_callback() {
         let owner = room.join(params("alice", 16, true), now).unwrap();
         let transport = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
         let sid = video_owner_track(&mut room, now, &owner, transport, kind, false);
-        for _ in 0..2 {
+        for attempt in 0..2 {
             video_owner_request(&mut room, &owner, &sid, 1280, 720, now);
             if kind != TrackKind::Video {
                 assert!(signals_to(&room.take_effects(), &owner.sid).iter().any(|s| matches!(
@@ -8581,7 +8581,17 @@ fn old_public_update_video_pending_matching_kind_dimensions_no_callback() {
                 )));
                 continue;
             }
-            assert!(room.take_effects().is_empty());
+            let effects = room.take_effects();
+            if attempt == 0 {
+                assert!(matches!(
+                    effects.as_slice(),
+                    [Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
+                        if track.sid == sid && track.cid == "video-owner-update"
+                            && track.dimensions == (1280, 720)
+                ));
+            } else {
+                assert!(effects.is_empty());
+            }
         }
         video_owner_bind(&mut room, now, &owner, transport, kind);
         room.take_effects();
