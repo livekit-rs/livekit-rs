@@ -613,39 +613,17 @@ fn track_config_out(v: &core::TrackConfigPolicy) -> pb::TrackEgressConfig {
         webhooks: v.webhooks.iter().map(webhook_out).collect(),
     }
 }
-/// The v2 `participant_egress`/`track_egress` alternatives are mirrored (`RoomInternal` fields 9/10
-/// are what the publish-time builders read). The v2 `room_egress` alternative is a whole
-/// `StartEgressRequest`, which has no core model, so it is carried as its own wire encoding and
-/// re-emitted by `room_egress_out`; that keeps it present for the create-only launch that reads it.
-///
-/// A present-but-empty `StorageConfig` collapses to unset here, as it already does on the v1 legs
-/// through `storage_in!`; every other field of the mirrored pair round-trips.
+/// Keep the v2 room request in wire form for create-only launch and JWT refresh.
+/// The workspace protobuf encoder preserves signed zero on implicit doubles.
 pub fn room_egress_in(v: &pb::RoomEgress) -> core::AutomaticRecording {
     use prost::Message;
-    fn room_wire(request: &pb::StartEgressRequest) -> Vec<u8> {
-        // Prost elides both signs of zero. Go preserves -0 in the advanced
-        // options, including across the opaque room policy used by JWT refresh.
-        if let Some(pb::start_egress_request::Encoding::Advanced(options)) = &request.encoding
-            && options.key_frame_interval.to_bits() == (-0.0_f64).to_bits()
-        {
-            let mut base = request.clone();
-            base.encoding = None;
-            let mut wire = base.encode_to_vec();
-            let mut advanced = options.encode_to_vec();
-            prost::encoding::double::encode(10, &options.key_frame_interval, &mut advanced);
-            prost::encoding::bytes::encode(6, &advanced, &mut wire);
-            wire
-        } else {
-            request.encode_to_vec()
-        }
-    }
     core::AutomaticRecording {
         room: v.room.as_ref().map(composite_in),
         participant: v.participant.as_ref().map(participant_in),
         tracks: v.tracks.as_ref().map(track_in),
         participant_config: v.participant_egress.as_ref().map(participant_config_in),
         track_config: v.track_egress.as_ref().map(track_config_in),
-        room_egress_wire: v.room_egress.as_ref().map(room_wire),
+        room_egress_wire: v.room_egress.as_ref().map(Message::encode_to_vec),
     }
 }
 /// The create request and RoomInternal use different names for the same
@@ -1195,6 +1173,32 @@ fn validate_shape(cfg: EgressShape<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn room_policy_encodes_key_frame_interval_once_like_go() {
+        for (interval, expected) in [
+            (0.0, &[0x32, 0][..]),
+            (-0.0, &[0x32, 9, 0x51, 0, 0, 0, 0, 0, 0, 0, 0x80]),
+            (2.5, &[0x32, 9, 0x51, 0, 0, 0, 0, 0, 0, 4, 0x40]),
+        ] {
+            let config = pb::RoomEgress {
+                room_egress: Some(pb::StartEgressRequest {
+                    encoding: Some(pb::start_egress_request::Encoding::Advanced(
+                        pb::EncodingOptions {
+                            key_frame_interval: interval,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                room_egress_in(&config).room_egress_wire.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
     #[test]
     fn v2_launch_preserves_empty_storage_and_absent_siblings() {
         let outputs = vec![
