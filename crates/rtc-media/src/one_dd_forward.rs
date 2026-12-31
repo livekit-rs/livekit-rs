@@ -518,6 +518,12 @@ impl MediaEngine {
             }
             let cap = down.forwarded_temporal_limit(up);
             let previous_temporal = down.one_dd.temporal;
+            if down.current != spatial && key {
+                let tid = parsed.as_ref().map(PacketParsed::temporal)
+                    .or_else(|| vp8_fields.map(|fields| fields.temporal))
+                    .unwrap_or(temporal);
+                down.seed_simulcast_temporal(down.current, spatial, tid);
+            }
             let late = down.av1_packet_sequences.is_late(sequence);
             let mut rewritten = None;
             let selected = if let (Some(header), Some(parsed)) = (vp8_header, &parsed)

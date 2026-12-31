@@ -838,6 +838,16 @@ impl DownTrack {
         switch_on_keyframe(self.current, self.target, layer, key)
     }
 
+    /// Simulcast.Select initializes the new RID from its keyframe before
+    /// SelectTemporal runs. The separate overshoot correction changes only
+    /// spatial when the returning RID lies below the requested transition.
+    pub(crate) fn seed_simulcast_temporal(&mut self, from: i32, to: i32, tid: u8) {
+        let correcting = from > self.max_spatial && to <= self.max_spatial && to < self.target;
+        if from != to && !correcting {
+            self.one_dd.temporal = tid;
+        }
+    }
+
     fn commit_simulcast_layer(&mut self, layer: i32) {
         // Simulcast.Select locks the selector at the subscription ceiling,
         // but Base.CheckSync still uses the allocator's requested RID. Only
@@ -1469,9 +1479,7 @@ impl DownTrack {
         // The RTP clock waits for a forwarded frame. Once the codec
         // switched, loss on that same source already exempts a picture.
         let source_gap = source_gap && (!self.resync || self.vp8_rebased);
-        if self.current != before {
-            self.one_dd.temporal = frame.layer_index;
-        }
+        self.seed_simulcast_temporal(before, self.current, frame.layer_index);
         if switched || self.current != before {
             self.vp8_rebased = false;
         }
@@ -2908,6 +2916,30 @@ mod tests {
         down.reset_vp8_dd();
         let switched = send(&mut down, 4, 8, 9, true, false, false).unwrap();
         assert_eq!(&*switched, &[0x90, 0xf0, 0x80, 129, 1, 0xa1, 0x55]);
+    }
+
+    #[test]
+    fn simulcast_switch_seeds_temporal_before_the_keyframe_marker() {
+        let now = Instant::now();
+        let mut down = video(now);
+        down.current = 0;
+        down.target = 1;
+        down.max_spatial = 1;
+        down.one_dd.temporal = 2;
+        assert_eq!(down.one_dd_spatial(1, true, now), Some(1));
+        down.seed_simulcast_temporal(down.current, 1, 0);
+        // The first fragment must not inherit T2 until the marker arrives.
+        assert_eq!(down.select_vp8_packet(0, false, true, 1, false), 1);
+        down.commit_one_dd_selection(1, 1, now);
+        down.seed_simulcast_temporal(down.current, 1, 0);
+        assert_eq!(down.select_vp8_packet(0, false, false, 0, false), 1);
+        assert_eq!(down.one_dd.temporal, 1);
+
+        down.current = 2;
+        down.target = 2;
+        assert_eq!(down.one_dd_spatial(1, true, now), Some(1));
+        down.seed_simulcast_temporal(down.current, 1, 0);
+        assert_eq!(down.one_dd.temporal, 1);
     }
 
     #[test]
