@@ -10528,6 +10528,43 @@ fn terminal_data_slot_is_two_bits_and_send_selects_terminal_primary_before_secon
 }
 
 #[test]
+fn whip_data_close_selects_next_raw_writer_without_labeled_reconnect() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Single, now);
+    engine.transports.get_mut(&tid).unwrap().spec.one_shot = true;
+    let mut open = |label: &str| {
+        let t = engine.transports.get_mut(&tid).unwrap();
+        let id = t.rtc.sdp_api().add_channel(label.into());
+        engine.on_channel_open(tid, id, label.into());
+        id
+    };
+    let reliable = open("_reliable");
+    let first = open("");
+    let second = open("custom");
+    let lossy = open("_lossy");
+    assert_eq!(
+        engine.transports[&tid].channel_for(DataKind::Reliable),
+        Some((first, DataKind::Reliable))
+    );
+    engine.handle_event(tid, str0m::Event::ChannelClose(first), now);
+    assert_eq!(
+        engine.transports[&tid].channel_for(DataKind::Lossy),
+        Some((second, DataKind::Reliable))
+    );
+    for id in [second, reliable, lossy] {
+        engine.handle_event(tid, str0m::Event::ChannelClose(id), now);
+    }
+    for kind in [DataKind::Reliable, DataKind::Lossy] {
+        assert!(engine.transports[&tid].channel_for(kind).is_none());
+        engine.send_data(&"PA_test".into(), kind, b"missing raw writer");
+    }
+    let mut events = Vec::new();
+    engine.drain_events(&mut events);
+    assert!(!events.iter().any(|e| matches!(e, MediaEvent::DataSendError { .. })));
+}
+
+#[test]
 fn terminal_data_slot_new_open_and_transport_removal_do_not_replay_old_rights() {
     let now = Instant::now();
     let mut engine = engine(now);

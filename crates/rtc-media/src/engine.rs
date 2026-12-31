@@ -1658,7 +1658,10 @@ impl MediaEngine {
                     {
                         t.data_track_writer = None;
                     }
-                    if let Some(kind) = kind
+                    // One-shot sends only use raw channels. An empty raw
+                    // list is unavailable, even if a labeled writer closed.
+                    if !t.spec.one_shot
+                        && let Some(kind) = kind
                         && t.channel_for(kind).is_none()
                     {
                         t.closed_data_kinds[crate::transport::Transport::data_kind_index(kind)] =
