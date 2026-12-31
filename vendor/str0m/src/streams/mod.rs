@@ -673,6 +673,7 @@ impl Streams {
             }
 
             Some(SenderFeedback {
+                source_id: s.receive_source_id(),
                 mid: s.mid(),
                 rid: s.rid(),
                 received_at: at,

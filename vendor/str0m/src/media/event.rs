@@ -510,6 +510,9 @@ pub struct AppSpecificFeedback {
 /// Incoming feedback from a sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SenderFeedback {
+    /// Receive stream generation that accepted this report, even when SSRC is reused.
+    pub source_id: u64,
+
     /// The media identifier this feedback is for.
     pub mid: Mid,
 

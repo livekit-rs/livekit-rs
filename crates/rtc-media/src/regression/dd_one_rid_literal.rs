@@ -207,8 +207,10 @@ pub(super) fn inject_reports(engine: &mut MediaEngine, tid: TransportId, mid: Mi
     let mut direct = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
     for (rid, ts) in [("q", 30000), ("f", 90000)] {
         let rid = Rid::from(rid);
-        let ssrc = direct.stream_rx_by_mid(mid, Some(rid)).unwrap().ssrc();
+        let stream = direct.stream_rx_by_mid(mid, Some(rid)).unwrap();
+        let ssrc = stream.ssrc();
         reports.push(SenderFeedback {
+            source_id: stream.receive_source_id(),
             mid,
             rid: Some(rid),
             received_at: now,

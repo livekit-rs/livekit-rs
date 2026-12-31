@@ -64,8 +64,12 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
     let old = tx.stream_tx_by_mid(mids[0], None).unwrap().ssrc();
     let current = tx.stream_tx_by_mid(mids[1], None).unwrap().ssrc();
     let ui = engine.up_by_mid[&(tid, mids[1])];
+    let source_id = engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
+        .expect_stream_rx(current, None, mids[1], None)
+        .receive_source_id();
     let feedback = |mid, rid, ssrc| {
         Event::SenderFeedback(str0m::media::SenderFeedback {
+            source_id,
             mid,
             rid,
             received_at: now,
@@ -94,6 +98,13 @@ fn reference_state_rebind_distinguishes_same_receiver_from_new_mid() {
         engine.downs.get(di).unwrap().reference_state(),
         (None, [false; 3])
     );
+    // A restart can reuse the entire MID/RID/SSRC tuple while feedback is queued.
+    let mut stale = feedback(mids[1], None, current);
+    let Event::SenderFeedback(ref mut report) = stale else { unreachable!() };
+    report.source_id = source_id.wrapping_sub(1);
+    engine.handle_event(tid, stale, now);
+    assert!(engine.ups.get(ui).unwrap().publisher_report(*current).is_none());
+    assert_eq!(engine.downs.get(di).unwrap().reference_state(), (None, [false; 3]));
     // Go releases reference demand on receipt even if the NTP field is
     // zero. The same report still cannot align two simulcast clocks.
     let mut zero = feedback(mids[1], None, current);

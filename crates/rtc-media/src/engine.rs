@@ -1760,11 +1760,19 @@ impl MediaEngine {
                 }
             }
             Event::SenderFeedback(f) => {
-                // A retired native stream can still deliver a queued report.
-                // Apply the same source check as RTP before updating any clocks.
-                if self.transports.get(&tid)
-                    .and_then(|t| t.remote_info.get(&f.mid))
+                // A queued report can outlive a receiver restart even when
+                // the new stream reuses the entire MID/RID/SSRC tuple.
+                let Some(transport) = self.transports.get_mut(&tid) else {
+                    return;
+                };
+                if transport.remote_info.get(&f.mid)
                     .is_some_and(|info| !info.accepts_source(*f.sender_info.ssrc, f.rid))
+                    || transport.rtc.direct_api().stream_rx(&f.sender_info.ssrc)
+                        .is_none_or(|stream| {
+                            stream.receive_source_id() != f.source_id
+                                || stream.mid() != f.mid
+                                || stream.rid() != f.rid
+                        })
                 {
                     return;
                 }
