@@ -336,6 +336,17 @@ fn case(with_dd: bool, require_original: bool) {
         }
         assert_eq!(matched, 3);
     }
+    // SDP order can change without replacing a receiver. Normalized q/h/f
+    // still name the same three SRTP buffers and their completed FPS samples.
+    let up = engine.ups.get_mut(ui).unwrap();
+    let at = start + Duration::from_secs(16);
+    let generation = up.bitrate_observation().generation;
+    up.renegotiate_receiver(vec!["f".into(), "q".into(), "h".into()], false, at);
+    assert_eq!(up.source_rates.test_source_ids(), identities);
+    assert_eq!(std::array::from_fn(|slot| up.temporal_rates(slot)), observed);
+    assert_eq!(up.bitrate_observation().generation, generation);
+    up.renegotiate_receiver(up.sdp_rids.clone(), true, at);
+    assert_eq!(up.source_rates.test_source_ids(), [None; 3]);
     engine.handle_command(
         MediaCommand::UnpublishTrack {
             track_sid: sid.clone(),

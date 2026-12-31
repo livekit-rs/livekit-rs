@@ -638,12 +638,31 @@ impl UpTrack {
             self.reset_video_source();
         }
         if new_receiver || self.sdp_rids != rids {
-            // Sender clocks belong to a receiver and its RID mapping, not the SID.
-            self.publisher_reports = [None; 3];
-            self.seeders = Default::default();
-            self.one_dd = Default::default();
+            // GetSpatialLayerForRid uses normalized RID order. A re-offer
+            // can reorder the SDP list without changing any receive buffer.
+            let previous = layers::rid_space_from_sdp(&self.sdp_rids);
+            let next = layers::rid_space_from_sdp(rids);
+            if !new_receiver && previous == next {
+                return;
+            }
+            // An additional simulcast encoding does not replace its siblings.
+            // Never carry a clock or DD parser into a newly occupied slot.
+            if !new_receiver && self.source_rates.per_encoding() {
+                for slot in 0..3 {
+                    if previous[slot].is_empty() || previous[slot] != next[slot] {
+                        self.publisher_reports[slot] = None;
+                        self.seeders[slot] = Default::default();
+                        self.one_dd.reset_layer(slot);
+                        self.source_rates.reset_layer(slot);
+                    }
+                }
+            } else {
+                self.publisher_reports = [None; 3];
+                self.seeders = Default::default();
+                self.one_dd = Default::default();
+                self.source_rates = Default::default();
+            }
             self.media_sizes = Default::default();
-            self.source_rates = Default::default();
             self.red_chain = Default::default();
             self.reset_cost_measurements(now);
         }

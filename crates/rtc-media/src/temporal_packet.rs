@@ -136,6 +136,10 @@ pub(crate) struct PacketObs<'a> {
     pub(crate) values: &'a str0m::rtp::ExtensionValues,
 }
 impl Receivers {
+    pub(crate) fn reset_layer(&mut self, layer: usize) {
+        self.encodings[layer] = Encoding::default();
+    }
+
     // BufferBase recreates a negotiated DD calculator even after VP8/VP9
     // fell back to payload headers. Payload-only calculators survive the
     // restart, with the completion notification armed again.
@@ -659,6 +663,25 @@ mod receiver_domain_tests {
             up.spec.codecs[0].layer_mode = VideoLayerMode::OneSpatialLayerPerStream;
             assert!(up.rate_is_per_encoding(Some("f".into())));
         }
+    }
+
+    #[test]
+    fn rid_expansion_retains_only_unchanged_receiver_slots() {
+        let now = std::time::Instant::now();
+        let mut up = crate::uptrack::svc_tests::track(now);
+        up.renegotiate_receiver(vec!["q".into(), "f".into()], false, now);
+        for slot in 0..2 {
+            up.source_rates.observe(
+                10 + slot as u64,
+                slot,
+                true,
+                Codec::Vp9,
+                obs(1, 3000, &payload(1), &Default::default()),
+            );
+        }
+        // Adding h keeps q at S0 but replaces f at S1.
+        up.renegotiate_receiver(vec!["q".into(), "h".into(), "f".into()], false, now);
+        assert_eq!(up.source_rates.test_source_ids(), [Some(10), None, None]);
     }
 
     #[test]
