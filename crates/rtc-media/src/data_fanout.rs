@@ -238,6 +238,14 @@ impl MediaEngine {
                 }
                 return true;
             };
+            // Resolve once after admission so retries reuse the same raw bytes.
+            // Keep the full envelope for the room's joining replay queue.
+            if t.spec.one_shot {
+                let Some(raw) = (self.user_payload_decoder)(&write.value.payload) else {
+                    return true;
+                };
+                write.value.payload = raw;
+            }
             write.target = Some((tid, cid));
         }
         let (tid, cid) = write.target.expect("resolved captured writer");

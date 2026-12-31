@@ -887,6 +887,12 @@ impl Transport {
     /// Use the negotiated channel with the requested reliability semantics.
     /// A missing reliable channel must never downgrade delivery to lossy.
     pub(crate) fn channel_for(&self, kind: DataKind) -> Option<(ChannelId, DataKind)> {
+        if self.spec.one_shot {
+            // Both delivery classes use the first unlabeled writer in open order.
+            return self.channels.iter()
+                .find(|c| c.kind.is_none() && c.label != LABEL_DATA_TRACK)
+                .map(|c| (c.id, DataKind::Reliable));
+        }
         let kind = kind.delivery_class();
         self.channels
             .iter()

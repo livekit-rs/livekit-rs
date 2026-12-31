@@ -34,7 +34,15 @@ pub enum DataVerdict {
     Consumed,
 }
 
+/// Extract a user message for a peer that speaks raw SCTP instead of DataPacket.
+pub type UserPayloadDecoder = fn(&[u8]) -> Option<Vec<u8>>;
+
 pub trait DataHandler: Send + Sync + 'static {
+    /// One-shot transports only accept user payloads. Fail closed without a codec.
+    fn user_payload_decoder(&self) -> UserPayloadDecoder {
+        |_| None
+    }
+
     /// Extract the reliable envelope sequence before payload policy or RPC side
     /// effects. Zero means unsequenced or invalid. Sequenced adapters override it.
     fn reliable_sequence(&self, _label: &str, _raw: &[u8]) -> u32 {

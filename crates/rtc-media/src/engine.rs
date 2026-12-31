@@ -211,6 +211,7 @@ impl std::ops::AddAssign for FecCounters {
 
 pub struct MediaEngine {
     pub(crate) cfg: MediaEngineConfig,
+    pub(crate) user_payload_decoder: rtc_core::data::UserPayloadDecoder,
     pub(crate) allocator_estimate_clock: Option<fn() -> Instant>,
     pub(crate) audio_params: AudioLevelParams,
     crypto: Arc<CryptoProvider>,
@@ -275,6 +276,11 @@ impl MediaEngine {
         Ok(Self::with_cert(config, out, cert, now))
     }
 
+    pub fn with_user_payload_decoder(mut self, decode: rtc_core::data::UserPayloadDecoder) -> Self {
+        self.user_payload_decoder = decode;
+        self
+    }
+
     /// Configure dispatch timing for receiver estimates and send-side target changes.
     pub fn with_receiver_estimate_clock(self, clock: fn() -> Instant) -> Self {
         self.with_allocator_estimate_clock(clock)
@@ -300,6 +306,7 @@ impl MediaEngine {
         let level_interval = audio_params.update_interval;
         MediaEngine {
             cfg: config,
+            user_payload_decoder: |_| None,
             allocator_estimate_clock: None,
             audio_params,
             crypto: Arc::new(rtc_crypto::provider()),

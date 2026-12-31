@@ -2729,8 +2729,9 @@ impl MediaEngine {
             ));
         }
         t.channels.retain(|c| c.id != id);
+        let raw = t.spec.one_shot && kind.is_none() && label != LABEL_DATA_TRACK;
         t.channels.push(ChannelEntry { id, label, kind });
-        if let Some(kind) = kind {
+        if let Some(kind) = kind.or_else(|| raw.then_some(DataKind::Reliable)) {
             t.ordinary_data_writers.insert(
                 id,
                 crate::ordinary_data_writer::Writer::new(
@@ -2744,6 +2745,8 @@ impl MediaEngine {
                     now,
                 ),
             );
+        }
+        if let Some(kind) = kind {
             t.closed_data_kinds[crate::transport::Transport::data_kind_index(kind)] = false;
             t.opened_data_kinds[crate::transport::Transport::data_kind_index(kind)] = true;
         }

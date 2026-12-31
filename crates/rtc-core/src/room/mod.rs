@@ -482,6 +482,10 @@ impl Room {
         self.room_proto_cache.clone().unwrap_or_else(|| self.info())
     }
 
+    pub fn user_payload_decoder(&self) -> crate::data::UserPayloadDecoder {
+        self.data.user_payload_decoder()
+    }
+
     /// Room-lifetime data-channel bytes and message count, including malformed
     /// accepted messages. Transport/SCTP framing and denied senders are excluded.
     pub fn data_traffic_in(&self) -> (u64, u64) {

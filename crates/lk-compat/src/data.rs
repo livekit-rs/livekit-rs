@@ -232,9 +232,16 @@ fn destinations(dp: &pb::DataPacket) -> (Vec<Identity>, Vec<ParticipantSid>) {
 }
 
 impl DataHandler for LiveKitDataHandler {
+    fn user_payload_decoder(&self) -> rtc_core::data::UserPayloadDecoder {
+        |raw| match lk_protocol::wire::decode::<pb::DataPacket>(raw).ok()?.value {
+            Some(Value::User(user)) => Some(user.payload),
+            _ => None,
+        }
+    }
+
     fn reliable_sequence(&self, label: &str, raw: &[u8]) -> u32 {
         match label {
-            RELIABLE_LABEL | LOSSY_LABEL | "" => {
+            RELIABLE_LABEL | LOSSY_LABEL => {
                 lk_protocol::wire::decode::<pb::DataPacket>(raw).map_or(0, |packet| packet.sequence)
             }
             _ => 0,
@@ -249,7 +256,7 @@ impl DataHandler for LiveKitDataHandler {
         raw: &[u8],
     ) -> DataVerdict {
         match label {
-            RELIABLE_LABEL | LOSSY_LABEL | "" => self.labeled(sender, kind, raw),
+            RELIABLE_LABEL | LOSSY_LABEL => self.labeled(sender, kind, raw),
             // Data-track frames are not DataPacket-framed and are not part of the
             // data-message path.
             DATA_TRACK_LABEL => DataVerdict::Drop,
@@ -508,6 +515,27 @@ mod tests {
             DataVerdict::Forward { .. }
         ));
         assert_eq!(rpc.pending_count(), 0);
+    }
+
+    #[test]
+    fn whip_data_round_trips_raw_bytes_and_rejects_non_user_packets() {
+        let (h, _) = handler();
+        let w = who();
+        // Raw input may itself look like a reliable sequenced packet.
+        let raw = pb::DataPacket {
+            sequence: 42,
+            value: Some(Value::ChatMessage(Default::default())),
+            ..Default::default()
+        }.encode_to_vec();
+        let decode = h.user_payload_decoder();
+        assert_eq!(decode(&raw), None);
+        assert_eq!(decode(&[0xff]), None);
+        for label in ["", "custom"] {
+            assert_eq!(h.reliable_sequence(label, &raw), 0);
+            let verdict = h.inbound(&sender(&w, false, false), DataKind::Reliable, label, &raw);
+            let DataVerdict::Forward { payload, .. } = verdict else { panic!() };
+            assert_eq!(decode(&payload), Some(raw.clone()));
+        }
     }
 
     #[test]

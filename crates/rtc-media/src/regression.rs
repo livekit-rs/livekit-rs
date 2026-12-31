@@ -10963,6 +10963,15 @@ mod data_track_latency;
 
 #[test]
 fn open_data_kind_actual_encrypted_channels_preserve_payload_and_nonzero_uses_lossy() {
+    encrypted_data_delivery(false);
+}
+
+#[test]
+fn whip_data_uses_first_raw_channel_and_strips_the_envelope_once() {
+    encrypted_data_delivery(true);
+}
+
+fn encrypted_data_delivery(one_shot: bool) {
     use crate::net::Datagram;
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Event, Input, Output};
@@ -10970,7 +10979,13 @@ fn open_data_kind_actual_encrypted_channels_preserve_payload_and_nonzero_uses_lo
     let mut engine = engine(start);
     let packets = PacketQueue::default();
     engine.out = Box::new(packets.clone());
-    let tid = transport(&mut engine, PcRole::Single, start);
+    let tid = TransportId::next();
+    let mut spec = transport_spec(tid, PcRole::Single);
+    spec.one_shot = one_shot;
+    if one_shot {
+        engine = engine.with_user_payload_decoder(|data| data.strip_prefix(b"user:").map(Vec::from));
+    }
+    engine.create_transport(spec, IceCredentials::random(), vec![], start);
     let server_addr = "127.0.0.1:9161".parse().unwrap();
     let client_addr = "127.0.0.1:9162".parse().unwrap();
     let t = engine.transports.get_mut(&tid).unwrap();
@@ -10984,6 +10999,10 @@ fn open_data_kind_actual_encrypted_channels_preserve_payload_and_nonzero_uses_lo
     client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
     let mut ids = Vec::new();
     offer(&mut engine, &mut client, tid, start, |change| {
+        if one_shot {
+            ids.push(change.add_channel(String::new()));
+            ids.push(change.add_channel("custom".into()));
+        }
         for (label, ordered, reliability) in [
             ("_reliable", true, str0m::channel::Reliability::Reliable),
             (
@@ -11029,7 +11048,7 @@ fn open_data_kind_actual_encrypted_channels_preserve_payload_and_nonzero_uses_lo
                     assert!(received.insert(raw, d.id).is_none(), "duplicate delivery");
                     assert_eq!(
                         d.id,
-                        ids[usize::from(raw != 0)],
+                        ids[usize::from(!one_shot && raw != 0)],
                         "actual receiver channel, not packet metadata"
                     );
                 }
@@ -11047,11 +11066,19 @@ fn open_data_kind_actual_encrypted_channels_preserve_payload_and_nonzero_uses_lo
                 .channel_for(DataKind::Lossy)
                 .is_some()
         {
+            if one_shot {
+                engine.send_data(&ParticipantSid::from("PA_test"), DataKind::Reliable, b"reject");
+            }
             for raw in values {
+                let mut payload = Vec::new();
+                if one_shot {
+                    payload.extend_from_slice(b"user:");
+                }
+                payload.extend_from_slice(&raw.to_le_bytes());
                 engine.send_data(
                     &ParticipantSid::from("PA_test"),
                     DataKind::from_i32(raw),
-                    &raw.to_le_bytes(),
+                    &payload,
                 );
             }
             engine.run(now);

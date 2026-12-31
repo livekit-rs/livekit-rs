@@ -403,6 +403,7 @@ impl RoomTask {
         };
         let engine = MediaEngine::new(engine_cfg, Box::new(NetOut(net.sender())), now)
             .map_err(|e| e.to_string())?
+            .with_user_payload_decoder(room.user_payload_decoder())
             .with_allocator_estimate_clock(|| tokio::time::Instant::now().into_std());
         let (packet_tx, packets) = mpsc::channel(ROOM_PACKET_QUEUE);
         Ok(RoomTask {
