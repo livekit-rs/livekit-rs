@@ -128,11 +128,10 @@ impl Room {
         // Go counts each permitted detached data message before protobuf
         // decoding and replay suppression. A dropped/malformed application
         // payload is still traffic, while a denied/disconnected sender is not.
-        if !self
-            .participants
-            .get(sid)
-            .is_some_and(|p| !p.is_disconnected() && p.info.permission.can_publish_data)
-        {
+        let Some(p) = self.participants.get_mut(sid) else {
+            return;
+        };
+        if p.is_disconnected() || !p.info.permission.can_publish_data {
             return;
         }
         if label == "_data_track" {
@@ -143,37 +142,27 @@ impl Room {
         self.data_packets_in = self.data_packets_in.wrapping_add(1);
         // A consumed RPC response or dropped payload still advances the reliable
         // stream. Replayed envelopes must not repeat adapter side effects.
-        let envelope_sequence = if kind == DataKind::Reliable {
-            self.data.reliable_sequence(label, payload)
-        } else {
-            0
+        let sender = DataSender {
+            sid: &p.info.sid,
+            identity: &p.info.identity,
+            hidden: p.is_hidden(),
+            kind: p.info.kind,
+            is_agent: p.is_agent(),
         };
-        if envelope_sequence > 0 {
-            let Some(p) = self.participants.get_mut(sid) else {
-                return;
-            };
-            if p.is_disconnected()
-                || !p.info.permission.can_publish_data
-                || envelope_sequence <= p.last_reliable_seq
-            {
-                return;
-            }
-            p.last_reliable_seq = envelope_sequence;
-        }
-        let verdict = {
-            let Some(p) = self.participants.get(sid) else {
-                return;
-            };
-            if p.is_disconnected() || !p.info.permission.can_publish_data {
-                return;
-            }
-            let sender = DataSender {
-                sid: &p.info.sid,
-                identity: &p.info.identity,
-                hidden: p.is_hidden(),
-                kind: p.info.kind,
-                is_agent: p.is_agent(),
-            };
+        let mut sequenced = false;
+        let verdict = if kind == DataKind::Reliable {
+            self.data.inbound_reliable(&sender, label, payload, &mut |sequence| {
+                if sequence == 0 {
+                    return true;
+                }
+                if sequence <= p.last_reliable_seq {
+                    return false;
+                }
+                p.last_reliable_seq = sequence;
+                sequenced = true;
+                true
+            })
+        } else {
             self.data.inbound(&sender, kind, label, payload)
         };
         // Keep the original bytes for one-shot recipients. Other peers need
@@ -190,10 +179,8 @@ impl Room {
             return;
         };
 
-        if kind == DataKind::Reliable && sequence > 0 && envelope_sequence == 0 {
-            let Some(p) = self.participants.get_mut(sid) else {
-                return;
-            };
+        // Some adapters expose a sequence only on the forwarding verdict.
+        if kind == DataKind::Reliable && sequence > 0 && !sequenced {
             if sequence <= p.last_reliable_seq {
                 return;
             }

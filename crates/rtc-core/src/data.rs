@@ -49,6 +49,21 @@ pub trait DataHandler: Send + Sync + 'static {
         0
     }
 
+    /// Admit a decoded reliable sequence before payload policy or RPC effects.
+    /// Adapters with a typed envelope can reuse the same decode for both steps.
+    fn inbound_reliable(
+        &self,
+        sender: &DataSender<'_>,
+        label: &str,
+        raw: &[u8],
+        admit: &mut dyn FnMut(u32) -> bool,
+    ) -> DataVerdict {
+        if !admit(self.reliable_sequence(label, raw)) {
+            return DataVerdict::Drop;
+        }
+        self.inbound(sender, DataKind::Reliable, label, raw)
+    }
+
     /// Decide what happens with a message from `sender` on a `_reliable`/`_lossy`
     /// channel (`label` given for other channels).
     fn inbound(

@@ -3,11 +3,9 @@
 //! Those line numbers are the v1.13.10 reference tree; the `data_stream_*` and speaker clauses
 //! below cite the sealed v1.14.1 tree, where the same handler is participant.go:2739-2932.
 //!
-//! The room calls [`LiveKitDataHandler::inbound`] for every message a participant
-//! publishes. Enforcement that needs room state stays in the engine:
-//! `canPublishData`, the per-publisher reliable sequence check
-//! (`sequence <= lastPubReliableSeq` → drop), nonce de-duplication and recipient
-//! routing use the values returned in [`DataVerdict::Forward`].
+//! The room owns permissions, sequence admission, nonce deduplication and
+//! routing. Reliable packets pass their decoded sequence back to the room
+//! before any RPC or stream bookkeeping.
 
 use std::sync::Arc;
 
@@ -41,10 +39,20 @@ impl LiveKitDataHandler {
     }
 
     /// Message on a `_reliable`/`_lossy` channel: a `DataPacket`.
-    fn labeled(&self, sender: &DataSender<'_>, kind: DataKind, raw: &[u8]) -> DataVerdict {
+    fn labeled(
+        &self,
+        sender: &DataSender<'_>,
+        kind: DataKind,
+        raw: &[u8],
+        admit: &mut dyn FnMut(u32) -> bool,
+    ) -> DataVerdict {
         let Ok(mut dp) = lk_protocol::wire::decode::<pb::DataPacket>(raw) else {
             return DataVerdict::Drop;
         };
+
+        if !admit(dp.sequence) {
+            return DataVerdict::Drop;
+        }
 
         // Always the real sender SID; the channel kind is the source of truth.
         dp.participant_sid = sender.sid.0.clone();
@@ -257,6 +265,19 @@ impl DataHandler for LiveKitDataHandler {
         }
     }
 
+    fn inbound_reliable(
+        &self,
+        sender: &DataSender<'_>,
+        label: &str,
+        raw: &[u8],
+        admit: &mut dyn FnMut(u32) -> bool,
+    ) -> DataVerdict {
+        match label {
+            RELIABLE_LABEL | LOSSY_LABEL => self.labeled(sender, DataKind::Reliable, raw, admit),
+            _ => self.inbound(sender, DataKind::Reliable, label, raw),
+        }
+    }
+
     fn inbound(
         &self,
         sender: &DataSender<'_>,
@@ -265,7 +286,7 @@ impl DataHandler for LiveKitDataHandler {
         raw: &[u8],
     ) -> DataVerdict {
         match label {
-            RELIABLE_LABEL | LOSSY_LABEL => self.labeled(sender, kind, raw),
+            RELIABLE_LABEL | LOSSY_LABEL => self.labeled(sender, kind, raw, &mut |_| true),
             // Data-track frames are not DataPacket-framed and are not part of the
             // data-message path.
             DATA_TRACK_LABEL => DataVerdict::Drop,
@@ -338,6 +359,40 @@ mod tests {
             ),
             other => panic!("expected forward, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reliable_admission_precedes_stream_accounting_and_sender_rewrite() {
+        let (h, _) = handler();
+        let w = who();
+        let source = sender(&w, false, false);
+        let raw = pb::DataPacket {
+            sequence: 7,
+            participant_identity: "spoofed".into(),
+            destination_identities: vec!["bob".into()],
+            value: Some(Value::StreamHeader(Default::default())),
+            ..Default::default()
+        }.encode_to_vec();
+        let mut last = 0;
+        let mut admit = |seq| {
+            let fresh = seq > last;
+            last = last.max(seq);
+            fresh
+        };
+        let (packet, destinations, _, sequence, _) =
+            forwarded(h.inbound_reliable(&source, RELIABLE_LABEL, &raw, &mut admit));
+        assert_eq!(sequence, 7);
+        assert_eq!(packet.participant_identity, "alice");
+        assert_eq!(destinations, vec![Identity::from("bob")]);
+        assert_eq!(
+            h.inbound_reliable(&source, RELIABLE_LABEL, &raw, &mut admit),
+            DataVerdict::Drop
+        );
+        assert_eq!(h.streams.snapshot()[&("unknown", "unknown")].destinations.count, 1);
+        assert_eq!(
+            h.inbound_reliable(&source, RELIABLE_LABEL, &[0xff], &mut |_| panic!()),
+            DataVerdict::Drop
+        );
     }
 
     #[test]
@@ -986,8 +1041,8 @@ mod tests {
     }
 
     /// v1.14.1 participant.go:2892-2894 drops a client's speaker update instead of relaying it
-    /// (v1.13.10 had no case and warned through to the forward). The reliable sequence is read
-    /// separately, so a drop still consumes it like upstream's pre-switch bookkeeping.
+    /// (v1.13.10 had no case and warned through to the forward). The reliable sequence is checked
+    /// before dispatch, so a drop still consumes it like upstream's pre-switch bookkeeping.
     #[test]
     fn client_speaker_update_drops() {
         let (h, _) = handler();
