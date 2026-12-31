@@ -43,6 +43,7 @@ pub(crate) struct AudioLevel {
     observed_ms: u64,
     highest_timestamp: Option<u32>,
     last_observed: Option<Instant>,
+    last_probe_level: Option<f32>,
 }
 
 impl AudioLevel {
@@ -64,6 +65,7 @@ impl AudioLevel {
             observed_ms: 0,
             highest_timestamp: None,
             last_observed: None,
+            last_probe_level: None,
         }
     }
 
@@ -118,18 +120,29 @@ impl AudioLevel {
         }
     }
 
+    // Report changes between room ticks without resetting the detector
+    // window when a delayed frame is processed.
+    pub(crate) fn probe_change(&mut self, now: Instant) -> Option<f32> {
+        let level = if !self.stale(now) && self.smoothed >= self.active_threshold {
+            self.smoothed as f32
+        } else {
+            0.0
+        };
+        (self.last_probe_level.replace(level) != Some(level)).then_some(level)
+    }
+
+    fn stale(&self, now: Instant) -> bool {
+        self.last_observed.is_none_or(|t| {
+            now.saturating_duration_since(t).as_millis() >= 2 * u128::from(self.update_interval_ms)
+        })
+    }
+
     /// `(linear smoothed level, active)`. Stale for ≥ 2 update intervals → 0.
     pub(crate) fn level(&mut self, now: Instant) -> (f32, bool) {
         if self.update_interval_ms == 0 {
             return (0.0, false);
         }
-        let stale = match self.last_observed {
-            Some(t) => {
-                now.saturating_duration_since(t).as_millis() as u64 >= 2 * self.update_interval_ms
-            }
-            None => true,
-        };
-        if stale {
+        if self.stale(now) {
             self.reset_window(0.0);
         }
         // Fixed Go GetLevel returns the actual EMA without clipping. A frame

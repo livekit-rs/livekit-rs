@@ -574,7 +574,14 @@ impl Room {
         let probe = p.current_quality();
         // Room.onSubscribeStatusChanged sends active speech before quality.
         // SendSpeakerUpdate checks readiness even for legacy subscribers.
-        if let Some(&level) = self.speakers.get(publisher)
+        // Go reads the loudest active microphone at subscription time.
+        // Keep the periodic baseline separate so a probe cannot consume a delta.
+        let current = p.info.tracks.iter()
+            .filter(|track| track.source == TrackSource::Microphone)
+            .filter_map(|track| self.microphone_levels.get(&track.sid).copied())
+            .reduce(f32::max)
+            .or_else(|| self.speakers.get(publisher).copied());
+        if let Some(level) = current.filter(|level| *level > 0.0)
             && self.participants.get(subscriber).is_some_and(|p| p.ready)
         {
             self.signal(

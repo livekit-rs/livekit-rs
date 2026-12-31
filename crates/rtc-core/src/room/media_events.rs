@@ -702,6 +702,11 @@ impl Room {
                 }
             }
             MediaEvent::AudioLevels(levels) => self.handle_audio_levels(levels),
+            MediaEvent::MicrophoneLevel { track_sid, level } => {
+                if self.track_owner.contains_key(&track_sid) {
+                    self.microphone_levels.insert(track_sid, level);
+                }
+            }
             MediaEvent::Quality(samples) => self.handle_quality(samples),
             MediaEvent::NegotiationFailed {
                 participant,

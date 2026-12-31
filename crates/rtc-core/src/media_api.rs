@@ -577,6 +577,9 @@ pub enum MediaEvent {
     },
     /// Emitted every `audio.update_interval`, one entry per participant with a level.
     AudioLevels(Vec<AudioLevel>),
+    /// Current microphone detector output for a first subscription. This
+    /// does not trigger a periodic speaker broadcast. Zero denotes silence.
+    MicrophoneLevel { track_sid: TrackSid, level: f32 },
     /// Emitted every 5 s for participants with media.
     Quality(Vec<QualitySample>),
     /// Subscriber negotiation got no answer in time: full reconnect required.

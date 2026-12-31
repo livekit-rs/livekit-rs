@@ -105,6 +105,9 @@ fn source_audio_rtp_first_sample_has_zero_age_and_short_windows_emit_unclipped_l
         let second = now + Duration::from_millis(20);
         engine.on_media_data(tid, make_frame(2, 48_960, second), second);
         let last_at = if interval_ms == 10 {
+            assert!(engine.events.iter().any(|e| matches!(
+                e, MediaEvent::MicrophoneLevel { level, .. } if (*level - 4.0 / 3.0).abs() < 1e-6
+            )));
             let (level, active) = observed(&mut engine, second);
             assert!(active);
             assert!(

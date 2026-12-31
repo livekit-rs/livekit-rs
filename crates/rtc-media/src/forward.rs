@@ -1250,6 +1250,11 @@ impl MediaEngine {
                 // Go timestamps RFC 6464 observations at ingress. Waiting in
                 // the depacketizer must not renew stale speech.
                 up.on_audio_level(data.ext_vals.audio_level, data.time, data.network_time);
+                if self.up_by_sid.get(&up.sid) == Some(&ui)
+                    && let Some(level) = up.audio_level.as_mut().and_then(|a| a.probe_change(now))
+                {
+                    events.push(MediaEvent::MicrophoneLevel { track_sid: up.sid.clone(), level });
+                }
             }
             // Go's Simulcast.Select and DownTrack both consume ExtPacket.IsKeyFrame.
             // For H.26x the parameter sets acquire the layer. A bare IDR/IRAP
@@ -3889,6 +3894,9 @@ impl MediaEngine {
                 continue;
             };
             let (level, active) = al.level(now);
+            if let Some(level) = al.probe_change(now) {
+                self.events.push(MediaEvent::MicrophoneLevel { track_sid: u.sid.clone(), level });
+            }
             let level = if active { level } else { 0.0 };
             match out.iter_mut().find(|e| e.participant == u.publisher) {
                 Some(e) => {

@@ -264,6 +264,7 @@ pub struct Room {
     room_proto_cache: Option<RoomInfo>,
     /// Latest raw level per active speaker. Periodic deltas compare quantized levels.
     speakers: BTreeMap<ParticipantSid, f32>,
+    microphone_levels: BTreeMap<TrackSid, f32>,
     /// `simulate speaker_update`: inactive speaker updates due at the given time.
     simulated_speaker_clears: Vec<(Instant, ParticipantSid)>,
     // Resume simulations follow the identity across signal generations.
@@ -419,6 +420,7 @@ impl Room {
             room_next_publish: now + ROOM_UPDATE_INTERVAL,
             room_proto_cache: None,
             speakers: BTreeMap::new(),
+            microphone_levels: BTreeMap::new(),
             simulated_speaker_clears: Vec::new(),
             disconnect_after_resume: HashMap::new(),
             disconnect_before_resume: HashMap::new(),

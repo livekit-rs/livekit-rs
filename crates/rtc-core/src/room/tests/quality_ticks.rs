@@ -815,3 +815,38 @@ fn quality_keeps_the_uplink_when_a_self_subscription_closes() {
     room.subscription_removed(&publisher.sid, track, now);
     assert_eq!(quality(&room), ConnectionQuality::Good);
 }
+
+#[test]
+fn first_subscription_reads_live_microphones_without_consuming_periodic_delta() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 2, true);
+    let subscriber = activate(&mut room, viewer("listener"), now);
+    room.take_effects();
+    for (track, level) in tracks.iter().zip([0.71, 0.26]) {
+        room.handle_media_event(MediaEvent::MicrophoneLevel {
+            track_sid: track.clone(),
+            level,
+        }, now);
+    }
+    assert!(room.take_effects().is_empty());
+    bind(&mut room, &subscriber, &tracks[1], now);
+    let events = signals_to(&room.take_effects(), &subscriber.sid);
+    assert!(events.iter().any(|e| matches!(e, SignalEvent::SpeakersChanged(v)
+        if v[0].sid == publisher.sid && v[0].level == 0.71)));
+    room.handle_audio_levels(vec![crate::media_api::AudioLevel {
+        participant: publisher.sid.clone(), level: 0.71, active: true,
+    }]);
+    let events = signals_to(&room.take_effects(), &subscriber.sid);
+    assert!(events.iter().any(|e| matches!(e, SignalEvent::SpeakersChanged(v)
+        if v[0].level == 0.75)));
+    for track in &tracks {
+        room.handle_media_event(MediaEvent::MicrophoneLevel {
+            track_sid: track.clone(), level: 0.0,
+        }, now);
+    }
+    let late = activate(&mut room, viewer("late"), now);
+    room.take_effects();
+    bind(&mut room, &late, &tracks[0], now);
+    let events = signals_to(&room.take_effects(), &late.sid);
+    assert!(!events.iter().any(|e| matches!(e, SignalEvent::SpeakersChanged(_))));
+}

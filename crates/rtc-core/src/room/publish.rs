@@ -1277,6 +1277,7 @@ impl Room {
         };
         self.publication_cleared(sid, track_sid, now);
         self.track_owner.remove(track_sid);
+        self.microphone_levels.remove(track_sid);
         self.track_kinds.remove(track_sid);
         self.track_features.remove(track_sid);
         let mut released = Vec::new();
