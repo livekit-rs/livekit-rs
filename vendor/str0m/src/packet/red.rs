@@ -185,7 +185,9 @@ impl RedDecoder {
     }
 }
 
-/// The redundant blocks that carry `primary_pt` and sit strictly before the primary.
+/// Same-codec redundant blocks, with their original sequence distances.
+/// LiveKit assigns sequence slots by block position, so equal RTP timestamps
+/// are valid. Timestamp-based recovery needs a strictly earlier timestamp.
 ///
 /// RFC 2198 allows a redundant block to use a different PT than the primary; str0m only
 /// recovers the negotiated codec, so blocks of another PT are skipped. Which sequence number a
@@ -194,12 +196,13 @@ impl RedDecoder {
 pub(crate) fn red_same_pt_blocks<'a>(
     redundant: &'a [RedBlock<'a>],
     primary_pt: u8,
+    positional: bool,
 ) -> impl Iterator<Item = (usize, &'a RedBlock<'a>)> {
     // Count positions before filtering: a foreign block still occupies a slot.
     redundant
         .iter()
         .enumerate()
-        .filter(move |(_, b)| b.pt == primary_pt && b.timestamp_offset > 0)
+        .filter(move |(_, b)| b.pt == primary_pt && (positional || b.timestamp_offset > 0))
         .map(|(index, b)| (redundant.len() - index, b))
 }
 
@@ -1153,7 +1156,7 @@ mod test {
             block(111, 0),
             block(111, 960),
         ];
-        let offsets: Vec<u32> = red_same_pt_blocks(&redundant, 111)
+        let offsets: Vec<u32> = red_same_pt_blocks(&redundant, 111, false)
             .map(|(_, b)| b.timestamp_offset)
             .collect();
         assert_eq!(offsets, vec![1920, 960]);

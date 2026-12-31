@@ -1846,7 +1846,7 @@ impl Session {
             let depth = self
                 .livekit_red_recovery
                 .then(|| stream.livekit_red_depth(seq_no));
-            for (distance, b) in red_same_pt_blocks(&un.redundant, *pt) {
+            for (distance, b) in red_same_pt_blocks(&un.redundant, *pt, depth.is_some()) {
                 // Skip recovery (rather than inject a bad timestamp) if the offset somehow
                 // exceeds the primary's extended media time.
                 let Some(numer) = receipt_outer

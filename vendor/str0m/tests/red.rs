@@ -544,10 +544,10 @@ mod raw {
         /// Frames whose index is in `lost` are built (so their redundancy history is right) but
         /// never written. Then lets everything settle.
         pub fn send(&mut self, ts: &[u32], distances: &[u8], lost: &[u8]) {
-            self.send_with_metadata(ts, distances, lost, false);
+            self.send_from(BASE_SEQ, ts, distances, lost, false);
         }
 
-        pub fn send_with_metadata(&mut self, ts: &[u32], distances: &[u8], lost: &[u8], stamp: bool) {
+        pub fn send_from(&mut self, base: u64, ts: &[u32], distances: &[u8], lost: &[u8], stamp: bool) {
             let payload = |k: u8| vec![k; 80];
             let n = ts.len() as u8;
 
@@ -568,7 +568,7 @@ mod raw {
 
                 if !lost.contains(&k) {
                     let wallclock = self.l.start + self.l.duration();
-                    let seq_no: SeqNo = (BASE_SEQ + k as u64).into();
+                    let seq_no: SeqNo = (base + k as u64).into();
                     let mut direct = self.l.direct_api();
                     let stream = direct.stream_tx(&self.ssrc).unwrap();
                     let mut ext = str0m::rtp::ExtensionValues::default();
@@ -782,7 +782,7 @@ fn livekit_red_capture_time_follows_carrier_without_repeating_audio_levels() {
         let mut t = raw::connect(None);
         t.r.rtc.set_livekit_red_recovery(livekit);
         let ts = raw::uniform(20);
-        t.send_with_metadata(&ts, &[1, 2], &[4, 5], true);
+        t.send_from(BASE_SEQ, &ts, &[1, 2], &[4, 5], true);
         t.assert_consistent(&ts);
         let frames = t.media();
         let frame = |k| frames.iter().find(|m| m.data[0] == k).unwrap();
@@ -797,4 +797,21 @@ fn livekit_red_capture_time_follows_carrier_without_repeating_audio_levels() {
             assert_eq!(ext.voice_activity, None);
         }
     }
+}
+
+#[test]
+fn livekit_red_zero_offset_recovers_a_distinct_sequence_across_wrap() {
+    let mut t = raw::connect(None);
+    t.r.rtc.set_livekit_red_recovery(true);
+    let ts = [10_000, 10_960, 11_920, 11_920];
+    t.send_from(65_534, &ts, &[1, 2], &[1, 2], false);
+    let frames: Vec<_> = t.media().into_iter()
+        .map(|m| (**m.seq_range.start(), m.time.numer(), m.data[0]))
+        .collect();
+    assert_eq!(frames, [
+        (65_534, 10_000, 0),
+        (65_535, 10_960, 1),
+        (65_536, 11_920, 2),
+        (65_537, 11_920, 3),
+    ]);
 }
