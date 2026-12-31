@@ -2194,6 +2194,27 @@ fn receiver_without_mid_waits_for_resolved_section() {
 }
 
 #[test]
+fn update_video_refreshes_bound_receiver_before_announcement() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+
+    let (mut room, now, owner, transport, ack) = video_metadata_setup("f", 0, 0);
+    let media = video_media(&owner, transport, SdpReceiver);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    room.take_effects();
+    video_owner_request(&mut room, &owner, &ack.sid, 540, 960, now);
+    let effects = room.take_effects();
+    assert!(matches!(effects.as_slice(),
+        [Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
+            if track.sid == ack.sid && track.cid == "cid" && track.dimensions == (540, 960)
+    ));
+    assert_eq!(room.published_track_count(), 0);
+    connected(&mut room, &owner.sid, transport, now);
+    let tracks = publication_tracks(&room.take_effects());
+    assert_eq!(tracks.len(), 1);
+    assert_eq!((tracks[0].width, tracks[0].height), (540, 960));
+}
+
+#[test]
 fn early_whip_size_survives_a_queued_frame_and_reaches_join() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
 

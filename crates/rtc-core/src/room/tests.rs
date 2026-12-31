@@ -8535,6 +8535,17 @@ fn old_public_update_video_published_video_change_noop_clear_version_stable() {
         let before = room.get_participant(&"alice".into()).unwrap();
         video_owner_request(&mut room, &owner, &sid, width, height, now);
         let effects = room.take_effects();
+        let resize: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            Effect::Media(MediaCommand::UpdatePublishedTrack { track }) if track.sid == sid => {
+                Some((track.cid.as_str(), track.dimensions))
+            }
+            _ => None,
+        }).collect();
+        if (before.tracks[0].width, before.tracks[0].height) == (width, height) {
+            assert!(resize.is_empty());
+        } else {
+            assert_eq!(resize, [("video-owner-update", (width, height))]);
+        }
         let after = room.get_participant(&"alice".into()).unwrap();
         assert_eq!(
             (after.tracks[0].width, after.tracks[0].height),

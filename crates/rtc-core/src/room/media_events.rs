@@ -904,7 +904,6 @@ impl Room {
         // A bound receiver may report its only size change before DTLS.
         // Check the same publisher and transport for both publication states.
         let one_shot = p.capabilities.one_shot;
-        let mut spec = None;
         if let Some(track) = p.info.tracks.iter_mut()
             .chain(p.deferred_publications.iter_mut().map(|d| &mut d.info))
             .find(|track| track.sid == *sid)
@@ -917,19 +916,8 @@ impl Room {
             })
             && track.apply_observed_video_sizes(mime, sizes)
         {
-            spec = Some(super::publish::published_spec(
-                track,
-                track
-                    .codecs
-                    .first()
-                    .map(|c| c.cid.as_str())
-                    .unwrap_or_default(),
-            ));
-        }
-        // Fixed source updates receiver TrackInfo/selection and telemetry only;
-        // it does not generate a participant change or refresh the service store.
-        if let Some(spec) = spec {
-            self.media(MediaCommand::UpdatePublishedTrack { track: spec });
+            // Receiver observations affect layer selection without broadcasting.
+            self.refresh_video_spec(participant, sid);
         }
     }
 }

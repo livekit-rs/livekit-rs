@@ -1540,38 +1540,60 @@ impl Room {
         height: u32,
         now: Instant,
     ) -> bool {
-        let published = {
-            let Some(p) = self.participants.get_mut(sid) else {
-                return false;
-            };
-            let mut matched = false;
-            for (_, info) in p.pending_declarations_mut() {
-                if &info.sid == track_sid && info.kind == TrackKind::Video {
-                    info.width = width;
-                    info.height = height;
-                    matched = true;
-                }
-            }
-            if let Some(track) = p.published_mut(track_sid) {
-                // The fixed receiver ignores non-VIDEO and proto-equal updates;
-                // the outer UpTrackManager callback still dirties/broadcasts.
-                if track.kind == TrackKind::Video
-                    && (track.width != width || track.height != height)
-                {
-                    track.width = width;
-                    track.height = height;
-                    // Source receiver retains TrackInfo.Version.
-                }
-                p.mark_dirty();
-                true
-            } else {
-                return matched;
-            }
+        let Some(p) = self.participants.get_mut(sid) else {
+            return false;
         };
+        let mut matched = false;
+        let mut changed = false;
+        for (_, info) in p.pending_declarations_mut() {
+            if &info.sid == track_sid && info.kind == TrackKind::Video {
+                changed |= (info.width, info.height) != (width, height);
+                info.width = width;
+                info.height = height;
+                matched = true;
+            }
+        }
+        let published = if let Some(track) = p.published_mut(track_sid) {
+            // Only a change to the live receiver should refresh subscriber
+            // limits. A queued successor can share this publication's SID.
+            changed = track.kind == TrackKind::Video
+                && (track.width, track.height) != (width, height);
+            if changed {
+                track.width = width;
+                track.height = height;
+            }
+            p.mark_dirty();
+            true
+        } else if matched {
+            false
+        } else {
+            return false;
+        };
+        if changed {
+            self.refresh_video_spec(sid, track_sid);
+        }
         if published {
             self.broadcast_participant(sid, false, false, now);
         }
         true
+    }
+
+    // A receiver can already be bound while its announcement waits for RTP
+    // or DTLS. Preserve the original signal CID across codec changes.
+    pub(super) fn refresh_video_spec(&mut self, sid: &ParticipantSid, track_sid: &TrackSid) {
+        let p = &self.participants[sid];
+        let track = if let Some(info) = p.published(track_sid) {
+            let cid = p.published_signal_cids.get(track_sid)
+                .map(String::as_str)
+                .or_else(|| info.codecs.first().map(|codec| codec.cid.as_str()))
+                .unwrap_or_default();
+            published_spec(info, cid)
+        } else if let Some(d) = p.deferred_publications.iter().find(|d| &d.info.sid == track_sid) {
+            published_spec(&d.info, &d.pending.request.cid)
+        } else {
+            return;
+        };
+        self.media(MediaCommand::UpdatePublishedTrack { track });
     }
 
     /// Room as carried by track webhooks: minimal unless configured otherwise.
