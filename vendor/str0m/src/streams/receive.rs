@@ -1308,9 +1308,16 @@ impl StreamRx {
         true
     }
 
+    pub(crate) fn observe_red_padding(&mut self, now: Instant, seq: SeqNo) {
+        self.history.observe(now, *seq, true);
+    }
+
     /// LiveKit's RED depacketizer starts history at the first carrier and
     /// only considers the preceding eight sequence slots, even on reordering.
     pub(crate) fn livekit_red_depth(&mut self, carrier: SeqNo) -> usize {
+        // BufferBase excludes in-order padding before RED sees the carrier.
+        let Some(ordinal) = self.history.ordinal(*carrier) else { return 0 };
+        let carrier = SeqNo::from(ordinal);
         let previous = self.highest_red_seq.replace(carrier);
         let Some(previous) = previous else { return 0 };
         let highest = previous.max(carrier);
@@ -1328,7 +1335,19 @@ impl StreamRx {
     }
 
     pub(crate) fn red_missing_at(&self, carrier: SeqNo, distance: usize) -> Option<SeqNo> {
-        let seq = SeqNo::from((*carrier).checked_sub(distance as u64)?);
+        // Map each media step back to the wire sequence used by the
+        // receive register. Skip whole padding runs, including across wrap.
+        let mut wire = *carrier;
+        for _ in 0..distance {
+            wire = wire.checked_sub(1)?;
+            if let Some(&(start, _, _)) = self.history.padding.iter().rev()
+                .find(|&&(start, end, _)| start <= wire && wire <= end)
+            {
+                wire = start.checked_sub(1)?;
+            }
+        }
+        self.history.ordinal(wire)?;
+        let seq = SeqNo::from(wire);
         (self.register.as_ref()?.accepts(seq) || self.rejected_red.contains(&seq)).then_some(seq)
     }
 

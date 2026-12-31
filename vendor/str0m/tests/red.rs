@@ -904,3 +904,27 @@ fn livekit_oversized_red_does_not_consume_a_later_recovery() {
     let frames: Vec<_> = t.media().into_iter().map(|m| m.data[0]).collect();
     assert_eq!(frames, [100, 101, 102, 103, 104]);
 }
+
+#[test]
+fn livekit_red_recovery_skips_padding_on_the_wire() {
+    let mut t = raw::connect(None);
+    t.r.rtc.enable_publisher_nack_timing();
+    t.r.rtc.set_livekit_red_recovery(true);
+    let pt = *t.opus_pt;
+    for (sn, body) in [
+        (100u32, vec![pt, 100]),
+        (102, vec![]),
+        (103, vec![pt | 0x80, 30, 0, 1, pt, 101, 103]),
+        (104, vec![pt, 104]),
+    ] {
+        let pkt = str0m::rtp::RtpWrite::new(t.red_pt, u64::from(sn).into(), sn * 960, t.l.start, body);
+        t.l.direct_api().stream_tx(&t.ssrc).unwrap().write_rtp(pkt);
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let settle = t.l.duration() + Duration::from_secs(1);
+    while t.l.duration() < settle {
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let frames: Vec<_> = t.media().into_iter().map(|m| m.data[0]).collect();
+    assert_eq!(frames, [100, 101, 103, 104]);
+}

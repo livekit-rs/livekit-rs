@@ -1866,6 +1866,9 @@ impl Session {
             }
             (receipt, data)
         } else if is_red && !self.rtp_mode {
+            if self.livekit_red_recovery && data.is_empty() && receipt_outer.is_new_packet {
+                stream.observe_red_padding(now, seq_no);
+            }
             // Go admits a carrier to the publisher bucket before RedPrimaryReceiver
             // sees it. Preserve wire reception, but do not consume recovery slots
             // or advance the primary timestamp with an undeliverable packet.
