@@ -15,29 +15,7 @@ impl SipCatalog {
         key: &str,
         page: Option<&Pagination>,
     ) -> Result<Vec<Stored<T>>, CatalogError> {
-        let bytes: Vec<Vec<u8>> = if let Some(page) = page {
-            let mut ids: Vec<String> = self.query(redis::cmd("HKEYS").arg(key)).await?;
-            ids.sort();
-            let start = if page.after_id.is_empty() {
-                0
-            } else {
-                ids.partition_point(|id| id <= &page.after_id)
-            };
-            let limit = if page.limit > 0 {
-                page.limit as usize
-            } else {
-                1000
-            };
-            let ids: Vec<_> = ids.into_iter().skip(start).take(limit).collect();
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let values: Vec<Option<Vec<u8>>> =
-                self.query(redis::cmd("HMGET").arg(key).arg(ids)).await?;
-            values.into_iter().flatten().collect()
-        } else {
-            self.query(redis::cmd("HVALS").arg(key)).await?
-        };
+        let bytes = self.page_bytes(key, page).await?;
         bytes.into_iter().map(|bytes| record(&bytes)).collect()
     }
     async fn store_record<T>(

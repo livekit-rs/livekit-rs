@@ -207,35 +207,42 @@ impl SipCatalog {
         data.map(|v| decode_stored::<T>(&v)).transpose()
     }
 
+    // Go redisIDs sorts Redis hash fields as byte strings. Only the
+    // protobuf payload needs to satisfy the schema's UTF-8 rules.
+    async fn page_bytes(
+        &self,
+        key: &str,
+        page: Option<&Pagination>,
+    ) -> Result<Vec<Vec<u8>>, CatalogError> {
+        let Some(page) = page else {
+            return self.query(redis::cmd("HVALS").arg(key)).await;
+        };
+        let mut ids: Vec<Vec<u8>> = self.query(redis::cmd("HKEYS").arg(key)).await?;
+        ids.sort_unstable();
+        let start = if page.after_id.is_empty() {
+            0
+        } else {
+            ids.partition_point(|id| id.as_slice() <= page.after_id.as_bytes())
+        };
+        let limit = if page.limit > 0 {
+            page.limit as usize
+        } else {
+            1000
+        };
+        let ids = &ids[start..ids.len().min(start.saturating_add(limit))];
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data: Vec<Option<Vec<u8>>> = self.query(redis::cmd("HMGET").arg(key).arg(ids)).await?;
+        Ok(data.into_iter().flatten().collect())
+    }
+
     async fn page<T: Message + prost::Name + Default>(
         &self,
         key: &str,
         page: Option<&Pagination>,
     ) -> Result<Vec<T>, CatalogError> {
-        let values: Vec<Vec<u8>> = match page {
-            None => self.query(redis::cmd("HVALS").arg(key)).await?,
-            Some(page) => {
-                let mut ids: Vec<String> = self.query(redis::cmd("HKEYS").arg(key)).await?;
-                ids.sort();
-                let start = if page.after_id.is_empty() {
-                    0
-                } else {
-                    ids.partition_point(|id| id <= &page.after_id)
-                };
-                let limit = if page.limit > 0 {
-                    page.limit as usize
-                } else {
-                    1000
-                };
-                let ids: Vec<_> = ids.into_iter().skip(start).take(limit).collect();
-                if ids.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let data: Vec<Option<Vec<u8>>> =
-                    self.query(redis::cmd("HMGET").arg(key).arg(ids)).await?;
-                data.into_iter().flatten().collect()
-            }
-        };
+        let values = self.page_bytes(key, page).await?;
         values.into_iter().map(|v| decode_stored::<T>(&v)).collect()
     }
 

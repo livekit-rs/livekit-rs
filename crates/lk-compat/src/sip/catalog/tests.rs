@@ -235,6 +235,39 @@ async fn actual_redis_page_cap_filter_hole_corruption_and_wrongtype() {
         let exists: bool = store.query(redis::cmd("EXISTS").arg(key)).await.unwrap();
         assert!(!exists, "edge test requires isolated empty database");
     }
+    // Redis hash fields are binary. Go sorts and fetches them verbatim,
+    // then filters on the decoded trunk ID.
+    let field = b"ST_\xff".as_slice();
+    let trunk = SipInboundTrunkInfo {
+        sip_trunk_id: "ST_z".into(),
+        ..Default::default()
+    };
+    let _: usize = store
+        .query(
+            redis::cmd("HSET")
+                .arg(INBOUND)
+                .arg(field)
+                .arg(trunk.encode_to_vec()),
+        )
+        .await
+        .unwrap();
+    let req = ListSipInboundTrunkRequest {
+        page: Some(Pagination {
+            after_id: "ST_a".into(),
+            limit: 1,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        store.list_inbound(&req).await.unwrap(),
+        [Some(trunk.clone())]
+    );
+    let records = store.list_inbound_preserved(&req).await.unwrap();
+    assert_eq!(records[0].as_ref().unwrap().value, trunk);
+    let _: usize = store
+        .query(redis::cmd("HDEL").arg(INBOUND).arg(field))
+        .await
+        .unwrap();
     let mut pipeline = redis::pipe();
     for i in 0..1005 {
         let value = SipInboundTrunkInfo {
