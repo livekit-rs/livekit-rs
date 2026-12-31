@@ -8,7 +8,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Node counters survive room and transport removal. Rows follow SignalTarget.
 #[derive(Default)]
-pub struct PeerConnectionCounters([[AtomicU64; 4]; 2]);
+pub struct PeerConnectionCounters {
+    stages: [[AtomicU64; 4]; 2],
+    operations: [AtomicU64; ServiceOperation::ALL.len()],
+}
+
+/// Only outcomes with a corresponding operation in the transport are emitted.
+/// The SDP backend has no separate fallible SetLocalDescription step.
+#[derive(Clone, Copy)]
+pub enum ServiceOperation {
+    Join,
+    JoinFailed,
+    Offer,
+    OfferFailed,
+    Answer,
+    AnswerFailed,
+    OfferRejected,
+    AnswerRejected,
+}
+
+impl ServiceOperation {
+    const ALL: [(Self, &'static str, &'static str); 8] = [
+        (Self::Join, "participant_join", ""),
+        (Self::JoinFailed, "participant_join", "send_response"),
+        (Self::Offer, "offer", ""),
+        (Self::OfferFailed, "offer", "write_message"),
+        (Self::Answer, "answer", ""),
+        (Self::AnswerFailed, "answer", "write_message"),
+        (Self::OfferRejected, "offer", "remote_description"),
+        (Self::AnswerRejected, "answer", "remote_description"),
+    ];
+}
 
 pub(crate) enum ConnectionStage {
     Started,
@@ -18,14 +48,36 @@ pub(crate) enum ConnectionStage {
 }
 
 impl PeerConnectionCounters {
+    pub fn operation(&self, op: ServiceOperation) {
+        self.operations[op as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn service_operations(&self) -> Vec<(&'static str, &'static str, u64)> {
+        let mut rows = Vec::new();
+        for (op, name, error) in ServiceOperation::ALL {
+            let count = self.operations[op as usize].load(Ordering::Relaxed);
+            if count != 0 {
+                rows.push((name, error, count));
+            }
+        }
+        // Both Go metrics advance together on first connection, including after ICE restarts.
+        let connected: u64 = self.stages.iter()
+            .map(|row| row[ConnectionStage::Connected as usize].load(Ordering::Relaxed))
+            .sum();
+        if connected != 0 {
+            rows.push(("peer_connection", "", connected));
+        }
+        rows
+    }
+
     pub(crate) fn record(&self, role: PcRole, stage: ConnectionStage) {
         let row = usize::from(role == PcRole::Subscriber);
-        self.0[row][stage as usize].fetch_add(1, Ordering::Relaxed);
+        self.stages[row][stage as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn samples(&self) -> Vec<(&'static str, &'static str, u64)> {
         let mut samples = Vec::new();
-        for (target, row) in ["PUBLISHER", "SUBSCRIBER"].into_iter().zip(&self.0) {
+        for (target, row) in ["PUBLISHER", "SUBSCRIBER"].into_iter().zip(&self.stages) {
             let stages = ["started", "ice_connected", "connected", "fully_established"];
             for (state, counter) in stages.into_iter().zip(row) {
                 let count = counter.load(Ordering::Relaxed);
@@ -262,6 +314,10 @@ pub struct MediaEngine {
 }
 
 impl MediaEngine {
+    pub fn record_service_operation(&self, operation: ServiceOperation) {
+        self.peer_connections.operation(operation);
+    }
+
     /// Install the manager's shared counters before adding any transports.
     pub fn set_peer_connection_counters(&mut self, counters: Arc<PeerConnectionCounters>) {
         self.peer_connections = counters;

@@ -1524,11 +1524,17 @@ impl RoomTask {
     fn execute(&mut self, effect: Effect, now: Instant) {
         match effect {
             Effect::Signal { to, event } => {
+                use rtc_media::ServiceOperation as Op;
                 let Some(session) = self.sessions.get(&to) else {
                     return;
                 };
                 // Fixed one-shot source uses a null sink, not an interactive WS queue.
                 // Only actual operation answers/errors belong to its owned HTTP adapter.
+                // Go still reports a successful join through the null sink.
+                if session.one_shot && matches!(event, SignalEvent::Join(_)) {
+                    self.engine.record_service_operation(Op::Join);
+                    return;
+                }
                 if session.one_shot
                     && !matches!(
                         event,
@@ -1538,7 +1544,17 @@ impl RoomTask {
                     return;
                 }
                 let is_answer = matches!(event, SignalEvent::Answer { .. });
-                if session.tx.try_send(SessionOutput::Signal(event)).is_err() {
+                let operation = match &event {
+                    SignalEvent::Join(_) => Some((Op::Join, Op::JoinFailed)),
+                    SignalEvent::Offer { .. } => Some((Op::Offer, Op::OfferFailed)),
+                    SignalEvent::Answer { .. } => Some((Op::Answer, Op::AnswerFailed)),
+                    _ => None,
+                };
+                let failed = session.tx.try_send(SessionOutput::Signal(event)).is_err();
+                if let Some((success, failure)) = operation {
+                    self.engine.record_service_operation(if failed { failure } else { success });
+                }
+                if failed {
                     // Slow or gone consumer: drop the signal connection (§4.4).
                     tracing::warn!(participant = %to, "signal queue full or closed, closing session");
                     self.sessions.remove(&to);
@@ -4999,6 +5015,26 @@ mod automatic_recording_owner_tests {
                     net.shutdown();
                 }
             }
+        }
+
+        #[tokio::test]
+        async fn service_operation_distinguishes_success_from_backpressure() {
+            let (mut task, _, _, net) = video_owner().await;
+            let counters = Arc::new(rtc_media::PeerConnectionCounters::default());
+            task.set_peer_connection_counters(counters.clone());
+            let joined = owner_join(&mut task, params("owner", 17, false)).await;
+            let sid = joined.participant_sid.clone();
+            let now = Instant::now();
+            task.settle(now);
+            let (tx, _rx) = mpsc::channel(1);
+            task.sessions.get_mut(&sid).unwrap().tx = tx;
+            enqueue_answer(&mut task, &sid, now);
+            enqueue_answer(&mut task, &sid, now);
+            let rows = counters.service_operations();
+            assert!(rows.contains(&("participant_join", "", 1)), "{rows:?}");
+            assert!(rows.contains(&("answer", "", 1)), "{rows:?}");
+            assert!(rows.contains(&("answer", "write_message", 1)), "{rows:?}");
+            net.shutdown();
         }
 
         #[tokio::test]

@@ -708,6 +708,7 @@ impl MediaEngine {
                 }
                 Err(e) => {
                     tracing::warn!(transport = %tid, error = %e, "client offer rejected");
+                    self.record_service_operation(crate::ServiceOperation::OfferRejected);
                     self.reject_remote_offer(tid, id, e.to_string());
                     self.mark_dirty(tid);
                     return;
@@ -1339,12 +1340,6 @@ impl MediaEngine {
         if t.negotiation_failed || !remote_sdp_within_limits(sdp) {
             return;
         }
-        // Pion rejects SetRemoteDescription(answer) in Stable. A mismatched
-        // ID alone is only diagnostic while a local offer is outstanding.
-        if t.pending_offer.is_none() {
-            self.fail_sdp_negotiation(tid);
-            return;
-        }
         let filtered = crate::ice_fallback::filter_sdp_candidates(sdp, t.spec.ice_preference);
         let sdp = filtered.as_str();
         let answer = match SdpAnswer::from_sdp_string(sdp) {
@@ -1355,6 +1350,13 @@ impl MediaEngine {
                 return;
             }
         };
+        // Pion rejects SetRemoteDescription(answer) in Stable. A mismatched
+        // ID alone is only diagnostic while a local offer is outstanding.
+        if t.pending_offer.is_none() {
+            self.record_service_operation(crate::ServiceOperation::AnswerRejected);
+            self.fail_sdp_negotiation(tid);
+            return;
+        }
         let prev = {
             let Self {
                 transports,
@@ -1376,6 +1378,7 @@ impl MediaEngine {
             let ufrags = answer.trickle_ufrags();
             if let Err(e) = t.rtc.sdp_api().accept_answer(pending, answer) {
                 tracing::warn!(transport = %tid, error = %e, "subscriber answer rejected");
+                self.record_service_operation(crate::ServiceOperation::AnswerRejected);
                 self.fail_sdp_negotiation(tid);
                 (prev, false)
             } else {

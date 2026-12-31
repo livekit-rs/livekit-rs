@@ -195,6 +195,7 @@ async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> Response
     append_fec(&mut out, &st.node_id, &s);
     append_room_duration(&mut out, &st.node_id, &s);
     append_peer_connection_states(&mut out, &st.node_id, &st.manager.peer_connection_states());
+    append_service_operations(&mut out, &st.node_id, &st.manager.service_operations());
     append_subscribe_pace(&mut out, &st.node_id, &st.manager.subscribe_pace_shadow());
     append_streams(&mut out, &st.node_id, &st.streams);
     append_quality(&mut out, &st.node_id, &s);
@@ -542,6 +543,35 @@ fn append_forward_histogram(
         },
     );
     out.push_str("# EOF\n");
+}
+
+fn append_service_operations(out: &mut String, node_id: &str, rows: &[(&str, &str, u64)]) {
+    if rows.is_empty() {
+        return;
+    }
+    if out.ends_with("# EOF\n") {
+        out.truncate(out.len() - 6);
+    }
+    let name = "livekit_node_service_operation";
+    let node_id = escape(node_id);
+    out.push_str(&format!("# HELP {name} \n# TYPE {name} counter\n"));
+    for (operation, error, count) in rows {
+        let status = if error.is_empty() { "success" } else { "error" };
+        out.push_str(&format!(
+            "{name}{{error_type=\"{error}\",node_id=\"{node_id}\",node_type=\"SERVER\",status=\"{status}\",type=\"{operation}\"}} {count}\n"
+        ));
+    }
+    out.push_str("# EOF\n");
+}
+
+#[test]
+fn service_operation_labels_follow_go() {
+    let mut out = String::from("# EOF\n");
+    append_service_operations(&mut out, "n", &[]);
+    assert_eq!(out, "# EOF\n");
+    append_service_operations(&mut out, "n", &[("offer", "", 2), ("answer", "remote_description", 1)]);
+    assert!(out.contains("livekit_node_service_operation{error_type=\"\",node_id=\"n\",node_type=\"SERVER\",status=\"success\",type=\"offer\"} 2\n"));
+    assert!(out.ends_with("livekit_node_service_operation{error_type=\"remote_description\",node_id=\"n\",node_type=\"SERVER\",status=\"error\",type=\"answer\"} 1\n# EOF\n"));
 }
 
 fn append_peer_connection_states(out: &mut String, node_id: &str, rows: &[(&str, &str, u64)]) {

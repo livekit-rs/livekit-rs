@@ -1019,6 +1019,11 @@ fn rejected_answer_limit_preserves_pending_restart_but_duplicate_answer_fails() 
     for _ in 0..2 {
         engine.on_remote_description(tid, SdpType::Answer, answer.clone(), id, now);
     }
+    assert!(engine.peer_connections.service_operations().contains(&(
+        "answer",
+        "remote_description",
+        1
+    )));
     assert_eq!(
         engine
             .events

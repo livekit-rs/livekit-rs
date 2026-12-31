@@ -461,6 +461,10 @@ fn the_boundary_precedes_connected_over_real_ice_and_dtls() {
         ],
         "DTLS alone must not count as fully established with data channels pending",
     );
+    assert_eq!(
+        engine.peer_connections.service_operations(),
+        [("peer_connection", "", 1)]
+    );
     engine.transports.get_mut(&tid).unwrap().opened_data_kinds = [true, true];
     engine.maybe_report_fully_established(tid);
     engine.maybe_report_fully_established(tid);

@@ -60,7 +60,7 @@ mod transport;
 mod uptrack;
 mod video_dimensions;
 
-pub use engine::{PeerConnectionCounters, EngineStats, FecCounters, MediaEngine, MediaEngineConfig};
+pub use engine::{PeerConnectionCounters, ServiceOperation, EngineStats, FecCounters, MediaEngine, MediaEngineConfig};
 pub use error::MediaError;
 pub use signaling::remote_sdp_within_limits;
 pub use net::{Datagram, IceCredentials, LocalCandidate, PacketOut, Proto};

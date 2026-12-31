@@ -1709,6 +1709,10 @@ impl RoomManager {
         self.inner.subscribe_pacer.as_ref().map_or_else(Vec::new, |p| p.snapshot())
     }
 
+    pub fn service_operations(&self) -> Vec<(&'static str, &'static str, u64)> {
+        self.inner.peer_connections.service_operations()
+    }
+
     pub fn peer_connection_states(&self) -> Vec<(&'static str, &'static str, u64)> {
         self.inner.peer_connections.samples()
     }
