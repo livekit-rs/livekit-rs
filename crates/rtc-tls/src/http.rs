@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::http::{HeaderMap, Method, Request, Uri, header};
 use hyper_rustls::MaybeHttpsStream;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
@@ -681,7 +681,7 @@ impl HttpsClient {
                 })?;
                 let status = response.status().as_u16();
                 if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    return Ok((status, response.headers().clone()));
+                    return Ok(response);
                 }
                 // Like Go net/http, treat an empty Location as absent. Joining
                 // an empty URL would replay a 307/308 POST to the same receiver.
@@ -690,7 +690,7 @@ impl HttpsClient {
                     .get(header::LOCATION)
                     .filter(|value| !value.is_empty())
                 else {
-                    return Ok((status, response.headers().clone()));
+                    return Ok(response);
                 };
                 let location = redirect_location(location.as_bytes());
                 validate_url_encoding(&location)
@@ -702,7 +702,7 @@ impl HttpsClient {
                 // guarded clients retry malformed responses at the original URL,
                 // but must never dial a redirect target.
                 if !self.follow_redirects {
-                    return Ok((status, response.headers().clone()));
+                    return Ok(response);
                 }
                 if hop == 9 {
                     return Err(HttpsError::Request("stopped after 10 redirects".into()));
@@ -743,16 +743,39 @@ impl HttpsClient {
             }
             unreachable!("loop returns on its last hop")
         });
-        match self.total {
-            Some(total) => tokio::time::timeout(total, exchange)
+        let deadline = self
+            .total
+            .and_then(|d| tokio::time::Instant::now().checked_add(d));
+        let response = match deadline {
+            Some(end) => tokio::time::timeout_at(end, exchange)
                 .await
-                .map_err(|_| HttpsError::Timeout)?,
-            // A caller that passes `None` gets net/http's zero-`Timeout` shape: no timer over the
-            // round trip, so the exchange runs to whatever the transport's own dial and handshake
-            // bounds allow (`transport.go:1546-1560`) and a patient endpoint gets one request. The
-            // webhook notifier does not use this arm; it carries the baseline's 10 s total.
-            None => exchange.await,
+                .map_err(|_| HttpsError::Timeout)??,
+            None => exchange.await?,
+        };
+        let (parts, mut body) = response.into_parts();
+        let status = parts.status.as_u16();
+        if status == 429 || (status >= 500 && status != 501) {
+            // go-retryablehttp drains small error responses before backoff
+            // so a retry can reuse the connection. A slow or broken body
+            // must not replace the status or discard Retry-After.
+            let drain = async {
+                let mut remaining = 4096usize;
+                while remaining > 0 {
+                    let Some(Ok(frame)) = body.frame().await else {
+                        break;
+                    };
+                    if let Some(data) = frame.data_ref() {
+                        remaining = remaining.saturating_sub(data.len());
+                    }
+                }
+            };
+            if let Some(end) = deadline {
+                let _ = tokio::time::timeout_at(end, drain).await;
+            } else {
+                drain.await;
+            }
         }
+        Ok((status, parts.headers))
     }
 }
 
@@ -813,6 +836,70 @@ mod tests {
             server.await.unwrap();
             assert_eq!(result.is_ok(), size <= 65536, "response head size {size}");
         }
+    }
+
+    #[tokio::test]
+    async fn webhook_retry_drains_small_error_body_for_connection_reuse() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for status in ["503 Unavailable", "200 OK"] {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                if status == "200 OK" {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                    break;
+                }
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\n\r\n");
+                stream.write_all(head.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stream.write_all(b"body").await.unwrap();
+            }
+        });
+        for status in [503, 200] {
+            let result = client
+                .post(&url, HeaderMap::new(), Bytes::new())
+                .await
+                .unwrap();
+            assert_eq!(result.0, status);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_stalled_retry_body_preserves_status_and_retry_after() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_millis(500)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 429 Slow\r\nRetry-After: 3\r\nContent-Length: 8\r\n\r\nx")
+                .await
+                .unwrap();
+            let _ = stream.read_u8().await;
+        });
+        let (status, headers) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.post(&url, HeaderMap::new(), Bytes::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status, 429);
+        assert_eq!(headers[header::RETRY_AFTER], "3");
+        server.await.unwrap();
     }
 
     #[tokio::test]
