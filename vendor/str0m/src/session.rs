@@ -1846,6 +1846,19 @@ impl Session {
             {
                 stream.charge_repair_as_loss();
             }
+            // Even an OSN-only repair changes the publisher-to-bucket mapping.
+            if receipt.is_new_packet
+                && logical_rtp_bytes <= MAX_BUFFERED_RTP_BYTES
+                && self.fec.protects(header.ssrc)
+                && self.fec.accepts_mid(Some(mid))
+            {
+                self.fec.push_rtx(
+                    header.ssrc,
+                    header.sequence_number,
+                    data.is_empty(),
+                    stream.video_source_capacity(),
+                );
+            }
             // Original Buffer counts an initialized OSN-only repair but drops
             // its empty payload before delivery, in frame and RTP modes alike.
             if data.is_empty() {
@@ -1940,12 +1953,6 @@ impl Session {
                 self.fec.push_media(ssrc, wire, stream.video_source_capacity());
             }
             return;
-        }
-
-        if is_repair && receipt.is_new_packet && self.fec.protects(header.ssrc)
-            && self.fec.accepts_mid(Some(mid))
-        {
-            self.fec.push_rtx(header.ssrc, header.sequence_number, stream.video_source_capacity());
         }
 
         // For RED (frame mode) `data` is now just the unwrapped primary; count the full RED wire
@@ -4889,7 +4896,7 @@ mod tests {
         }
         let inputs = session.fec.take();
         assert_eq!(inputs.iter().filter(|input| matches!(input,
-            crate::FecInput::Rtx { ssrc, seq: 17 } if **ssrc == 101
+            crate::FecInput::Rtx { ssrc, seq: 17, padding_only: false } if **ssrc == 101
         )).count(), 1);
         // RTX delivered OSN 17 first. The FEC decoder can still reconstruct
         // it because retransmissions cannot serve as protected media.
@@ -5537,6 +5544,11 @@ mod tests {
             session.node_traffic, raw_before,
             "short repair is not a logical RTP input"
         );
+        session.fec.declare(crate::FecPair {
+            media: 101u32.into(),
+            repair: 301u32.into(),
+            payload_type: 119u8.into(),
+        });
         feed(&mut session, true, 11, &[0, 100]);
         assert!(
             session.pending_packet.is_none(),
@@ -5553,6 +5565,9 @@ mod tests {
             (2, 1, 1, 27)
         );
         feed(&mut session, true, 12, &[0, 101]);
+        assert!(matches!(session.fec.take().as_slice(), [
+            crate::FecInput::Rtx { seq: 101, padding_only: true, .. }
+        ]));
         assert!(
             session.pending_packet.is_none(),
             "new OSN-only packet also remains undeliverable"

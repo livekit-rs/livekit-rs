@@ -195,9 +195,15 @@ impl FecFlow {
     /// repair window that was retained earlier, and the counter deltas of exactly this feed are
     /// accumulated for `rtpStats.UpdateFEC` and `prometheus.RecordFECUpstream`.
     pub(crate) fn ingest(&mut self, input: &FecInput, totals: &mut FecStats) -> Vec<Vec<u8>> {
-        if let FecInput::Rtx { seq, .. } = input {
+        if let FecInput::Rtx { seq, padding_only, .. } = input {
             // Go stores the rewritten RTP but excludes it from DecodeFEC and lookup.
-            self.media.observe_rtx(*seq);
+            // In-order empty repairs remove a sequence from the bucket space.
+            // Late ones fill a hole without shifting subsequent packets.
+            if *padding_only {
+                self.media.observe(*seq, None);
+            } else {
+                self.media.observe_rtx(*seq);
+            }
             return Vec::new();
         }
         if let FecInput::Reset { .. } = input {
@@ -405,12 +411,32 @@ mod tests {
         let mut totals = FecStats::default();
         f.media.insert(100, media_packet(100, b"first"));
         for seq in [399, 400] {
-            let input = FecInput::Rtx { ssrc: 99u32.into(), seq };
+            let input = FecInput::Rtx { ssrc: 99u32.into(), seq, padding_only: false };
             assert!(f.ingest(&input, &mut totals).is_empty());
             let mut dst = [0; 1500];
             assert_eq!(f.media.lookup(100, &mut dst).is_some(), seq == 399);
             assert!(f.media.lookup(seq, &mut dst).is_none());
         }
+    }
+
+    #[test]
+    fn empty_rtx_only_shifts_the_bucket_when_in_order() {
+        let mut f = flow();
+        let mut totals = FecStats::default();
+        f.media.insert(100, media_packet(100, b"first"));
+        let empty = |seq| FecInput::Rtx {
+            ssrc: 99u32.into(),
+            seq,
+            padding_only: true,
+        };
+        f.ingest(&empty(101), &mut totals);
+        f.media.insert(400, media_packet(400, b"next"));
+        assert_eq!(f.media.bucket_head, 399);
+        assert!(f.media.packets.contains_key(&100));
+        f.ingest(&empty(399), &mut totals);
+        f.media.insert(401, media_packet(401, b"last"));
+        assert_eq!(f.media.bucket_head, 400);
+        assert!(!f.media.packets.contains_key(&100));
     }
 
     #[test]

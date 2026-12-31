@@ -66,12 +66,14 @@ pub enum FecInput {
         /// Plaintext bytes of the media packet, including padding.
         wire: Vec<u8>,
     },
-    /// A retransmission occupies a bucket slot without supplying XOR bytes.
+    /// A retransmission updates sequence mapping without supplying XOR bytes.
     Rtx {
         /// Protected media stream.
         ssrc: Ssrc,
         /// Original sequence number, not the outer RTX counter.
         seq: u16,
+        /// The repaired packet carries only an original sequence number.
+        padding_only: bool,
     },
     /// The protected source restarted, so repair packets retained against the previous
     /// sequence space must be dropped (`recreateFECDecoderLocked`,
@@ -181,8 +183,8 @@ impl FecIngress {
         self.inputs.push_back((input, None));
     }
 
-    pub(crate) fn push_rtx(&mut self, ssrc: Ssrc, seq: u16, capacity: usize) {
-        self.inputs.push_back((FecInput::Rtx { ssrc, seq }, Some(capacity)));
+    pub(crate) fn push_rtx(&mut self, ssrc: Ssrc, seq: u16, padding_only: bool, capacity: usize) {
+        self.inputs.push_back((FecInput::Rtx { ssrc, seq, padding_only }, Some(capacity)));
     }
 
     pub(crate) fn push_media(&mut self, ssrc: Ssrc, wire: Vec<u8>, capacity: usize) {
