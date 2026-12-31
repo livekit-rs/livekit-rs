@@ -30,6 +30,37 @@ use crate::transport::{
 };
 use crate::uptrack::UpTrack;
 
+// During expected resume Go keeps the transceiver on the peer connection.
+// A fresh SDP must still identify that sender without reactivating media.
+struct SenderDescription<'a> {
+    stream: &'a str,
+    track: &'a str,
+    video: bool,
+    stereo: bool,
+}
+
+fn sender_description<'a>(
+    transport: &'a Transport,
+    mid: Mid,
+    active: Option<&'a DownTrack>,
+) -> Option<SenderDescription<'a>> {
+    if let Some(d) = active {
+        return Some(SenderDescription {
+            stream: &d.spec.stream_id,
+            track: d.spec.track_sid.as_str(),
+            video: d.is_video(),
+            stereo: d.sender_stereo,
+        });
+    }
+    let (sid, sender) = transport.cached_senders.iter().find(|(_, sender)| sender.mid == mid)?;
+    Some(SenderDescription {
+        stream: &sender.stream_id,
+        track: sid.as_str(),
+        video: sender.kind == TrackKind::Video,
+        stereo: sender.sender_stereo,
+    })
+}
+
 // Go DownTrack.Bind starts connection stats with the subscriber's codec.
 // A RED source can feed an Opus-only leg, and active RED can wrap plain Opus.
 // Update just the loss weight so renegotiation preserves the score history.
@@ -946,7 +977,17 @@ impl MediaEngine {
             // Pion stops the transceiver on an inactive re-offer. Retire
             // its sender before assigning subscriptions to any new MIDs in
             // this same offer, leaving the publisher and subscription intact.
-            let t = &self.transports[&tid];
+            let t = self.transports.get_mut(&tid).unwrap();
+            let expired: Vec<_> = t.cached_senders.iter().filter_map(|(sid, sender)| {
+                let media = t.rtc.media(sender.mid)?;
+                (media.disabled() || media.direction() == Direction::Inactive)
+                    .then(|| (sid.clone(), sender.mid))
+            }).collect();
+            for (sid, mid) in expired {
+                t.cached_senders.remove(&sid);
+                t.retire_fec_send(mid);
+                t.retired.insert(mid);
+            }
             let stopped: Vec<_> = t.assigned.iter().filter_map(|&(mid, di)| {
                 let media = t.rtc.media(mid)?;
                 (media.direction() == Direction::Inactive).then_some(di)
@@ -1123,15 +1164,15 @@ impl MediaEngine {
                         .iter()
                         .find(|(m, _)| *m == mid)
                         .and_then(|(_, di)| downs.get(*di));
-                    if let Some(d) = assigned {
+                    if let Some(d) = sender_description(t, mid, assigned) {
                         let rewritten = sdp_munge::rewrite_msid(
                             cur,
-                            &d.spec.stream_id,
-                            d.spec.track_sid.as_str(),
+                            d.stream,
+                            d.track,
                         );
-                        let rewritten = if d.is_video() {
+                        let rewritten = if d.video {
                             sdp_munge::subscriber_video_feedback(&rewritten, subscriber_twcc)
-                        } else if d.sender_stereo {
+                        } else if d.stereo {
                             sdp_munge::add_opus_sprop_stereo(&rewritten)
                         } else {
                             rewritten
@@ -1140,7 +1181,7 @@ impl MediaEngine {
                         // pion allocates it a repair stream and writes the group into the *answer*
                         // (`rtpsender.go:210-212`, `sdp.go:477-487`); `create_offer`, which does the
                         // same for the dual-PC subscriber, is never reached for this role.
-                        out = Some(if d.is_video() && flexfec_negotiate {
+                        out = Some(if d.video && flexfec_negotiate {
                             let offered_section = offered_sections
                                 .iter()
                                 .copied()
@@ -2074,13 +2115,14 @@ impl MediaEngine {
         let mut fec_declared: Vec<(Mid, sdp_munge::FecSendDecl)> = Vec::new();
         let sdp = sdp_munge::map_sections(&offer_text, |mid_str, sec| {
             let mid = Mid::from(mid_str?);
-            let d = downs.get(*down_by_mid.get(&(tid, mid))?)?;
+            let active = down_by_mid.get(&(tid, mid)).and_then(|&di| downs.get(di));
+            let d = sender_description(t, mid, active)?;
             if !matches!(sdp_munge::section_direction(sec), Some("sendonly" | "sendrecv")) {
                 return None;
             }
-            let identity = sdp_munge::rewrite_msid(sec, &d.spec.stream_id, d.spec.track_sid.as_str());
+            let identity = sdp_munge::rewrite_msid(sec, d.stream, d.track);
             let sec = identity.as_str();
-            if d.is_video() && protect_video {
+            if d.video && protect_video {
                 let mut previous = t
                     .fec_send_offers
                     .get(&mid)
@@ -2104,7 +2146,7 @@ impl MediaEngine {
                     return Some(munged);
                 }
             }
-            let stereo = !d.is_video() && d.sender_stereo;
+            let stereo = !d.video && d.stereo;
             Some(if stereo { sdp_munge::add_opus_sprop_stereo(sec) } else { identity })
         });
         for (mid, decl) in fec_declared {
@@ -2570,6 +2612,8 @@ impl MediaEngine {
             t.assigned.push((mid, di));
         }
         self.down_by_mid.insert((tid, mid), di);
+        self.configure_red(di, now);
+        self.notify_audio_codec_negotiated(di);
         self.emit_bound(di, now);
         self.on_downtracks_bound(tid, &[di], now);
         true

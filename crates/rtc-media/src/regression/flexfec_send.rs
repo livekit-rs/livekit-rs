@@ -1077,6 +1077,20 @@ fn fec_loss_before_first_repair_offer_seeds_the_first_encoder() {
 
 #[test]
 fn simulated_resume_keeps_negotiated_fec_sequence_until_final_detach() {
+    resume_fec_sender(None);
+}
+
+#[test]
+fn simulated_resume_preserves_sender_in_intervening_answer() {
+    resume_fec_sender(Some(Direction::RecvOnly));
+}
+
+#[test]
+fn simulated_resume_retires_cached_sender_on_inactive_offer() {
+    resume_fec_sender(Some(Direction::Inactive));
+}
+
+fn resume_fec_sender(reoffer: Option<Direction>) {
     let now = Instant::now();
     let mut e = engine(now);
     e.cfg.rtc.flexfec.downstream_enabled = true;
@@ -1092,7 +1106,7 @@ fn simulated_resume_keeps_negotiated_fec_sequence_until_final_detach() {
     let offered = map_sections(&offer.to_sdp_string(), |id, section| {
         (id == Some(mid.to_string().as_str())).then(|| offer_names_flexfec(section, CLIENT_FEC_PT))
     });
-    e.on_remote_description(tid, SdpType::Offer, offered, 2, now);
+    e.on_remote_description(tid, SdpType::Offer, offered.clone(), 2, now);
     let t = &e.transports[&tid];
     let decl = t.fec_send_offers[&mid];
     let seed = t.fec_send[&decl.media].state();
@@ -1101,6 +1115,32 @@ fn simulated_resume_keeps_negotiated_fec_sequence_until_final_detach() {
     assert!(!t.fec_send.contains_key(&decl.media));
     assert_eq!(t.fec_send_offers.get(&mid), Some(&decl));
     let at = now + Duration::from_millis(100);
+    if let Some(direction) = reoffer {
+        let offered = map_sections(&offered, |id, section| {
+            (id == Some(mid.to_string().as_str()) && direction == Direction::Inactive)
+                .then(|| section.replace("a=recvonly", "a=inactive"))
+        });
+        let mut events = Vec::new();
+        e.drain_events(&mut events);
+        events.clear();
+        e.on_remote_description(tid, SdpType::Offer, offered, 3, at);
+        e.drain_events(&mut events);
+        let section = events.iter().find_map(|event| match event {
+            MediaEvent::LocalDescription { kind: SdpType::Answer, sdp, .. } => answer_section(sdp, mid),
+            _ => None,
+        }).expect("answer for cached sender");
+        if direction == Direction::Inactive {
+            let t = &e.transports[&tid];
+            assert!(section.contains("a=inactive"));
+            assert!(!t.cached_senders.contains_key(&spec.track_sid));
+            assert!(t.retired.contains(&mid));
+            assert!(!t.fec_send_offers.contains_key(&mid));
+            return;
+        }
+        assert!(section.contains(&format!("a=msid:{} {}", spec.stream_id, spec.track_sid.as_str())));
+        assert!(section.contains(&format!("a=ssrc-group:FEC-FR {} {}", decl.media, decl.repair)));
+        assert!(!e.transports[&tid].fec_send.contains_key(&decl.media));
+    }
     e.bind_track(tid, &source.to_string(), spec.track_sid.clone(), at);
     e.subscribe(spec.clone(), at);
     assert_eq!(e.transports[&tid].fec_send[&decl.media].state(), seed);

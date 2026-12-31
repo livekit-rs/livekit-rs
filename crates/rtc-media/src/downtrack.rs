@@ -345,6 +345,8 @@ pub(crate) struct DownTrack {
 
 /// Only sender continuity survives the old receiver and subscription.
 pub(crate) struct CachedSender {
+    pub stream_id: String,
+    pub sender_stereo: bool,
     pub mid: Mid,
     pub kind: TrackKind,
     last_out: Option<OutClock>,
@@ -360,6 +362,8 @@ impl DownTrack {
             return None;
         }
         Some(CachedSender {
+            stream_id: self.spec.stream_id.clone(),
+            sender_stereo: self.sender_stereo,
             mid: self.mid?,
             kind: self.kind,
             last_out: self.last_out,
