@@ -11,6 +11,8 @@ pub(crate) struct Playout {
     first_seq: Option<u16>,
     acked: bool,
     highest: Option<u64>,
+    start: u64,
+    initial_window: bool,
     // Go DownTrack keeps 8192 primary sequence slots. Allocate only on a gap.
     gaps: Option<Box<[u64; 128]>>,
     expected: u64,
@@ -34,6 +36,8 @@ impl Playout {
             first_seq: None,
             acked: false,
             highest: None,
+            start: 0,
+            initial_window: true,
             gaps: None,
             expected: 0,
             padding: 0,
@@ -83,6 +87,34 @@ impl Playout {
         const HISTORY: u64 = 8192;
         let word = |sn: u64| ((sn % HISTORY) / 64) as usize;
         let bit = |sn: u64| 1u64 << (sn % 64);
+        if let Some(highest) = self.highest
+            && seq < self.start
+        {
+            // RTPStatsSender adjusts snapshots still based at extStartSN.
+            // Later reports start at the previous high water mark plus one.
+            if padding {
+                return;
+            }
+            let old_start = self.start;
+            self.start = seq;
+            if self.initial_window {
+                self.expected = self.expected.saturating_add(old_start - seq);
+            }
+            // Keep only slots still inside the sender history. A later
+            // padding packet can fill one of the newly exposed gaps.
+            let oldest = highest.saturating_sub(HISTORY - 1);
+            let first_gap = (seq + 1).max(oldest);
+            if first_gap < old_start {
+                let gaps = self.gaps.get_or_insert_with(|| Box::new([0; 128]));
+                for missing in first_gap..old_start {
+                    gaps[word(missing)] |= bit(missing);
+                }
+            }
+            return;
+        }
+        if self.highest.is_none() {
+            self.start = seq;
+        }
         if advance == 0 {
             // A late packet consumes a missing slot once. Only padding
             // changes the denominator, even if media was retransmitted.
@@ -128,6 +160,9 @@ impl Playout {
         }
         if self.screen {
             return;
+        }
+        if self.highest.is_some() {
+            self.initial_window = false;
         }
         let expected = std::mem::take(&mut self.expected);
         let packets = expected.saturating_sub(std::mem::take(&mut self.padding));
@@ -226,6 +261,42 @@ mod tests {
             p.report(10, 0, later);
             assert_eq!(p.extension(11, later), expected);
         }
+    }
+
+    #[test]
+    fn earlier_media_extends_only_the_initial_sender_snapshot() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        for first in [10, 65536] {
+            let mut p = Playout::new((10, 500), false);
+            p.extension(first as u16, start);
+            p.sent(first, false);
+            p.sent(first - 5, true); // padding cannot move the start
+            p.sent(first - 3, false);
+            p.sent(first - 3, false);
+            p.nack(2);
+            assert_eq!(p.expected, 4);
+            p.report(first as u16, 0, later);
+            assert_eq!(p.current, 10); // 2/4 is below the 60% threshold
+
+            p.sent(first - 6, false);
+            p.sent(first + 1, false);
+            p.nack(1);
+            p.report((first + 1) as u16, 0, later);
+            assert_eq!(p.current, 80); // next snapshot counts only new progress
+        }
+    }
+
+    #[test]
+    fn padding_can_fill_a_gap_exposed_by_an_earlier_start() {
+        let mut p = Playout::new((10, 500), false);
+        p.sent(10, false);
+        p.sent(7, false);
+        p.sent(8, true);
+        p.sent(8, true);
+        p.nack(2);
+        p.report(10, 0, Instant::now());
+        assert_eq!(p.current, 12); // 2/3 gives 66%, adding 12ms
     }
 
     #[test]
