@@ -125,6 +125,7 @@ pub struct Media {
     /// These are 1-indexed to be exactly like in the SDP.
     remote_exts: ExtensionMap,
     send_exts: Option<Box<ExtensionMap>>,
+    pub(crate) receiver_dd_id: Option<u8>,
 
     /// [`true`] if this media was created by the remote peer, [`false`] if it was created by us.
     remote_created: bool,
@@ -786,6 +787,12 @@ impl Media {
         self.send_exts = None;
     }
 
+    /// Dependency descriptor ID shared by negotiated video receivers.
+    /// The per-MID remote extension map remains unchanged for SDP answers.
+    pub fn receiver_dependency_descriptor_id(&self) -> Option<u8> {
+        self.receiver_dd_id
+    }
+
     /// Outbound RTP extensions including timing IDs shared by bundled senders of the same kind.
     pub fn send_extmap(&self) -> &ExtensionMap {
         self.send_exts.as_deref().unwrap_or(&self.remote_exts)
@@ -889,6 +896,7 @@ impl Default for Media {
             stopped: false,
             remote_exts: ExtensionMap::empty(),
             send_exts: None,
+            receiver_dd_id: None,
             remote_created: false,
             dir: Direction::SendRecv,
             simulcast: None,

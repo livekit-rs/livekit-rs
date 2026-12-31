@@ -1130,11 +1130,20 @@ fn ensure_stream_tx(session: &mut Session) {
         })
         .map(|(_, ext)| (ext.clone(), shared_id(MediaKind::Video, ext)))
         .collect();
+    // Pion binds publisher buffers with the video receiver parameters,
+    // including DD negotiated on a sibling MID or an earlier offer.
+    let receiver_dd = video.iter()
+        .find(|(ext, _)| ext.as_uri() == VIDEO_DD_URI)
+        .and_then(|(ext, _)| session.exts.negotiated_video_id(ext.clone()));
     let mut enabled = std::collections::HashSet::new();
     for media in &mut session.medias {
         if media.kind().is_audio() {
             media.share_sender_extensions(&audio);
         } else {
+            media.receiver_dd_id = receiver_dd.filter(|&id| {
+                !media.disabled() && media.direction().is_receiving()
+                    && media.remote_extmap().lookup(id).is_none_or(|e| e.as_uri() == VIDEO_DD_URI)
+            });
             media.share_sender_extensions(&video);
         }
         if media.send_extmap().id_of(Extension::PlayoutDelay).is_some() {

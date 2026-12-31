@@ -1024,3 +1024,40 @@ pub(super) fn two_temporal_vp9_frame(frame: u16) -> (Vec<u8>, Vec<u8>) {
     let phase = Phase::whole(None, 1000 + frame, frame, u32::from(frame) * 3000, template);
     (source_descriptor(phase), phase.payload(Codec::Vp9))
 }
+
+#[test]
+fn receiver_dd_follows_negotiated_video_parameters_across_mids() {
+    for keep in 0..=2 {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        engine.cfg.enabled_codecs.push(CodecSpec { mime: "video/VP9".into(), fmtp_line: String::new() });
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        let mut peer = Rtc::builder()
+            .enable_vp9(true)
+            .set_crypto_provider(rtc_crypto::provider().into())
+            .set_dtls_cert(rtc_crypto::dtls_cert().unwrap())
+            .set_extension(13, str0m::rtp::Extension::with_serializer(crate::av1::URI, SourceDd))
+            .build(now);
+        let mut mids = vec![];
+        offer_with_sdp(&mut engine, &mut peer, tid, now, |change| {
+            for kind in [MediaKind::Video, MediaKind::Video, MediaKind::Audio] {
+                mids.push(change.add_media(kind, Direction::SendOnly, None, None, None));
+            }
+        }, |sdp| {
+            let mut section = 0;
+            sdp.split_inclusive('\n').filter(|line| {
+                if line.starts_with("m=") {
+                    section += 1;
+                }
+                section == keep || !line.contains(crate::av1::URI)
+            }).collect()
+        });
+        for (i, mid) in mids.into_iter().enumerate() {
+            let media = engine.transports[&tid].rtc.media(mid).unwrap();
+            let advertised = media.remote_extmap().iter().any(|(_, e)| e.as_uri() == crate::av1::URI);
+            assert_eq!(advertised, i + 1 == keep);
+            assert_eq!(engine.dependency_descriptor_negotiated(tid, mid),
+                keep != 0 && i < 2, "keep={keep}, index={i}");
+        }
+    }
+}

@@ -19,9 +19,10 @@ impl MediaEngine {
             .get(&tid)
             .and_then(|transport| transport.rtc.media(mid))
             .is_some_and(|media| {
-                media.remote_extmap().iter().any(|(_, ext)| {
-                matches!(ext, str0m::rtp::Extension::UnknownUri(uri, _) if uri == crate::av1::URI)
-            })
+                media.receiver_dependency_descriptor_id().is_some()
+                    || media.remote_extmap().iter().any(|(_, ext)| {
+                        matches!(ext, str0m::rtp::Extension::UnknownUri(uri, _) if uri == crate::av1::URI)
+                    })
             })
     }
 
