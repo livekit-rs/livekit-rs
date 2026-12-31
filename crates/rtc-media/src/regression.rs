@@ -6041,6 +6041,36 @@ fn allocation_refresh_keeps_temporal_deficit_when_top_sample_disappears() {
 }
 
 #[test]
+fn track_resume_uses_committed_headroom_between_bandwidth_overrides() {
+    let now = Instant::now();
+    let (mut engine, tid, di, _peer, _) = peer_stats_connected_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.configure_bitrate_reports(Default::default());
+    up.record_bitrate_bytes(0, 0, 50_000, now);
+    let at = now + Duration::from_secs(1);
+    engine.bitrate_report_timers(at);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.committed_channel_capacity_bps = 600_000;
+    let constrain = || rtc_core::media_api::MediaCommand::SetBandwidthOverride {
+        participant: ParticipantSid::from("PA_test"),
+        bps: 300_000,
+    };
+    engine.handle_command(constrain(), at);
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+    engine.allocate_changed_tracks(tid, &[di], at, false);
+    assert_eq!(engine.downs.get(di).unwrap().last_requested_bps, 400_000);
+    assert!(!engine.downs.get(di).unwrap().bw_paused);
+    assert_eq!(engine.transports[&tid].bw_override_bps, 300_000);
+    // A stable subscription change still takes AllocateOptimal.
+    engine.allocate_changed_tracks(tid, &[di], at, false);
+    assert!(!engine.downs.get(di).unwrap().bw_paused);
+    engine.handle_command(constrain(), at);
+    assert!(engine.downs.get(di).unwrap().bw_paused);
+}
+
+#[test]
 fn periodic_repricing_does_not_reapply_a_bandwidth_override() {
     let now = Instant::now();
     let (mut e, tid, di, _, _) = peer_stats_connected_fixture(now);

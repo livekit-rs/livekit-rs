@@ -2515,7 +2515,8 @@ impl MediaEngine {
             }
             // Go handleSignalAllocateTrack runs AllocateOptimal only on
             // the dirty track. Refresh peer prices without committing them.
-            _ if t.bw_override_bps == 0 && !t.allocator_deficient && !t.estimator_congested() => {
+            _ if (t.has_bwe || t.bw_override_bps == 0)
+                && !t.allocator_deficient && !t.estimator_congested() => {
                 AllocationPass::StableTracks(tracks)
             }
             _ => AllocationPass::Rebuild,
@@ -3110,9 +3111,13 @@ impl MediaEngine {
         // the track it measured, so the slot order is published alongside it (same index, `tracks`
         // order) rather than left to be inferred from a max.
         let mut slot_dbg: Vec<(String, String)> = Vec::new();
+        // Go applies the override to allocateAllTracks. A subscription
+        // change still uses allocateTrack and its committed BWE headroom.
+        let track_change = matches!(pass, AllocationPass::StableTracks(_) | AllocationPass::Cooperative(..));
+        let override_budget = t.bw_override_bps > 0 && !track_change;
         let warning = t.has_bwe
             && t.remote_feedback.is_none()
-            && t.bw_override_bps == 0
+            && !override_budget
             && t.send_side.as_ref().is_some_and(|bwe| {
                 bwe.congestion_state() == crate::send_side_bwe::CongestionState::EarlyWarning
             });
@@ -3123,7 +3128,7 @@ impl MediaEngine {
             if matches!(changes.get(&di), Some(LayerChange::Optimal)));
         let hold_track = |di| hold || (warning && optimal_change(di));
         let congested = t.estimator_congested();
-        let constrained = t.bw_override_bps > 0 || t.allocator_deficient || congested;
+        let constrained = override_budget || t.allocator_deficient || congested;
         let await_sample = |di: usize| matches!(pass, AllocationPass::Cooperative(changes, _)
             if matches!(changes.get(&di), Some(LayerChange::AwaitSample)));
         let mut fixed_grants = Vec::new();
@@ -3353,10 +3358,12 @@ impl MediaEngine {
                 .committed_channel_capacity_bps
                 .max(i64::try_from(bps).unwrap_or(i64::MAX));
         }
-        let capacity = if constrained {
-            t.capacity()
-        } else {
+        let capacity = if !constrained {
             None
+        } else if track_change {
+            t.recovery_capacity()
+        } else {
+            t.capacity()
         };
         let optimal_pass = !use_current && !hold && capacity.is_none();
         if optimal_pass {

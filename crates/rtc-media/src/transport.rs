@@ -465,9 +465,7 @@ impl Transport {
     // StreamAllocator.allocateTrack requires both a stable allocator and
     // a non-congested estimator before it can grant optimal layers freely.
     pub(crate) fn needs_cooperative_allocation(&self) -> bool {
-        self.has_bwe
-            && self.bw_override_bps == 0
-            && (self.allocator_deficient || self.estimator_congested())
+        self.has_bwe && (self.allocator_deficient || self.estimator_congested())
     }
 
     /// Match this MID's negotiated codecs, including RED which str0m folds
