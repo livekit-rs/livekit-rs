@@ -789,6 +789,29 @@ pub struct RoomInfo {
     pub turn_password: String,
 }
 
+impl RoomInfo {
+    /// Copy only the room name and generation SID for consumers that need
+    /// neither room metadata nor the TURN credential.
+    pub fn identity_only(&self) -> Self {
+        RoomInfo {
+            sid: self.sid.clone(),
+            name: self.name.clone(),
+            empty_timeout_s: 0,
+            departure_timeout_s: 0,
+            max_participants: 0,
+            creation_time_s: 0,
+            creation_time_ms: 0,
+            metadata: String::new(),
+            num_participants: 0,
+            num_publishers: 0,
+            active_recording: false,
+            enabled_codecs: Vec::new(),
+            version: TimedVersion::default(),
+            turn_password: String::new(),
+        }
+    }
+}
+
 /// Per-participant subscribe/publish speaker info for SpeakersChanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerInfo {

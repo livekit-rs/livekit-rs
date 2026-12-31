@@ -743,10 +743,13 @@ impl RoomManager {
             && let Some(leg) = lease.room_leg.take()
         {
             // Keep the exact generation held until the worker RPC finishes.
-            self.inner
-                .recording
-                .launch_room(lease.snapshot(), leg)
-                .await?;
+            let room = lease
+                .snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .info
+                .identity_only();
+            self.inner.recording.launch_room(room, leg).await?;
         }
         Ok(())
     }

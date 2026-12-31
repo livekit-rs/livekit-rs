@@ -4557,7 +4557,7 @@ mod automatic_recording_owner_tests {
             manager.create_room(key, opts()),
         );
         let (room, leg) = rx.try_recv().expect("created room must launch recording");
-        assert_eq!(room.sid, first.unwrap().sid);
+        assert_eq!(room, first.unwrap().identity_only());
         assert_eq!(room.sid, second.unwrap().sid);
         assert!(matches!(leg, RoomRecordingLeg::Composite(_)));
         assert!(rx.try_recv().is_err());

@@ -119,7 +119,8 @@ impl RecordingExecutor {
         drop(slot);
         for action in actions {
             let launcher = launcher.clone();
-            let room = room.clone();
+            // Full-room webhooks must not expand the recording worker's input.
+            let room = room.identity_only();
             let completion = LaunchCompletion {
                 stats: self.stats.clone(),
                 settled: false,
@@ -235,9 +236,10 @@ mod tests {
         impl RecordingLauncher for Success {
             fn launch(
                 &self,
-                _: RoomInfo,
+                room: RoomInfo,
                 _: RecordingLaunch,
             ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>> {
+                assert_eq!(room, test_room());
                 Box::pin(async { Ok(()) })
             }
 
@@ -251,7 +253,9 @@ mod tests {
         }
         let executor = RecordingExecutor::default();
         executor.install(Arc::new(Success)).unwrap();
-        let room = test_room();
+        let mut room = test_room();
+        room.turn_password = "room-only".into();
+        room.metadata = "webhook-only".into();
         let actions = [
             RecordingLaunch::Participant {
                 room_sid: room.sid.clone(),

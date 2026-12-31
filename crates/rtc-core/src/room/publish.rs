@@ -1587,22 +1587,7 @@ impl Room {
         if self.policy.enable_full_room_in_webhooks {
             return self.published_room();
         }
-        RoomInfo {
-            sid: self.info.sid.clone(),
-            name: self.info.name.clone(),
-            empty_timeout_s: 0,
-            departure_timeout_s: 0,
-            max_participants: 0,
-            creation_time_s: 0,
-            creation_time_ms: 0,
-            metadata: String::new(),
-            num_participants: 0,
-            num_publishers: 0,
-            active_recording: false,
-            enabled_codecs: Vec::new(),
-            version: TimedVersion::default(),
-            turn_password: String::new(),
-        }
+        self.info.identity_only()
     }
 }
 
