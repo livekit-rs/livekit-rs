@@ -1109,3 +1109,41 @@ fn an_rtx_beyond_the_reported_range_is_not_charged_as_a_fill() {
     );
     assert_eq!(7, leg.received());
 }
+
+#[test]
+fn late_red_carrier_repairs_wire_loss_without_reopening_media() {
+    let mut leg = RepairLeg::with_publisher(false, true);
+    let crypto = crate::crypto::test_default_provider();
+    let profile = SrtpProfile::AES128_CM_SHA1_80;
+    let key = KeyingMaterial::new(&vec![0x5a; profile.keying_material_len()]);
+    let mut session = Session::new(&RtcConfig::default().enable_opus(true, true));
+    session.livekit_red_recovery = true;
+    session.streams.publisher_nack = true;
+    session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+    let opus = session.codec_config.iter().find(|p| p.red().is_some()).copied().unwrap();
+    let pt = *opus.pt();
+    let mid = Mid::from("audio");
+    session.streams.expect_stream_rx(101.into(), None, MidRid(mid, None), false);
+    let mut media = Media::from_direct_api(mid, 0, crate::media::MediaKind::Audio, leg.exts.clone());
+    media.set_remote_pts(vec![opus.pt()]);
+    session.add_media(media);
+    leg.session = session;
+    for sn in [100u16, 102, 101, 101, 103] {
+        let body = if sn == 102 {
+            vec![pt | 0x80, 15, 0, 1, pt, 101, 102]
+        } else {
+            vec![pt, sn as u8]
+        };
+        let mut bytes = leg.bytes_for(101, *opus.red().unwrap(), sn, &body);
+        bytes[4..8].copy_from_slice(&(u32::from(sn) * 960).to_be_bytes());
+        let header = RtpHeader::parse(&bytes, &leg.exts).unwrap();
+        let wire = leg.tx.protect_rtp(&bytes, &header, u64::from(sn));
+        leg.session.handle_rtp_receive(leg.now, &wire);
+        if sn == 102 || sn == 103 {
+            let stream = leg.session.streams.stream_rx(&101.into()).unwrap();
+            assert!(!stream.nack_enabled());
+            assert!(!stream.is_new_packet(None, 101.into()));
+            assert_eq!(leg.reception_report().packets_lost, u32::from(103 - sn), "sn={sn}");
+        }
+    }
+}

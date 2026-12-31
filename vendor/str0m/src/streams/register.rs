@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::rtp_::{Nack, ReceptionReport, SeqNo};
@@ -12,6 +13,10 @@ const HISTORY: u64 = 8192;
 pub struct ReceiverRegister {
     nack: NackRegister,
     publisher_holes: Option<Box<[u64; (HISTORY / 64) as usize]>>,
+
+    // RED can close a media hole before Go Buffer sees the wire packet.
+    // Keep only those outstanding originals within RTPStats history.
+    red_pending: BTreeSet<SeqNo>,
 
     /// First sequence number received
     first: Option<SeqNo>,
@@ -87,6 +92,7 @@ impl ReceiverRegister {
         ReceiverRegister {
             nack: NackRegister::new(max_seq_no),
             publisher_holes: None,
+            red_pending: BTreeSet::new(),
             first: None,
             count: 0,
             time_point_prior: None,
@@ -106,6 +112,7 @@ impl ReceiverRegister {
 
     pub fn forget_publisher_history(&mut self) {
         self.publisher_holes = None;
+        self.red_pending.clear();
     }
 
     fn publisher_hole(&self, seq: SeqNo) -> bool {
@@ -154,6 +161,9 @@ impl ReceiverRegister {
     /// (RFC 2198 RED) rather than arriving on the wire. It will no longer be NACKed or accepted
     /// as new, while `count` (and thus the reception report loss) still reflects wire loss.
     pub fn mark_recovered(&mut self, seq: SeqNo) {
+        if self.publisher_hole(seq) {
+            self.red_pending.insert(seq);
+        }
         self.record_sequence(seq);
     }
 
@@ -168,7 +178,15 @@ impl ReceiverRegister {
         // extends the top fills nothing, however late it was asked for.
         self.hole_fill = new && self.max_seq() != Some(seq);
 
-        if new {
+        // Credit a late original exactly once in the wire report. Keep
+        // returning false for the media register to avoid another delivery.
+        if !self.red_pending.is_empty() {
+            let high = *self.max_seq().unwrap_or(seq);
+            while self.red_pending.first().is_some_and(|old| high.saturating_sub(**old) >= HISTORY) {
+                self.red_pending.pop_first();
+            }
+        }
+        if new || self.red_pending.remove(&seq) {
             self.count += 1;
         }
 
@@ -464,6 +482,24 @@ mod test {
         assert_eq!(packets_lost(expected, 4), 0);
         // one of 4 was lost:329
         assert_eq!(packets_lost(expected, 3), 1);
+    }
+
+    #[test]
+    fn red_wire_credit_expires_at_the_publisher_history_boundary() {
+        let now = Instant::now();
+        let mut r = ReceiverRegister::new(None);
+        r.enable_publisher_history();
+        for seq in [65_534u64, 65_537] {
+            assert!(r.update(seq.into(), now, 0, 48_000));
+        }
+        r.mark_recovered(65_535.into());
+        r.mark_recovered(65_536.into());
+        assert!(r.update((65_535 + super::HISTORY).into(), now, 0, 48_000));
+        for sn in [65_535u64, 65_536, 65_536] {
+            assert!(!r.update(sn.into(), now, 0, 48_000));
+        }
+        assert_eq!(r.count, 4);
+        assert!(r.red_pending.is_empty());
     }
 
     #[test]
