@@ -1828,6 +1828,27 @@ impl DownTrack {
         flags: u8,
         switching_up: bool,
     ) -> (bool, bool) {
+        // VP9.Select compares the acquisition packet against the previous
+        // (invalid) layer. It commits the lock for the next packet without
+        // synthesizing a marker or starting the outgoing sequence here.
+        let acquiring = self.current < 0;
+        let result = self.select_vp9_component(
+            spatial, temporal, keyframe, max_temporal, flags, switching_up,
+        );
+        if acquiring { (false, false) } else { result }
+    }
+
+    // A reassembled component represents a whole run of packets. Keep its
+    // selection separate from the acquisition decision on individual RTP.
+    fn select_vp9_component(
+        &mut self,
+        spatial: i32,
+        temporal: u8,
+        keyframe: bool,
+        max_temporal: u8,
+        flags: u8,
+        switching_up: bool,
+    ) -> (bool, bool) {
         let predicted = flags & 0x40 != 0;
         let beginning = flags & 0x08 != 0;
         let ending = flags & 0x04 != 0;
@@ -1888,7 +1909,7 @@ impl DownTrack {
                 continue;
             }
             let spatial = index as i32;
-            let (selected, marker) = self.on_vp9_packet(
+            let (selected, marker) = self.select_vp9_component(
                 spatial,
                 picture.temporal,
                 keyframe,
@@ -4156,6 +4177,20 @@ mod tests {
                 };
                 assert_eq!(out, next + (sn - 18));
             }
+        }
+    }
+
+    #[test]
+    fn vp9_acquisition_commits_before_the_first_selected_packet() {
+        // Go VP9.Select, target S1T2. B on the key, E on its continuation.
+        for spatial in 0..=2 {
+            let mut d = video(Instant::now());
+            d.target = 1;
+            assert_eq!(d.on_vp9_packet(spatial, 0, true, 2, 0x08, false), (false, false));
+            assert_eq!(d.current, spatial);
+            assert_eq!(d.on_vp9_packet(spatial, 0, false, 2, 0x04, false), (true, spatial >= 1));
+            assert_eq!(d.current, spatial.min(1));
+            assert_eq!(d.on_vp9_packet(spatial, 0, false, 2, 0x4c, false), (spatial <= 1, spatial <= 1));
         }
     }
 
