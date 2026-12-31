@@ -141,6 +141,17 @@ impl StreamTxQueueInfo for QueueSnapshot {
 
 /// Outgoing encoded stream.
 ///
+/// RTCP sender history for a temporarily detached downtrack. Publisher
+/// clock samples and subscriber RTT observations belong to the old binding.
+#[derive(Debug)]
+pub struct SenderResumeState {
+    ssrc: Ssrc,
+    packets: u32,
+    octets: u32,
+    last_rtp: Option<u64>,
+    playout: Option<crate::playout::Playout>,
+}
+
 /// A stream is a primary SSRC + optional RTX SSRC.
 ///
 /// This is RTP level API. For frame level API see [`Rtc::writer`][crate::Rtc::writer].
@@ -671,6 +682,35 @@ impl StreamTx {
     /// The (primary) SSRC of this encoded stream.
     pub fn ssrc(&self) -> Ssrc {
         self.ssrc
+    }
+
+    /// Capture continuity immediately before retiring a subscription for resume.
+    pub fn take_sender_resume_state(&mut self) -> SenderResumeState {
+        SenderResumeState {
+            ssrc: self.ssrc,
+            packets: self.sr_packets,
+            octets: self.sr_octets,
+            last_rtp: self.last_forwarded_sr_rtp,
+            playout: self.playout.take(),
+        }
+    }
+
+    /// Seed only the same primary source after its new binding is configured.
+    pub fn seed_sender_resume_state(&mut self, state: SenderResumeState) {
+        if state.ssrc != self.ssrc {
+            return;
+        }
+        self.sr_packets = state.packets;
+        self.sr_octets = state.octets;
+        self.last_forwarded_sr_rtp = state.last_rtp;
+        if let (Some(current), Some(old)) = (&mut self.playout, state.playout) {
+            current.seed_snapshot(old);
+        }
+    }
+
+    /// Cumulative downtrack packet and octet counts used in RTCP sender reports.
+    pub fn sender_report_counts(&self) -> (u32, u32) {
+        (self.sr_packets, self.sr_octets)
     }
 
     /// Actual primary sender generation for receiver-report RTT observations.

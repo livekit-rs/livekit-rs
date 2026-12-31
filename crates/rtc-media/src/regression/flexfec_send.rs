@@ -719,6 +719,9 @@ fn loopback(protect: bool) -> Loopback {
         let spec = engine.downs.get(di).unwrap().spec.clone();
         let seed = engine.transports[&sub_tid].fec_send[&decl.media].state();
         let at = negotiated + Duration::from_secs(21);
+        let counts = engine.transports.get_mut(&sub_tid).unwrap().rtc.direct_api()
+            .stream_tx_by_mid(sub_mid, None).unwrap().sender_report_counts();
+        assert!(counts.0 > 0 && counts.1 > 0);
         engine.retire_publication(&track, false, at);
         engine.handle_command(MediaCommand::IceRestart { transport: sub_tid }, at);
         engine.run(at);
@@ -744,6 +747,9 @@ fn loopback(protect: bool) -> Loopback {
         let flow = &engine.transports[&sub_tid].fec_send[&decl.media];
         assert_eq!(flow.state(), seed);
         assert_eq!(flow.loss().update(120, 3), None);
+        let mut direct = engine.transports.get_mut(&sub_tid).unwrap().rtc.direct_api();
+        let stream = direct.stream_tx_by_mid(sub_mid, None).unwrap();
+        assert_eq!(stream.sender_report_counts(), counts);
     }
     let di = engine.down_by_key[&(sink.clone(), track.clone())];
     if out.pair_declared {

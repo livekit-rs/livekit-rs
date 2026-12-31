@@ -434,8 +434,17 @@ impl MediaEngine {
     }
 
     fn remove_down_inner(&mut self, di: usize, now: Instant, resume: bool) {
+        // Both retirement and the next bind reset the stream's report source.
+        let mut cached = self.downs.get(di).filter(|_| resume).and_then(|d| d.cache_sender());
+        if let Some(sender) = &mut cached
+            && let Some(tid) = self.downs.get(di).and_then(|d| d.transport)
+            && let Some(t) = self.transports.get_mut(&tid)
+            && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(sender.mid, None)
+        {
+            sender.reports = Some(stream.take_sender_resume_state());
+        }
         self.retire_receiver_report_source(di);
-        self.detach_sender(di, now, resume);
+        self.detach_sender(di, now, cached);
         let Some(d) = self.downs.remove(di) else {
             return;
         };

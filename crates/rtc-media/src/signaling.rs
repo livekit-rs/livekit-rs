@@ -2583,7 +2583,7 @@ impl MediaEngine {
     fn try_resume_sender(&mut self, tid: TransportId, di: usize, now: Instant) -> bool {
         let Some(t) = self.transports.get_mut(&tid) else { return false };
         let Some(d) = self.downs.get_mut(di) else { return false };
-        let Some(sender) = t.cached_senders.remove(&d.spec.track_sid) else { return false };
+        let Some(mut sender) = t.cached_senders.remove(&d.spec.track_sid) else { return false };
         let mid = sender.mid;
         if self.down_by_mid.contains_key(&(tid, mid)) || t.retired.contains(&mid)
             || t.pending_stops.contains(&mid)
@@ -2607,6 +2607,7 @@ impl MediaEngine {
         }
         d.mid = Some(mid);
         d.negotiated = true;
+        let reports = sender.reports.take();
         d.seed_sender(sender);
         if t.role() == PcRole::Single {
             t.assigned.push((mid, di));
@@ -2615,6 +2616,12 @@ impl MediaEngine {
         self.configure_red(di, now);
         self.notify_audio_codec_negotiated(di);
         self.emit_bound(di, now);
+        if let Some(reports) = reports
+            && let Some(t) = self.transports.get_mut(&tid)
+            && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
+        {
+            stream.seed_sender_resume_state(reports);
+        }
         self.on_downtracks_bound(tid, &[di], now);
         true
     }
@@ -2680,10 +2687,15 @@ impl MediaEngine {
 
     /// Remove a down track from its transport (stop / retire the m-line).
     pub(crate) fn detach_down(&mut self, di: usize, now: Instant) {
-        self.detach_sender(di, now, false);
+        self.detach_sender(di, now, None);
     }
 
-    pub(crate) fn detach_sender(&mut self, di: usize, now: Instant, resume: bool) {
+    pub(crate) fn detach_sender(
+        &mut self,
+        di: usize,
+        now: Instant,
+        cached: Option<crate::downtrack::CachedSender>,
+    ) {
         let Some(d) = self.downs.get(di) else { return };
         let (tid, mid) = (d.transport, d.mid);
         let Some(tid) = tid else { return };
@@ -2695,7 +2707,7 @@ impl MediaEngine {
         };
         t.pending_adds.retain(|x| *x != di);
         t.pending_single.retain(|x| *x != di);
-        if resume && let Some(sender) = d.cache_sender() {
+        if let Some(sender) = cached {
             t.assigned.retain(|(_, index)| *index != di);
             t.suspend_fec_send(sender.mid);
             t.cached_senders.insert(d.spec.track_sid.clone(), sender);

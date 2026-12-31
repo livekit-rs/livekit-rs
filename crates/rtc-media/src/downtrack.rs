@@ -345,6 +345,7 @@ pub(crate) struct DownTrack {
 
 /// Only sender continuity survives the old receiver and subscription.
 pub(crate) struct CachedSender {
+    pub reports: Option<str0m::rtp::SenderResumeState>,
     pub stream_id: String,
     pub sender_stereo: bool,
     pub mid: Mid,
@@ -362,6 +363,7 @@ impl DownTrack {
             return None;
         }
         Some(CachedSender {
+            reports: None,
             stream_id: self.spec.stream_id.clone(),
             sender_stereo: self.sender_stereo,
             mid: self.mid?,

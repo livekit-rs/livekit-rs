@@ -73,6 +73,21 @@ impl Playout {
         Some((u32::from(self.current as u16).min(40950), self.max))
     }
 
+    // Go seeds the statistics snapshot, while the new controller still
+    // sends its configured initial delay and waits for a fresh ACK.
+    pub(crate) fn seed_snapshot(&mut self, old: Self) {
+        if self.screen || old.screen {
+            return;
+        }
+        self.highest = old.highest;
+        self.start = old.start;
+        self.initial_window = old.initial_window;
+        self.gaps = old.gaps;
+        self.expected = old.expected;
+        self.padding = old.padding;
+        self.nacks = old.nacks;
+    }
+
     pub(crate) fn restart(&mut self) {
         *self = Self::new((self.min, self.max), self.screen);
     }
