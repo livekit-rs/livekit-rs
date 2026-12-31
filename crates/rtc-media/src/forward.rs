@@ -2410,7 +2410,7 @@ impl MediaEngine {
             // None means at least one track needs a fresh allocation.
             // A live bitrate can arrive before the receiver's first temporal
             // sample. Go can already negotiate a cooperative transition then.
-            if up.unmanaged_screenshare() {
+            if d.unmanaged_screenshare(up) {
                 // Go allocateTrack grants an unmanaged share independently.
                 // Only allocateAllTracks redistributes the channel around it.
                 let Some(list) = &mut changes else { break };
@@ -3083,7 +3083,7 @@ impl MediaEngine {
             let unmanaged = down.is_video()
                 && ups
                     .get(down.up)
-                    .is_some_and(|up| up.unmanaged_screenshare());
+                    .is_some_and(|up| down.unmanaged_screenshare(up));
             if let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None) {
                 stream.set_bwe_participating(!(disable_unmanaged_estimation && unmanaged));
                 // Go WritePaddingRTP checks Forwarder.IsMuted (subscriber).
@@ -3145,7 +3145,7 @@ impl MediaEngine {
                 let u = ups.get(d.up)?;
                 let temporal_cap = i32::from(d.allocation_temporal_limit(u));
                 let obs = u.bitrate_observation();
-                let exempt = u.unmanaged_screenshare();
+                let exempt = d.unmanaged_screenshare(u);
                 let max_spatial = if d.sub_muted || d.pub_muted {
                     INVALID_SPATIAL
                 } else {

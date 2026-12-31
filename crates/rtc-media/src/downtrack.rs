@@ -239,6 +239,8 @@ pub(crate) struct DownTrack {
     /// Mid negotiated (dual: answer accepted; single: assigned).
     pub negotiated: bool,
     pub bound_emitted: bool,
+    // Go StreamAllocator.AddTrack snapshots the layer count for this sender.
+    pub(crate) allocator_unmanaged: Option<bool>,
     /// Advance to the later of writable and unmute until the first real payload.
     stream_start: Option<Instant>,
     pub rr_source_id: Option<u64>,
@@ -378,6 +380,7 @@ impl DownTrack {
             mid: None,
             negotiated: false,
             bound_emitted: false,
+            allocator_unmanaged: None,
             stream_start: Some(now),
             rr_source_id: None,
             rr_report_sequence: 0,
@@ -472,6 +475,10 @@ impl DownTrack {
             .scorer
             .set_muted(replacement.pub_muted || replacement.sub_muted, now);
         *self = replacement;
+    }
+
+    pub(crate) fn unmanaged_screenshare(&self, up: &UpTrack) -> bool {
+        self.allocator_unmanaged.unwrap_or_else(|| up.unmanaged_screenshare())
     }
 
     pub(crate) fn advance_stream_start(&mut self, now: Instant) {
@@ -1125,6 +1132,7 @@ impl DownTrack {
         self.mid = None;
         self.negotiated = false;
         self.bound_emitted = false;
+        self.allocator_unmanaged = None;
         self.reset_report_source(None);
         self.last_pt = None;
         self.reset_sender_clock();

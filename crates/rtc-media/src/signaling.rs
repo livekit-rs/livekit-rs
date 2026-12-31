@@ -1523,6 +1523,9 @@ impl MediaEngine {
                 d.settings.disabled = false;
             }
         }
+        if refresh {
+            d.allocator_unmanaged = self.ups.get(d.up).map(|up| up.unmanaged_screenshare());
+        }
         d.bound_emitted = true;
         let up = d.up;
         self.subscribed_kinds.observe(d.kind);

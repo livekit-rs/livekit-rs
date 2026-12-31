@@ -16,6 +16,17 @@ fn fixture(
     probe: bool,
     offer_ast: bool,
 ) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
+    fixture_with_share(start, mode, disable, probe, offer_ast, |_| {})
+}
+
+fn fixture_with_share(
+    start: Instant,
+    mode: FeedbackMode,
+    disable: bool,
+    probe: bool,
+    offer_ast: bool,
+    prepare: impl FnOnce(&mut crate::uptrack::UpTrack),
+) -> (MediaEngine, TransportId, usize, Rtc, PacketQueue) {
     use rtc_core::media_api::DownTrackSpec;
     use rtc_core::model::{TrackSettings, VideoLayer, VideoQuality};
     let mut engine = engine(start);
@@ -114,6 +125,7 @@ fn fixture(
     up.configure_bitrate_reports(Default::default());
     up.record_bitrate_bytes(0, 0, 250_000, start - Duration::from_secs(4));
     up.advance_bitrate_reports(start);
+    prepare(up);
     engine.subscribe(
         DownTrackSpec {
             strip_packet_trailer: false,
@@ -809,29 +821,31 @@ fn receiver_probe_uses_remaining_bytes_on_second_video_track() {
 fn single_layer_svc_share_uses_negotiated_codec_layers_for_exemption() {
     use rtc_core::model::TrackCodec;
     let now = Instant::now();
-    let (mut engine, tid, share, _, _) = fixture(now, FeedbackMode::NativeSendSide, true, false, true);
-    let d = engine.downs.get(share).unwrap();
-    let (ui, mid) = (d.up, d.mid.unwrap());
-    let up = engine.ups.get_mut(ui).unwrap();
-    up.svc = true;
-    up.mime = "video/vp9".into();
-    up.spec.layers = vec![up.layers[0].clone(); 2];
-    up.spec.codecs = vec![TrackCodec {
-        mime_type: "video/VP9".into(),
-        cid: "share".into(),
-        mid: "0".into(),
-        sdp_cid: String::new(),
-        layers: up.layers.clone(),
-        layer_mode: Default::default(),
-    }];
-    engine.transports.get_mut(&tid).unwrap().bw_override_bps = 1;
     for managed in [false, true] {
-        if managed {
-            // An empty matching codec falls back to the two track-level layers.
-            engine.ups.get_mut(ui).unwrap().spec.codecs[0]
-                .layers
-                .clear();
-        }
+        let (mut engine, tid, share, _, _) = fixture_with_share(
+            now, FeedbackMode::NativeSendSide, true, false, true, |up| {
+                up.svc = true;
+                up.mime = "video/vp9".into();
+                up.spec.layers = vec![up.layers[0].clone(); 2];
+                up.spec.codecs = vec![TrackCodec {
+                    mime_type: "video/VP9".into(),
+                    cid: "share".into(),
+                    mid: "0".into(),
+                    sdp_cid: String::new(),
+                    // An empty matching codec falls back to the two track-level layers.
+                    layers: if managed { vec![] } else { up.layers.clone() },
+                    layer_mode: Default::default(),
+                }];
+            },
+        );
+        let mid = engine.downs.get(share).unwrap().mid.unwrap();
+        engine.transports.get_mut(&tid).unwrap().bw_override_bps = 1;
+        // A later metadata update changes eligibility only for new bindings.
+        let ui = engine.downs.get(share).unwrap().up;
+        let up = engine.ups.get_mut(ui).unwrap();
+        assert_eq!(up.unmanaged_screenshare(), !managed);
+        up.spec.codecs[0].layers = if managed { up.layers.clone() } else { vec![] };
+        assert_eq!(up.unmanaged_screenshare(), managed);
         engine.allocate_transport(tid, now);
         assert_eq!(engine.downs.get(share).unwrap().bw_paused, managed);
         if !managed {
