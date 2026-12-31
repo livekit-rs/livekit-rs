@@ -1811,6 +1811,7 @@ impl Session {
         // Capture the full wire payload length before RED unwrapping narrows `data` to the primary
         // block. The sender counts the whole RED-wrapped payload, so receive stats must too.
         let wire_payload_len = data.len();
+        let livekit_red = is_red && !is_repair && !self.rtp_mode && self.livekit_red_recovery;
 
         // RTX packets must be rewritten to be a normal packet. This only changes the
         // the seq_no, however MediaTime might be different when interpreted against the
@@ -1866,9 +1867,6 @@ impl Session {
             }
             (receipt, data)
         } else if is_red && !self.rtp_mode {
-            if self.livekit_red_recovery && data.is_empty() && receipt_outer.is_new_packet {
-                stream.observe_red_padding(now, seq_no);
-            }
             // Go admits a carrier to the publisher bucket before RedPrimaryReceiver
             // sees it. Preserve wire reception, but do not consume recovery slots
             // or advance the primary timestamp with an undeliverable packet.
@@ -1877,6 +1875,12 @@ impl Session {
                     stream.reject_red_carrier(seq_no);
                 }
                 return;
+            }
+            // BufferBase tracks the outer payload before RED decoding. A
+            // malformed carrier still advances the head for late padding,
+            // and a nonempty wrapper with an empty primary is not padding.
+            if livekit_red && receipt_outer.is_new_packet {
+                stream.observe_red_carrier(now, seq_no, data.is_empty());
             }
             // Frame mode: RED rides the main SSRC/seq. Decode to the primary (Opus) payload
             // and rewrite the header PT; drop the packet if the RED structure is malformed.
@@ -2002,7 +2006,7 @@ impl Session {
         // BufferBase inserts before maybeGrowBucket. The packet completing
         // a rate sample must still evict entries using the old capacity.
         let fec_capacity = stream.video_source_capacity();
-        if receipt.is_new_packet {
+        if receipt.is_new_packet && !livekit_red {
             stream.observe_source_packet(now, &packet);
         }
         if self.forwarding_timing_enabled {

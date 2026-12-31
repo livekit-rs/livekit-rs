@@ -1308,8 +1308,8 @@ impl StreamRx {
         true
     }
 
-    pub(crate) fn observe_red_padding(&mut self, now: Instant, seq: SeqNo) {
-        self.history.observe(now, *seq, true);
+    pub(crate) fn observe_red_carrier(&mut self, now: Instant, seq: SeqNo, blank: bool) {
+        self.history.observe(now, *seq, blank);
     }
 
     /// LiveKit's RED depacketizer starts history at the first carrier and
