@@ -4252,6 +4252,46 @@ fn pending_unsubscribe_delays_new_subscriptions_for_at_most_one_second() {
 }
 
 #[test]
+fn subscription_capacity_moves_past_missing_receivers_without_retry_loop() {
+    for kind in [TrackKind::Audio, TrackKind::Video] {
+        let (mut room, now) = room();
+        Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
+        Arc::make_mut(&mut room.policy).subscription_limit_audio = Some(1);
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        let sid = room.join(join, now).unwrap().sid;
+        let mut tracks = Vec::new();
+        for name in ["first", "second", "third"] {
+            let owner = room.join(params(name, 17, true), now).unwrap();
+            let transport = room.participants[&owner.sid].primary;
+            tracks.push(video_owner_track(&mut room, now, &owner, transport, kind, true));
+        }
+        for track in &tracks {
+            room.subscribe(&sid, track, now);
+        }
+        let mut attempted = Vec::new();
+        for _ in 0..tracks.len() {
+            let requests: Vec<_> = room.take_effects().into_iter().filter_map(|e| match e {
+                Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == sid => {
+                    Some(spec.track_sid)
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(requests.len(), 1);
+            let track = &requests[0];
+            assert!(!attempted.contains(track));
+            room.subscription_failed(&sid, track, SubscriptionError::TrackNotFound, now);
+            attempted.push(track.clone());
+        }
+        assert!(!room.take_effects().iter().any(|e| matches!(e,
+            Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == sid
+        )));
+        room.reconcile_missing_subscriptions(now + Duration::from_secs(3));
+        assert_eq!(room.participants[&sid].subscriptions.values().filter(|s| s.requested).count(), 1);
+    }
+}
+
+#[test]
 fn subscription_capacity_released_by_publisher_change() {
     for (kind, revoke, prepared) in [
         (TrackKind::Video, false, false),

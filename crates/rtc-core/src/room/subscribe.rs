@@ -288,9 +288,10 @@ impl Room {
         let (subscriber_identity, can_subscribe, already, desired_since) =
             match self.participants.get_mut(sid) {
                 Some(p) => {
-                    let Some(entry) = p.subscriptions.get(track_sid) else {
+                    let Some(entry) = p.subscriptions.get_mut(track_sid) else {
                         return;
                     };
+                    entry.waiting_for_capacity = false;
                     if !entry.desired || entry.closing {
                         return;
                     }
@@ -320,16 +321,18 @@ impl Room {
             self.missing_subscription_source(sid, track_sid, desired_since, now);
             return;
         };
-        // Go installs the removal observer before checking capacity or publisher permission.
+        // Even a capacity-limited subscription observes removal of the source.
+        let has_capacity = self.within_subscription_limits(sid, track_sid);
         if !synchronous
             && let Some(p) = self.participants.get_mut(sid)
             && let Some(sub) = p.subscriptions.get_mut(track_sid)
         {
             sub.observing_source = true;
+            sub.waiting_for_capacity = !has_capacity;
         }
 
         // Go retries capacity failures silently, before reporting publisher permission.
-        if !self.within_subscription_limits(sid, track_sid) {
+        if !has_capacity {
             self.record_subscription_wait(
                 sid,
                 track_sid,
@@ -687,6 +690,16 @@ impl Room {
         kind: TrackKind,
         now: Instant,
     ) {
+        self.retry_pending_subscriptions(sid, kind, now, false);
+    }
+
+    fn retry_pending_subscriptions(
+        &mut self,
+        sid: &ParticipantSid,
+        kind: TrackKind,
+        now: Instant,
+        only_capacity_waiters: bool,
+    ) {
         if self.subscription_limit(kind).is_none() {
             return;
         }
@@ -701,6 +714,7 @@ impl Room {
             .iter()
             .filter(|(id, sub)| {
                 sub.desired
+                    && (!only_capacity_waiters || sub.waiting_for_capacity)
                     && !sub.requested
                     && !sub.closing
                     && self.track_kinds.get(*id) == Some(&kind)
@@ -1092,6 +1106,12 @@ impl Room {
                     now,
                     "cannot subscribe without a receiver in place",
                 );
+                // Go counts a slot only after AddSubscriber succeeds. Rust
+                // reserves it while media setup is in flight. Pass it on to
+                // skipped tracks, never straight back to a failed receiver.
+                if let Some(&kind) = self.track_kinds.get(track_sid) {
+                    self.retry_pending_subscriptions(subscriber, kind, now, true);
+                }
             } else {
                 self.missing_subscription_source(subscriber, track_sid, start, now);
             }

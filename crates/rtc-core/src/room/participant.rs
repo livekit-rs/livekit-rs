@@ -110,6 +110,8 @@ pub(crate) struct Subscription {
     pub desired: bool,
     /// The asynchronous resolver registered for this source's removal.
     pub observing_source: bool,
+    /// Last lookup stopped at the per-kind limit, before media setup.
+    pub waiting_for_capacity: bool,
     pub attempt_reported: bool,
     pub event_reported: bool,
     pub outcome_recorded: bool,
