@@ -2357,6 +2357,9 @@ fn idle_room_closes_after_empty_timeout_rules() {
 fn speakers_send_only_changes() {
     let (mut room, now) = room();
     let (alice, _) = quality_ticks::microphone_publisher(&mut room, now, "alice", 1, true);
+    let mut peer = params("observer", 17, true);
+    peer.auto_subscribe = false;
+    let observer = room.join(peer, now).unwrap();
     room.take_effects();
     let level = |l: f32, active: bool| {
         MediaEvent::AudioLevels(vec![crate::media_api::AudioLevel {
@@ -2366,7 +2369,9 @@ fn speakers_send_only_changes() {
         }])
     };
     room.handle_media_event(level(0.3, true), now);
-    let first = signals_to(&room.take_effects(), &alice.sid);
+    let effects = room.take_effects();
+    assert!(signals_to(&effects, &observer.sid).is_empty());
+    let first = signals_to(&effects, &alice.sid);
     assert!(
         first
             .iter()
@@ -2375,7 +2380,9 @@ fn speakers_send_only_changes() {
     room.handle_media_event(level(0.31, true), now);
     assert!(signals_to(&room.take_effects(), &alice.sid).is_empty());
     room.handle_media_event(MediaEvent::AudioLevels(vec![]), now);
-    let stopped = signals_to(&room.take_effects(), &alice.sid);
+    let effects = room.take_effects();
+    assert!(signals_to(&effects, &observer.sid).is_empty());
+    let stopped = signals_to(&effects, &alice.sid);
     assert!(stopped.iter().any(
         |s| matches!(s, SignalEvent::SpeakersChanged(v) if !v[0].active && v[0].level == 0.0)
     ));

@@ -390,20 +390,15 @@ impl Room {
                 });
             }
         }
-        let stopped: Vec<ParticipantSid> = self
-            .speakers
-            .keys()
-            .filter(|s| !active.iter().any(|(a, _)| a == *s))
-            .cloned()
-            .collect();
-        for sid in stopped {
+        let next: BTreeMap<_, _> = active.into_iter().collect();
+        for sid in self.speakers.keys().filter(|sid| !next.contains_key(*sid)) {
             changed.push(SpeakerInfo {
-                sid,
+                sid: sid.clone(),
                 level: 0.0,
                 active: false,
             });
         }
-        self.speakers = active.into_iter().collect();
+        self.speakers = next;
         if changed.is_empty() {
             return;
         }
@@ -411,10 +406,8 @@ impl Room {
         self.send_speaker_changes(changed);
     }
 
-    /// Fixed Go Room.sendSpeakerChanges → ParticipantImpl.SendSpeakerUpdate(force=false):
-    /// every ready participant that supports speaker changes receives the speakers it is
-    /// subscribed to or itself. Go writes the update even when that scoped list is empty, and
-    /// the official SDK emits ActiveSpeakersChanged for it, so an empty update is sent too.
+    /// Go SignalSpeakerUpdate omits a message when no changes are visible
+    /// to the recipient. An explicit inactive speaker still clears state.
     pub(super) fn send_speaker_changes(&mut self, changed: Vec<SpeakerInfo>) {
         let recipients: Vec<ParticipantSid> = self.participants.keys().cloned().collect();
         for r in recipients {
@@ -431,7 +424,9 @@ impl Room {
                     .cloned()
                     .collect()
             };
-            self.signal(&r, SignalEvent::SpeakersChanged(filtered));
+            if !filtered.is_empty() {
+                self.signal(&r, SignalEvent::SpeakersChanged(filtered));
+            }
         }
     }
 

@@ -107,11 +107,11 @@ fn speaker_update_sends_active_now_and_inactive_after_the_requested_seconds() {
     assert!(signals_to(&effects, &alice.sid).iter().any(
         |s| matches!(s, SignalEvent::SpeakersChanged(v) if v.len() == 1 && v[0].sid == alice.sid && v[0].active && v[0].level == 0.9)
     ));
-    // Bob is not subscribed to Alice: Go still writes the (empty) scoped update.
+    // SignalSpeakerUpdate suppresses the empty list for an unsubscribed peer.
     assert!(
-        signals_to(&effects, &bob.sid)
+        !signals_to(&effects, &bob.sid)
             .iter()
-            .any(|s| matches!(s, SignalEvent::SpeakersChanged(v) if v.is_empty()))
+            .any(|s| matches!(s, SignalEvent::SpeakersChanged(_)))
     );
     // The inactive update waits for the deadline, and tick schedules it.
     assert!(room.tick(now + Duration::from_secs(1)) <= now + Duration::from_secs(3));
