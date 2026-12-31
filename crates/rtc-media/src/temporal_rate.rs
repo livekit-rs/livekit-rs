@@ -22,12 +22,16 @@ struct HevcFrame {
 #[derive(Default)]
 pub(crate) struct Hevc {
     frames: Vec<HevcFrame>,
+    completed: bool,
     base: Option<u16>,
     pub(crate) rates: [f32; 4],
 }
 
 impl Hevc {
     pub(crate) fn observe(&mut self, seq: u16, ts: u32, temporal: usize, clock: u32) -> bool {
+        if self.completed {
+            return true;
+        }
         if temporal >= self.rates.len() {
             return false;
         }
@@ -80,6 +84,7 @@ impl Hevc {
                         *rate = clock as f32 / ticks as f32 * counts[i] as f32;
                     }
                 }
+                self.completed = true;
                 self.frames = Vec::new();
                 return true;
             }

@@ -136,13 +136,19 @@ pub(crate) struct PacketObs<'a> {
     pub(crate) values: &'a str0m::rtp::ExtensionValues,
 }
 impl Receivers {
-    // BufferBase recreates the DD calculator at restart, even if only
-    // padding arrives. A delayed restart must not erase a replacement
-    // that already sampled media in the same RID slot.
-    pub(crate) fn retire_dd_source(&mut self, source: u64) {
+    // BufferBase recreates a negotiated DD calculator even after VP8/VP9
+    // fell back to payload headers. Payload-only calculators survive the
+    // restart, with the completion notification armed again.
+    pub(crate) fn restart_source(&mut self, old: u64, new: u64, negotiated: bool) {
         for encoding in &mut self.encodings {
-            if encoding.source == Some(source) && encoding.using_dd {
+            if encoding.source != Some(old) {
+                continue;
+            }
+            if encoding.using_dd || (negotiated && encoding.hevc.is_none()) {
                 *encoding = Encoding::default();
+            } else {
+                encoding.source = Some(new);
+                encoding.calculated = false;
             }
         }
     }
@@ -259,8 +265,8 @@ impl Receivers {
         if codec == Codec::Vp8 && sample {
             if let Some((picture, temporal)) = vp8_header(payload) {
                 encoding.vpx[0].observe(picture, temporal, timestamp, clock);
-                encoding.calculated = encoding.vpx[0].completed();
             }
+            encoding.calculated = encoding.vpx[0].completed();
         } else if codec == Codec::Vp9
             && sample
             && let Some((picture, spatial, temporal)) = vp9_header(payload)
@@ -650,6 +656,36 @@ mod receiver_domain_tests {
         assert_eq!(receivers.rates(2), [30.0, 0.0, 0.0, 0.0]);
     }
     #[test]
+    fn payload_rate_restart_uses_negotiation_even_after_dd_fallback() {
+        let values = Default::default();
+        for codec in [Codec::Vp8, Codec::Vp9, Codec::H265] {
+            for negotiated in [true, false] {
+                let mut rx = Receivers::default();
+                let send = |rx: &mut Receivers, source, step: u32| {
+                    for n in 0..72u8 {
+                        let vp8 = [0x90, 0x80, n, 1];
+                        let vp9 = payload(n);
+                        let data: &[u8] = match codec {
+                            Codec::Vp8 => &vp8,
+                            Codec::Vp9 => &vp9,
+                            _ => &[2, 1, 0x80],
+                        };
+                        let packet = obs(1000 + u64::from(n), 3000 + u32::from(n) * step, data, &values);
+                        rx.observe(source, 0, true, codec, packet);
+                    }
+                };
+                send(&mut rx, 10, 6000);
+                assert_eq!(rx.rates(0)[0], 15.0);
+                rx.restart_source(10, 11, negotiated);
+                let reset = negotiated && codec != Codec::H265;
+                assert_eq!(rx.rates(0)[0], if reset { 0.0 } else { 15.0 });
+                send(&mut rx, 11, 3000);
+                assert_eq!(rx.rates(0)[0], if reset { 30.0 } else { 15.0 });
+            }
+        }
+    }
+
+    #[test]
     fn dd_restart_clears_rates_before_media_and_preserves_other_sources() {
         let mut receivers = Receivers::default();
         let sample = |rx: &mut Receivers, source, slot, interval| {
@@ -669,11 +705,11 @@ mod receiver_domain_tests {
         let sibling = receivers.rates(1);
         assert!(sibling[0] > 0.0);
         assert_eq!(receivers.rates(0)[0], 17.142857);
-        receivers.retire_dd_source(10);
+        receivers.restart_source(10, 12, true);
         assert_eq!(receivers.rates(0), [0.0; 4]);
         assert_eq!(receivers.rates(1), sibling);
         sample(&mut receivers, 12, 0, 3000u32);
-        receivers.retire_dd_source(10);
+        receivers.restart_source(10, 12, true);
         assert_eq!(receivers.rates(0), sibling);
     }
 

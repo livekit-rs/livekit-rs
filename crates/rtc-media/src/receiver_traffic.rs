@@ -158,9 +158,10 @@ impl MediaEngine {
                     .as_ref()
                     .is_none_or(|source| source.owner != Some(ui))
                 {
+                    let negotiated = self.dependency_descriptor_negotiated(tid, snapshot.mid);
                     let subscribers = {
                         let up = self.ups.get_mut(ui).unwrap();
-                        up.source_rates.retire_dd_source(old);
+                        up.source_rates.restart_source(old, snapshot.source_id, negotiated);
                         up.one_dd.restart_frame_source(snapshot.ssrc);
                         let rid = self.transports.get_mut(&tid).and_then(|transport| {
                             transport.rtc.direct_api().stream_rx(&snapshot.ssrc.into())
