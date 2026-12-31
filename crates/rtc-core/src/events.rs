@@ -68,12 +68,14 @@ pub struct RoomProjection {
 }
 
 #[derive(Clone, Debug)]
-pub struct TrackMuteEvent {
+pub struct TrackSnapshotEvent {
     pub room_sid: crate::ids::RoomSid,
     pub room_name: crate::ids::RoomName,
     pub participant: crate::ids::ParticipantSid,
     pub track: TrackInfo,
 }
+
+pub type TrackMuteEvent = TrackSnapshotEvent;
 
 #[derive(Clone, Debug)]
 pub struct TrackPublishRequestEvent {
@@ -91,6 +93,7 @@ pub trait EventSink: Send + Sync + 'static {
     fn track_mute_changed(&self, _event: TrackMuteEvent) {}
     /// Accepted declarations, including queued replacements, before media arrives.
     fn track_publish_requested(&self, _event: TrackPublishRequestEvent) {}
+    fn track_published_update(&self, _event: TrackSnapshotEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())
     }

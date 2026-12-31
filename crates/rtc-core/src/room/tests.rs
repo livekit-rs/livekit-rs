@@ -8114,6 +8114,15 @@ fn old_public_update_audio_published_sort_noop_preserves_track_version_but_broad
         update_audio_owner_request(&mut room, &owner, &sid, &raw, now);
         let effects = room.take_effects();
         let after = room.get_participant(&"alice".into()).unwrap();
+        let updates = effects.iter().filter_map(|effect| match effect {
+            Effect::TrackPublishedUpdate(event) => Some(&event.track),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if before.tracks[0] == after.tracks[0] {
+            assert!(updates.is_empty());
+        } else {
+            assert_eq!(updates, vec![&after.tracks[0]]);
+        }
         assert_eq!(
             after.tracks[0]
                 .audio_features
@@ -8719,6 +8728,15 @@ fn old_public_update_video_published_video_change_noop_clear_version_stable() {
             assert_eq!(resize, [("video-owner-update", (width, height))]);
         }
         let after = room.get_participant(&"alice".into()).unwrap();
+        let updates = effects.iter().filter_map(|effect| match effect {
+            Effect::TrackPublishedUpdate(event) => Some(&event.track),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if before.tracks[0] == after.tracks[0] {
+            assert!(updates.is_empty());
+        } else {
+            assert_eq!(updates, vec![&after.tracks[0]]);
+        }
         assert_eq!(
             (after.tracks[0].width, after.tracks[0].height),
             (width, height)

@@ -2311,8 +2311,10 @@ fn update_video_refreshes_bound_receiver_before_announcement() {
     video_owner_request(&mut room, &owner, &ack.sid, 540, 960, now);
     let effects = room.take_effects();
     assert!(matches!(effects.as_slice(),
-        [Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
+        [Effect::TrackPublishedUpdate(event), Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
             if track.sid == ack.sid && track.cid == "cid" && track.dimensions == (540, 960)
+                && event.track.sid == ack.sid && event.participant == owner.sid
+                && (event.track.width, event.track.height) == track.dimensions
     ));
     assert_eq!(room.published_track_count(), 0);
     connected(&mut room, &owner.sid, transport, now);
@@ -2366,7 +2368,16 @@ fn early_whip_size_survives_a_queued_frame_and_reaches_join() {
             now,
         );
     }
-    assert!(publication_tracks(&room.take_effects()).is_empty());
+    let effects = room.take_effects();
+    assert!(publication_tracks(&effects).is_empty());
+    let sizes = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::TrackPublishedUpdate(event) => Some((event.track.width, event.track.height)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [(640, 360)]);
     connected(&mut room, &alice.sid, transport, now);
     let effects = room.take_effects();
     assert_eq!(join_notice_order(&effects), ["joined", "published"]);

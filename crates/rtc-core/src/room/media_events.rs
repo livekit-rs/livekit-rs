@@ -927,7 +927,7 @@ impl Room {
             && track.apply_observed_video_sizes(mime, sizes)
         {
             // Receiver observations affect layer selection without broadcasting.
-            self.refresh_video_spec(participant, sid);
+            self.refresh_video_spec(participant, sid, true);
         }
     }
 }

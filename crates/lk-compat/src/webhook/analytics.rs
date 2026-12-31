@@ -96,6 +96,17 @@ pub(super) fn track_mute_event(event: rtc_core::events::TrackMuteEvent) -> Analy
     )
 }
 
+pub(super) fn published_update(event: rtc_core::events::TrackSnapshotEvent) -> AnalyticsEvent {
+    track_event(
+        AnalyticsEventType::TrackPublishedUpdate,
+        &event.room_sid,
+        &event.room_name,
+        &event.participant,
+        None,
+        &event.track,
+    )
+}
+
 pub(super) fn publish_request(event: rtc_core::events::TrackPublishRequestEvent) -> AnalyticsEvent {
     track_event(
         AnalyticsEventType::TrackPublishRequested,

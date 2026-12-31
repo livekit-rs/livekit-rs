@@ -519,6 +519,10 @@ impl EventSink for RoutingEvents {
         self.downstream.track_publish_requested(event);
     }
 
+    fn track_published_update(&self, event: rtc_core::events::TrackSnapshotEvent) {
+        self.downstream.track_published_update(event);
+    }
+
     fn track_mute_changed(&self, event: rtc_core::events::TrackMuteEvent) {
         self.downstream.track_mute_changed(event);
     }

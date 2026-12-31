@@ -1471,6 +1471,16 @@ impl Room {
         Some(info)
     }
 
+    fn record_receiver_update(&mut self, sid: &ParticipantSid, track: TrackInfo) {
+        let event = crate::events::TrackSnapshotEvent {
+            room_sid: self.info.sid.clone(),
+            room_name: self.info.name.clone(),
+            participant: sid.clone(),
+            track,
+        };
+        self.effects.push(Effect::TrackPublishedUpdate(event));
+    }
+
     pub(super) fn update_audio_track(
         &mut self,
         sid: &ParticipantSid,
@@ -1487,6 +1497,7 @@ impl Room {
         features.dedup();
         let mut opus_stereo = features.contains(&AudioFeature::Stereo);
         let stereo = opus_stereo || features.len() < original_len;
+        let mut receiver_update = None;
         let mut opus_update = None;
         let published;
         let disable_dtx = features.contains(&AudioFeature::NoDtx);
@@ -1497,6 +1508,13 @@ impl Room {
             let live_audio = p
                 .published(track_sid)
                 .is_some_and(|t| t.kind == TrackKind::Audio);
+            // A bound receiver can still be waiting for its first RTP or DTLS.
+            // Queued declarations sharing its SID are not receiver updates.
+            let deferred_changed = p.deferred_publications.iter().any(|d| {
+                let t = &d.info;
+                &t.sid == track_sid && t.kind == TrackKind::Audio
+                    && (t.audio_features != features || t.stereo != stereo || t.disable_dtx != disable_dtx)
+            });
             let mut matched = false;
             {
                 let mut pending = p
@@ -1540,15 +1558,24 @@ impl Room {
                     track.stereo = stereo;
                     track.disable_dtx = disable_dtx;
                     track.audio_features = features;
+                    receiver_update = Some(track.clone());
                     // Source UpdateAudioTrack does not rewrite TrackInfo.Version.
                 }
                 p.mark_dirty();
                 published = true;
             } else if matched {
+                if deferred_changed {
+                    receiver_update = p.deferred_publications.iter()
+                        .find(|d| &d.info.sid == track_sid)
+                        .map(|d| d.info.clone());
+                }
                 published = false;
             } else {
                 return false;
             }
+        }
+        if let Some(track) = receiver_update {
+            self.record_receiver_update(sid, track);
         }
         if let Some((stereo, disable_dtx)) = opus_update {
             self.media(MediaCommand::UpdateOpusOptions {
@@ -1579,6 +1606,10 @@ impl Room {
         };
         let mut matched = false;
         let mut changed = false;
+        let deferred_changed = p.deferred_publications.iter().any(|d| {
+            &d.info.sid == track_sid && d.info.kind == TrackKind::Video
+                && (d.info.width, d.info.height) != (width, height)
+        });
         for (_, info) in p.pending_declarations_mut() {
             if &info.sid == track_sid && info.kind == TrackKind::Video {
                 changed |= (info.width, info.height) != (width, height);
@@ -1604,7 +1635,7 @@ impl Room {
             return false;
         };
         if changed {
-            self.refresh_video_spec(sid, track_sid);
+            self.refresh_video_spec(sid, track_sid, published || deferred_changed);
         }
         if published {
             self.broadcast_participant(sid, false, false, now);
@@ -1614,15 +1645,23 @@ impl Room {
 
     // A receiver can already be bound while its announcement waits for RTP
     // or DTLS. Preserve the original signal CID across codec changes.
-    pub(super) fn refresh_video_spec(&mut self, sid: &ParticipantSid, track_sid: &TrackSid) {
+    pub(super) fn refresh_video_spec(
+        &mut self,
+        sid: &ParticipantSid,
+        track_sid: &TrackSid,
+        receiver_changed: bool,
+    ) {
         let p = &self.participants[sid];
+        let mut snapshot = None;
         let track = if let Some(info) = p.published(track_sid) {
+            snapshot = receiver_changed.then(|| info.clone());
             let cid = p.published_signal_cids.get(track_sid)
                 .map(String::as_str)
                 .or_else(|| info.codecs.first().map(|codec| codec.cid.as_str()))
                 .unwrap_or_default();
             published_spec(info, cid)
         } else if let Some(d) = p.deferred_publications.iter().find(|d| &d.info.sid == track_sid) {
+            snapshot = receiver_changed.then(|| d.info.clone());
             published_spec(&d.info, &d.pending.request.cid)
         } else if let Some(head) = p.pending.iter().find(|t| {
             &t.info.sid == track_sid && t.info.kind == TrackKind::Video
@@ -1633,6 +1672,9 @@ impl Room {
         } else {
             return;
         };
+        if let Some(info) = snapshot {
+            self.record_receiver_update(sid, info);
+        }
         self.media(MediaCommand::UpdatePublishedTrack { track });
     }
 

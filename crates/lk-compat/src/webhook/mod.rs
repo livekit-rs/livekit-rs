@@ -740,6 +740,12 @@ impl EventSink for WebhookNotifier {
         }
     }
 
+    fn track_published_update(&self, event: rtc_core::events::TrackSnapshotEvent) {
+        if !self.inner.analytics.detached() {
+            self.inner.analytics.emit(analytics::published_update(event));
+        }
+    }
+
     fn track_mute_changed(&self, event: rtc_core::events::TrackMuteEvent) {
         if !self.inner.analytics.detached() {
             self.inner.analytics.emit(analytics::track_mute_event(event));

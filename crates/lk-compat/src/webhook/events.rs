@@ -328,18 +328,25 @@ mod tests {
             participant: participant(),
             track: track(),
         });
+        router.track_published_update(rtc_core::events::TrackSnapshotEvent {
+            room_sid: room().sid,
+            room_name: room().name,
+            participant: participant().sid,
+            track: track(),
+        });
         router.emit(EngineEvent::TrackUnpublished {
             room: room(),
             participant: participant(),
             track: track(),
         });
         let events = capture.0.lock().unwrap();
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 6);
         for (event, (kind, muted, identity)) in events.iter().zip([
             (23, true, ""),
             (24, false, ""),
             (20, false, "alice"),
             (4, false, "alice"),
+            (10, false, ""),
             (5, false, ""),
         ]) {
             assert_eq!(event.r#type, kind);
