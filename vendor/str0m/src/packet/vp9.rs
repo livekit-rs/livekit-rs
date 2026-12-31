@@ -175,7 +175,9 @@ pub struct Vp9Packetizer {
     initialized: bool,
     mode: Vp9PacketizerMode,
     forwarding_complete: Option<bool>,
-    forwarding_history: VecDeque<(u16, u16)>,
+    // Source pictures advance even when a missing reference prevents output.
+    source_cursor: Option<(u16, u8, u64)>,
+    forwarding_history: VecDeque<(u64, u16)>,
     #[cfg(test)]
     initial_picture_id: u16,
 }
@@ -279,6 +281,16 @@ impl Vp9Packetizer {
             }
             self.initialized = true;
         }
+        // P_DIFF counts source pictures, not the compacted output sequence.
+        // Frames arrive in RTP order. Use the shared low bits when the sender
+        // changes PID width, and keep successive 7-bit cycles distinct.
+        let source_position = self.source_cursor.map_or(0, |(last, bits, position)| {
+            let mask = if bits.min(hint.picture_bits) == 7 { 0x7f } else { 0x7fff };
+            position + u64::from(hint.source_picture_id.wrapping_sub(last) & mask)
+        });
+        if hint.picture_bits != 0 {
+            self.source_cursor = Some((hint.source_picture_id, hint.picture_bits, source_position));
+        }
         // A later spatial component can still fail reference translation.
         // Only emitted base pictures may consume a TL0PICIDX.
         let tl0picidx = self.tl0picidx.wrapping_add(u8::from(hint.temporal == 0));
@@ -302,12 +314,12 @@ impl Vp9Packetizer {
             let mut references = [0u8; MAX_VP9REF_PICS];
             let mut ref_count = 0;
             if flexible && predicted {
-                let mask = if hint.picture_bits == 7 { 0x7f } else { 0x7fff };
                 for diff in hint.reference_diffs[spatial]
                     .into_iter()
                     .filter(|d| *d != 0)
                 {
-                    let source = hint.source_picture_id.wrapping_sub(u16::from(diff)) & mask;
+                    let source = source_position.checked_sub(u64::from(diff))
+                        .ok_or(PacketError::ErrVP9CorruptedPacket)?;
                     let mapped = self
                         .forwarding_history
                         .iter()
@@ -408,11 +420,17 @@ impl Vp9Packetizer {
         // A key picture resets the reference chain even without an I field.
         if hint.keyframe {
             self.forwarding_history.clear();
+            if hint.picture_bits == 0 {
+                self.source_cursor = None;
+            }
         }
         if hint.picture_bits > 0 {
             self.forwarding_history
-                .push_back((hint.source_picture_id, self.picture_id));
-            while self.forwarding_history.len() > 512 {
+                .push_back((source_position, self.picture_id));
+            // Both P_DIFF fields are limited to seven bits.
+            while self.forwarding_history.len() > 127
+                || self.forwarding_history.front().is_some_and(|(old, _)| source_position - old >= 127)
+            {
                 self.forwarding_history.pop_front();
             }
         }
@@ -2078,6 +2096,41 @@ mod original_reference_translation_tests {
         );
         assert_eq!(p.picture_id, before);
     }
+    #[test]
+    fn vp9_filtered_cycle_cannot_supply_a_missing_wrapped_reference() {
+        let mut p = Vp9Packetizer::default();
+        let mut send = |id, key, diff| {
+            let mut frame = hint(id, key, [diff, 0, 0]);
+            frame.picture_bits = 7;
+            p.packetize_forwarding(1200, &[if key { 0x80 } else { 0x84 }, 1], frame)
+        };
+        // One in four pictures survives temporal filtering. The old PID 0
+        // is still within 127 outgoing pictures when the new PID 0 is lost.
+        send(0, true, 0).unwrap();
+        for id in (4..128).step_by(4) {
+            send(id, false, 4).unwrap();
+        }
+        assert!(send(1, false, 1).is_err());
+        // A real reference across the wrap still maps to the preceding output.
+        let resumed = send(2, false, 6).unwrap();
+        assert_eq!(resumed[0][4], 1 << 1);
+    }
+
+    #[test]
+    fn vp9_reference_survives_pid_width_change_and_output_wrap() {
+        let mut p = Vp9Packetizer { initial_picture_id: 0x7fff, ..Default::default() };
+        let mut key = hint(127, true, [0; 3]);
+        key.picture_bits = 7;
+        p.packetize_forwarding(1200, &[0x80, 1], key).unwrap();
+        let next = p.packetize_forwarding(1200, &[0x84, 2], hint(128, false, [1, 0, 0])).unwrap();
+        assert_eq!(&next[0][1..3], &[0x80, 0]);
+        assert_eq!(next[0][4], 1 << 1);
+        let mut short = hint(1, false, [1, 0, 0]);
+        short.picture_bits = 7;
+        let last = p.packetize_forwarding(1200, &[0x84, 3], short).unwrap();
+        assert_eq!(last[0][4], 1 << 1);
+    }
+
     #[test]
     fn vp9_missing_reference_does_not_advance_base_layer_or_marker() {
         let mut p = Vp9Packetizer::default();
