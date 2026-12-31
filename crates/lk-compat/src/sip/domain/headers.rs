@@ -66,9 +66,11 @@ pub fn validate_header_value(name: &str, value: &str) -> ValidationResult {
     if value.is_empty() {
         return ValidationResult::default();
     }
-    if value.len() > 1024 {
+    // Carrier call tokens can span several kilobytes. Go counts UTF-8 bytes.
+    const MAX_HEADER_VALUE_LENGTH: usize = 4096;
+    if value.len() > MAX_HEADER_VALUE_LENGTH {
         return ValidationResult::fail(format!(
-            "header {name}: value too long (max 1024 characters)"
+            "header {name}: value too long (max {MAX_HEADER_VALUE_LENGTH} characters)"
         ));
     }
     if let Some(c) = value
@@ -94,9 +96,28 @@ pub fn validate_header_value(name: &str, value: &str) -> ValidationResult {
     }
     out
 }
+// Only a complete leading quoted display name can hide angle brackets.
+fn display_name_end(value: &str) -> usize {
+    if let Some(rest) = value.strip_prefix('"') {
+        let mut chars = rest.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => return i + 2,
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
 fn name_addr(value: &str) -> Result<(), String> {
     let (mut start, mut end) = (None, None);
-    for (i, c) in value.char_indices() {
+    let offset = display_name_end(value);
+    for (index, c) in value[offset..].char_indices() {
+        let i = index + offset;
         match c {
             '<' => {
                 if start.is_some() {
@@ -132,7 +153,10 @@ fn name_addr(value: &str) -> Result<(), String> {
         }
     };
     let scheme = uri.split(':').next().unwrap_or("");
-    if !matches!(scheme, "sip" | "sips" | "tel") {
+    if !["sip", "sips", "tel"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
         return Err("uri: scheme not one of sip, sips, or tel".into());
     }
     if uri.contains(' ') {
@@ -218,4 +242,38 @@ fn go_quoted_string(name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod header_compat_tests {
+    use super::*;
+
+    #[test]
+    fn carrier_token_limit_counts_bytes() {
+        let check = |v: &str| validate_header_value("X-Twilio-CallToken", v);
+        assert!(check(&"a".repeat(1025)).ok());
+        assert!(check(&"a".repeat(4096)).ok());
+        assert_eq!(
+            check(&"a".repeat(4097)).hard.as_deref(),
+            Some("header X-Twilio-CallToken: value too long (max 4096 characters)")
+        );
+        assert!(!check(&"é".repeat(2049)).ok());
+        assert!(!check("token\r\n").ok());
+    }
+
+    #[test]
+    fn quoted_brackets_are_not_uri_delimiters() {
+        for value in [
+            r#""Team <A>" <SIP:a@b>"#,
+            r#""Team \"<A>\"" <tel:1>"#,
+            "SiPs:user@example.com",
+        ] {
+            assert_eq!(
+                validate_header_value("P-Asserted-Identity", value),
+                ValidationResult::default()
+            );
+        }
+        assert!(name_addr(r#""Team <A>" <<sip:a@b>>"#).is_err());
+        assert!(name_addr(r#""Team <A> <sip:a@b>"#).is_err());
+    }
 }
