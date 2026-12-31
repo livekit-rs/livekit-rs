@@ -3567,6 +3567,30 @@ fn subscriber_pli_follows_requested_layer_during_switch_and_ignores_pause() {
 }
 
 #[test]
+fn pending_layer_lock_wakes_on_repeat_allocation_but_respects_pli_throttle() {
+    let start = Instant::now();
+    let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);
+    engine.cfg.rtc.pli_throttle.low = Duration::from_millis(50);
+    let d = engine.downs.get(di).unwrap();
+    assert_eq!(d.target, 0);
+    let first = d.layer_lock_deadline().unwrap();
+    let before = engine.io.plis;
+    let at = start + Duration::from_millis(75);
+    assert!(at < first);
+    engine.allocate_changed_tracks(tid, &[di], at, false);
+    assert_eq!(engine.io.plis, before + 1);
+    let again = at + Duration::from_millis(10);
+    engine.allocate_changed_tracks(tid, &[di], again, false);
+    assert_eq!(engine.io.plis, before + 1);
+    assert_eq!(
+        engine.downs.get(di).unwrap().layer_lock_deadline(),
+        Some(again + Duration::from_millis(200)),
+    );
+    engine.down_timers(first);
+    assert_eq!(engine.io.plis, before + 1);
+}
+
+#[test]
 fn layer_lock_retries_ignore_peer_rtt_without_a_track_report() {
     let start = Instant::now();
     let (mut engine, tid, di, _, _) = peer_stats_connected_fixture(start);

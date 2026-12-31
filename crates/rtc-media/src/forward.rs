@@ -3696,11 +3696,18 @@ impl MediaEngine {
                     d.update_dd_lock_timer(now);
                     continue;
                 }
+                // A committed allocation wakes Go's keyframe requester even
+                // for the same pending RID. Restart the retry interval after
+                // the request, leaving receiver-side PLI throttling intact.
+                let pending_lock = t.connected && d.wants_keyframe();
+                if pending_lock {
+                    d.next_pli_at = None;
+                }
                 let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();
                 // Go AllocateOptimal wakes the keyframe requester even when
                 // the budget stays open. Tracker changes can move the PLI
                 // destination independently of the opportunistic grant.
-                if optimal_pass || optimal_change(di) || resumed
+                if optimal_pass || optimal_change(di) || resumed || pending_lock
                     || old_ceiling != d.spatial_ceiling() || awaiting_first_frame
                 {
                     reacquire.push(di);
