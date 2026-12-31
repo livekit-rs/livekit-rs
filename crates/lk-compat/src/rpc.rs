@@ -189,9 +189,46 @@ pub struct RpcRegistry {
 #[derive(Default)]
 struct RegistryState {
     calls: HashMap<String, Pending>,
-    // A response stops the ACK timer, but Go still consumes the first ACK.
-    // Retain only the sender and arrival time, never channels or payloads.
-    late_acks: HashMap<String, (ParticipantSid, std::time::Instant)>,
+    late_acks: HashMap<String, LateAck>,
+}
+
+struct LateAck {
+    participant: ParticipantSid,
+    recorded: tokio::time::Instant,
+    // A response stops the ACK timer. A response timeout leaves it running.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl RegistryState {
+    fn remember_ack(
+        &mut self,
+        id: String,
+        participant: ParticipantSid,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        let recorded = tokio::time::Instant::now();
+        if self.late_acks.len() >= MAX_PENDING {
+            self.late_acks
+                .retain(|_, ack| ack.deadline.is_none_or(|d| recorded < d));
+            if self.late_acks.len() >= MAX_PENDING
+                && let Some(oldest) = self
+                    .late_acks
+                    .iter()
+                    .min_by_key(|(_, ack)| ack.recorded)
+                    .map(|(id, _)| id.clone())
+            {
+                self.late_acks.remove(&oldest);
+            }
+        }
+        self.late_acks.insert(
+            id,
+            LateAck {
+                participant,
+                recorded,
+                deadline,
+            },
+        );
+    }
 }
 
 impl RpcRegistry {
@@ -248,15 +285,27 @@ impl RpcRegistry {
             let _ = tx.send(());
             return true;
         }
-        if map
-            .late_acks
-            .get(request_id)
-            .is_some_and(|(sid, _)| sid == sender)
-        {
-            map.late_acks.remove(request_id);
-            return true;
+        let Some(ack) = map.late_acks.get(request_id) else {
+            return false;
+        };
+        if &ack.participant != sender {
+            return false;
         }
-        false
+        let deadline = ack.deadline;
+        map.late_acks.remove(request_id);
+        deadline.is_none_or(|d| tokio::time::Instant::now() < d)
+    }
+
+    // ParticipantImpl's response timer removes only the response handler.
+    // Keep no channels or payloads while waiting for the original ACK deadline.
+    fn expire_response(&self, id: &str, deadline: tokio::time::Instant) {
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((id, pending)) = map.calls.remove_entry(id)
+            && pending.ack.is_some()
+            && tokio::time::Instant::now() < deadline
+        {
+            map.remember_ack(id, pending.participant, Some(deadline));
+        }
     }
 
     /// `handleIncomingRpcResponse`: resolves (and removes) the pending RPC.
@@ -276,18 +325,7 @@ impl RpcRegistry {
         }
         if let Some((id, mut p)) = map.calls.remove_entry(request_id) {
             if let Some(tx) = p.ack.take() {
-                // Bound replies with no subsequent ACK separately from live calls.
-                if map.late_acks.len() >= MAX_PENDING
-                    && let Some(oldest) = map
-                        .late_acks
-                        .iter()
-                        .min_by_key(|(_, (_, time))| *time)
-                        .map(|(id, _)| id.clone())
-                {
-                    map.late_acks.remove(&oldest);
-                }
-                map.late_acks
-                    .insert(id, (p.participant, std::time::Instant::now()));
+                map.remember_ack(id, p.participant, None);
                 let _ = tx.send(());
             }
             if let Some(tx) = p.response.take() {
@@ -300,7 +338,9 @@ impl RpcRegistry {
     /// Participant.Close resolves pending RPCs with 1503 and forgets late ACKs.
     pub(crate) fn disconnect_participant(&self, participant: &ParticipantSid) {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.late_acks.retain(|_, (sid, _)| sid != participant);
+        pending
+            .late_acks
+            .retain(|_, ack| &ack.participant != participant);
         let ids: Vec<_> = pending
             .calls
             .iter()
@@ -568,7 +608,7 @@ async fn perform_rpc_impl(
             }
         }
     };
-    send_with_outcome(
+    let result = send_with_outcome(
         started,
         sending,
         ack_rx,
@@ -576,7 +616,11 @@ async fn perform_rpc_impl(
         ACK_TIMEOUT,
         Duration::from_millis(timeout_ms as u64),
     )
-    .await
+    .await;
+    if matches!(&result, Err(RpcFailure::Rpc(e)) if e.code == codes::RESPONSE_TIMEOUT) {
+        registry.expire_response(&id, started + ACK_TIMEOUT);
+    }
+    result
 }
 
 /// Fixed participant.PerformRpc starts its timers before SendDataMessage. A
@@ -662,6 +706,29 @@ async fn wait_for_outcome_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn short_response_timeout_keeps_only_the_remaining_ack_window() {
+        let registry = RpcRegistry::new();
+        let sender = ParticipantSid("recipient".into());
+        let deadline = tokio::time::Instant::now() + ACK_TIMEOUT;
+        for id in ["late", "expired", "acked"] {
+            registry.register(id, sender.clone()).unwrap();
+        }
+        assert!(registry.handle_ack(&sender, "acked"));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for id in ["late", "expired", "acked"] {
+            registry.expire_response(id, deadline);
+        }
+        assert_eq!(registry.pending_count(), 0);
+        assert!(!registry.handle_response(&sender, "late", RpcOutcome::Payload(String::new())));
+        assert!(!registry.handle_ack(&sender, "acked"));
+        assert!(!registry.handle_ack(&ParticipantSid("other".into()), "late"));
+        assert!(registry.handle_ack(&sender, "late"));
+        assert!(!registry.handle_ack(&sender, "late"));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(!registry.handle_ack(&sender, "expired"));
+    }
 
     #[tokio::test]
     async fn accepted_rpc_resolves_destination_before_payload_limit() {
