@@ -206,7 +206,7 @@ pub(crate) struct UpTrack {
     pub(crate) red_chain: crate::red_chain::RedChains,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct KeyframeSeeder {
     seen: bool,
     // Keep the receive stream address across stats resets. A missing RID
@@ -665,6 +665,8 @@ impl UpTrack {
             // Never carry a clock or DD parser into a newly occupied slot.
             if !new_receiver && !self.sdp_rids.is_empty() && self.rate_is_per_encoding(None) {
                 let counts = self.tracker_counts;
+                let seeders = self.seeders;
+                let last_pli = self.stats.each_ref().map(|stat| stat.last_pli);
                 for slot in 0..3 {
                     if previous[slot].is_empty() || previous[slot] != next[slot] {
                         // Don't advertise a new RID before its first packet or
@@ -673,17 +675,20 @@ impl UpTrack {
                             self.layer_change_at.get_or_insert(now);
                         }
                         self.stats[slot] = Default::default();
-                        // StreamRx keeps counting when a retained RID moves.
-                        // Carry only its baseline, never its active status.
-                        self.tracker_counts[slot] = previous.iter()
-                            .position(|rid| !rid.is_empty() && rid == &next[slot])
-                            .and_then(|old| counts[old]);
+                        // A retained buffer keeps its counter and PLI timers,
+                        // but the new spatial tracker needs fresh packets.
+                        // Only the first occurrence of a RID owns the buffer.
+                        let old = previous.iter().position(|rid| {
+                            !rid.is_empty() && rid == &next[slot] && !next[..slot].contains(rid)
+                        });
+                        self.tracker_counts[slot] = old.and_then(|i| counts[i]);
+                        self.stats[slot].last_pli = old.and_then(|i| last_pli[i]);
+                        self.seeders[slot] = old.map(|i| seeders[i]).unwrap_or_default();
                         self.trackers[slot].reset();
                         if let Some(tracker) = &mut self.frame_trackers[slot] {
                             tracker.reset();
                         }
                         self.publisher_reports[slot] = None;
-                        self.seeders[slot] = Default::default();
                         self.one_dd.reset_layer(slot);
                         self.source_rates.reset_layer(slot);
                     }
@@ -2777,6 +2782,34 @@ pub(crate) mod svc_tests {
         // New stream, same cumulative packet count as the previous one.
         up.observe_layer_count(0, 1, now);
         assert!(up.layer_available(0, now));
+    }
+
+    #[test]
+    fn retained_rid_moves_its_pending_keyframe_retry_and_throttle() {
+        let now = Instant::now();
+        let mut up = track(now);
+        let throttle = PliThrottle {
+            low: Duration::from_secs(1),
+            mid: Duration::from_secs(1),
+            high: Duration::from_secs(1),
+        };
+        let high = Some(Rid::from("f"));
+        up.renegotiate_receiver(vec!["q".into(), "f".into()], false, now);
+        up.bind_video_source(high, now);
+        assert_eq!(up.pli_allowed(1, &throttle, now), Some(high));
+        let offer = now + Duration::from_millis(500);
+        let rids = vec!["q".into(), "h".into(), "f".into()];
+        up.renegotiate_receiver(rids.clone(), false, offer);
+        let due = now + Duration::from_secs(1);
+        assert_eq!(up.seed_deadline(), Some(due));
+        assert_eq!(up.pli_allowed(2, &throttle, offer), None);
+        assert_eq!(up.pli_allowed(1, &throttle, offer), Some(Some(Rid::from("h"))));
+        assert!(!up.seed_due(1, due));
+        assert!(up.seed_due(2, due));
+        assert_eq!(up.pli_allowed(2, &throttle, due), Some(high));
+        up.renegotiate_receiver(rids, true, due);
+        assert_eq!(up.seed_deadline(), None);
+        assert_eq!(up.pli_allowed(2, &throttle, due), Some(high));
     }
 
     #[test]
