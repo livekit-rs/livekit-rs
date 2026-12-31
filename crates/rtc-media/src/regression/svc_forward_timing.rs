@@ -203,7 +203,7 @@ fn spatial_case(
         .unwrap()
         .pt();
     let mut received_metadata = Vec::new();
-    let mut received_packets = Vec::new();
+    let mut received_packets: Vec<(TransportId, str0m::rtp::RtpHeader, Vec<u8>)> = Vec::new();
     let mut primed = 0usize;
     let mut last_prime = 0u64;
     let mut baseline_count = 0u64;
@@ -226,7 +226,11 @@ fn spatial_case(
             });
         if ready && temporal_probe && primed < 9 && (primed == 0 || tick >= last_prime + 50) {
             for spatial in 0..3u16 {
-                let payload = if primed == 0 {
+                // Picture 4 refreshes only SID 2. Lower layers of picture 5
+                // still reference picture 3, including on the low-only peer.
+                let payload = if primed == 4 && spatial == 2 {
+                    vec![0xbc, 4, 4, 0x80, 0xf4]
+                } else if primed == 0 {
                     vec![
                         0xbc,
                         primed as u8,
@@ -239,7 +243,7 @@ fn spatial_case(
                         0xfc,
                         primed as u8,
                         (spatial as u8) << 1 | u8::from(spatial > 0),
-                        2,
+                        if primed == 5 && spatial < 2 { 4 } else { 2 },
                         0x84 + spatial as u8,
                         0xf0 + primed as u8,
                     ]
@@ -264,6 +268,16 @@ fn spatial_case(
         }
         if ready && (!temporal_probe || (primed == 9 && tick >= last_prime + 80)) {
             if temporal_probe && first_send.is_none() {
+                for (peer, expected) in [
+                    (subscribers[0].0, vec![(0, 2, true)]),
+                    (subscribers[1].0, vec![(0, 2, false), (1, 2, false), (2, 1, true)]),
+                ] {
+                    let layers: Vec<_> = received_packets.iter()
+                        .filter(|(tid, _, body)| *tid == peer && body.len() >= 7 && body.last() == Some(&0xf5))
+                        .map(|(_, header, body)| ((body[3] >> 1) & 7, body[4] >> 1, header.marker))
+                        .collect();
+                    assert_eq!(layers, expected, "SID 2 refresh must preserve lower-layer references");
+                }
                 assert_eq!(
                     subscribers.iter().map(|s| s.3.len()).collect::<Vec<_>>(),
                     vec![9, 9],

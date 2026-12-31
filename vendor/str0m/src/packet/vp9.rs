@@ -304,6 +304,7 @@ impl Vp9Packetizer {
         let mut result = Vec::new();
         let mut previous = 0usize;
         let mut layers = 0u8;
+        let mut refreshed = 0u8;
         'component: for (spatial, end) in hint.ends.into_iter().enumerate() {
             let Some(end) = end else {
                 continue;
@@ -353,6 +354,9 @@ impl Vp9Packetizer {
                 }
             }
             layers |= 1 << spatial;
+            if hint.keyframe && !predicted {
+                refreshed |= 1 << spatial;
+            }
             // The translated descriptor is shared by every fragment of
             // this spatial layer except for the optional first-packet SS.
             // Flags, extended PID, layer byte, then TL0PICIDX or P_DIFFs.
@@ -377,7 +381,7 @@ impl Vp9Packetizer {
                     sources.push(source);
                 }
                 let first = offset == 0;
-                let structure = hint.keyframe && first && result.is_empty();
+                let structure = hint.keyframe && !predicted && first && result.is_empty();
                 let header_len = descriptor + usize::from(structure);
                 let Some(capacity) = mtu.checked_sub(header_len).filter(|n| *n > 0) else {
                     sources.clear();
@@ -435,10 +439,15 @@ impl Vp9Packetizer {
         }
         self.forwarding_complete = Some(hint.complete);
         self.tl0picidx = tl0picidx;
-        // A key picture resets the reference chain even without an I field.
-        if hint.keyframe {
-            self.forwarding_history.clear();
-            if hint.picture_bits == 0 {
+        // The input key flag covers the whole picture, including layers
+        // filtered out for this subscriber. An independently refreshed SID
+        // must not invalidate the temporal chains of predicted siblings.
+        if refreshed != 0 {
+            self.forwarding_history.retain_mut(|picture| {
+                picture.layers &= !refreshed;
+                picture.layers != 0
+            });
+            if hint.picture_bits == 0 && self.forwarding_history.is_empty() {
                 self.source_cursor = None;
             }
         }
