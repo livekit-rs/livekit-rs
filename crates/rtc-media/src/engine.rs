@@ -1532,9 +1532,8 @@ impl MediaEngine {
                     // Go registers the layer on the first media packet. A lost
                     // final fragment must not hide the RID from the allocator
                     // or make an incomplete frame count as a delivered frame.
-                    if !up.svc && data.rid.is_some() && codec.is_video() {
-                        let slot = up.tracker_spatial(data.rid) as usize;
-                        up.stats[slot].rid = data.rid;
+                    if codec.is_video() {
+                        up.observe_published_rid(data.rid);
                     }
                     keyframe_packet = match codec {
                         str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),

@@ -116,6 +116,7 @@ impl MediaEngine {
             // Retired snapshots can only flush their existing owner's final counters.
             let mut dd_restart = false;
             let mut rid = None;
+            let mut has_media = false;
             if !snapshot.retired {
                 let Some(transport) = self.transports.get_mut(&tid) else {
                     continue;
@@ -133,6 +134,7 @@ impl MediaEngine {
                     continue;
                 }
                 rid = stream.rid();
+                has_media = stream.media_packets_received() != 0;
                 dd_restart = owner.is_some() && stream.take_admission_keyframe_request();
             }
             let Some(ui) = owner else {
@@ -219,9 +221,13 @@ impl MediaEngine {
             // Bind starts Go's seeder before the first codec header is
             // validated. A rejected packet has stats but no media event.
             if !snapshot.retired && codec.is_video() && (before.is_none() || dd_restart) {
-                self.ups.get_mut(ui).unwrap().update_video_seeding(
-                    rid, before.is_none(), dd_restart, now,
-                );
+                let up = self.ups.get_mut(ui).unwrap();
+                // MediaPacket may already have drained before BindTrack.
+                // Only replay accepted media from the current receive source.
+                if before.is_none() && has_media && !snapshot.codec_changed {
+                    up.observe_published_rid(rid);
+                }
+                up.update_video_seeding(rid, before.is_none(), dd_restart, now);
             }
             let delta = SourceDelta {
                 bytes: snapshot

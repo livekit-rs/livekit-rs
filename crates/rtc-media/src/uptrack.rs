@@ -2122,6 +2122,14 @@ impl UpTrack {
             <= 1
     }
 
+    /// Register a simulcast source without marking a frame as delivered.
+    pub(crate) fn observe_published_rid(&mut self, rid: Option<Rid>) {
+        if !self.svc && rid.is_some() {
+            let slot = self.tracker_spatial(rid) as usize;
+            self.stats[slot].rid = rid;
+        }
+    }
+
     /// A paused RID remains published until the receiver is replaced.
     pub(crate) fn highest_published_rid(&self) -> Option<usize> {
         self.stats.iter().enumerate().rposition(|(i, stat)| {
