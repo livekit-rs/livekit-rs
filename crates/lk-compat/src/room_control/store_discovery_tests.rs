@@ -457,6 +457,42 @@ async fn create_room_writes_the_exact_go_key_layout_and_expires_the_creation_loc
         "StoreRoom of a fence-less record must retire the fence field"
     );
 
+    // LoadRoom returns a missing public row before a later WRONGTYPE,
+    // but the same internal lookup error still fails a present room.
+    redis::cmd("SET")
+        .arg("room_internal")
+        .arg("wrong-type")
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+    assert!(matches!(
+        allocator.catalog.load("missing").await,
+        Err(super::catalog::CatalogError::NotFound)
+    ));
+    assert!(matches!(
+        allocator.catalog.load("layout-room").await,
+        Err(super::catalog::CatalogError::Redis(_))
+    ));
+    let conflicting = pb::CreateRoomRequest {
+        name: "missing".into(),
+        egress: Some(pb::RoomEgress {
+            room: Some(Default::default()),
+            room_egress: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        allocator.create(conflicting).await,
+        Err(super::catalog::CatalogError::EgressShape(reason))
+            if reason == "room and room_egress are mutually exclusive"
+    ));
+    redis::cmd("DEL")
+        .arg("room_internal")
+        .query_async::<usize>(&mut probe)
+        .await
+        .unwrap();
+
     // RedisStore.ListRooms keeps the first occurrence of each requested
     // name, independent of the hash's insertion order, and skips misses.
     let beta = pb::Room {

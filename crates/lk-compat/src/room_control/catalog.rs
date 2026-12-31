@@ -198,6 +198,9 @@ impl RoomCatalog {
             .arg(name)
             .query_async(&mut c)
             .await?;
+        // Go LoadRoom resolves a nil first reply before inspecting the
+        // internal reply. Only existing rooms need internal data and a fence.
+        let room = room.ok_or(CatalogError::NotFound)?;
         let internal: Option<Vec<u8>> = redis::cmd("HGET")
             .arg("room_internal")
             .arg(name)
@@ -208,7 +211,7 @@ impl RoomCatalog {
             .arg(name)
             .query_async(&mut c)
             .await?;
-        let room: WireValue<pb::Room> = self.decode(&room.ok_or(CatalogError::NotFound)?)?;
+        let room: WireValue<pb::Room> = self.decode(&room)?;
         let version = version
             .as_deref()
             .and_then(|raw| parse_fence_value(&room.message.sid, raw));
