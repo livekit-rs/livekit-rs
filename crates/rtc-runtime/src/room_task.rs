@@ -320,6 +320,7 @@ struct DrainingDispatch {
 }
 
 pub(crate) struct RoomTask {
+    region: String,
     node_id: String,
     owner_lifecycle: Option<OwnerLifecycle>,
     deferred_joins: Vec<(
@@ -416,6 +417,7 @@ impl RoomTask {
             .with_allocator_estimate_clock(|| tokio::time::Instant::now().into_std());
         let (packet_tx, packets) = mpsc::channel(ROOM_PACKET_QUEUE);
         Ok(RoomTask {
+            region: cfg.region.clone(),
             node_id: cfg.node_id.clone(),
             owner_lifecycle: None,
             deferred_joins: Vec::new(),
@@ -870,6 +872,8 @@ impl RoomTask {
             } => {
                 let identity = params.identity.clone();
                 let reconnect_reason = params.reconnect_reason;
+                // Go retains the published room from before Join for admission analytics.
+                let admission_room = self.room.published_room();
                 match self
                     .room
                     .join_with_session_start(*params, now, session_started_at)
@@ -922,6 +926,13 @@ impl RoomTask {
                                     &self.node_id, reconnect_reason,
                                 );
                             } else {
+                                self.events.participant_admitted(
+                                    &admission_room,
+                                    &participant,
+                                    &handle.client,
+                                    &self.region,
+                                    &self.node_id,
+                                );
                                 self.launch_agent_targets(None, Some(participant), 2);
                             }
                         }
@@ -1608,6 +1619,11 @@ impl RoomTask {
             Effect::TrackMuteChanged(event) => self.events.track_mute_changed(event),
             Effect::Event(ev) => {
                 match &ev {
+                    EngineEvent::ParticipantJoined { room, participant } => {
+                        if let Some((ms, path)) = self.room.participant_connection(&participant.sid, now) {
+                            self.events.participant_active(room, participant, ms, path);
+                        }
+                    }
                     EngineEvent::TrackPublished {
                         room,
                         participant,
@@ -5276,6 +5292,59 @@ mod automatic_recording_owner_tests {
         executor.drain().await;
         net.shutdown();
     }
+    #[tokio::test]
+    async fn admission_analytics_distinguish_active_and_resume() {
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<String>>);
+        impl rtc_core::events::EventSink for Capture {
+            fn emit(&self, _: rtc_core::events::EngineEvent) {}
+            fn participant_admitted(
+                &self,
+                _: &rtc_core::model::RoomInfo,
+                _: &rtc_core::model::ParticipantInfo,
+                _: &rtc_core::session::ClientMeta,
+                _: &str,
+                node: &str,
+            ) {
+                self.0.lock().unwrap().push(node.into());
+            }
+            fn participant_active(
+                &self,
+                _: &rtc_core::model::RoomInfo,
+                _: &rtc_core::model::ParticipantInfo,
+                _: u32,
+                path: &str,
+            ) {
+                self.0.lock().unwrap().push(path.into());
+            }
+        }
+        let (mut task, executor, _received, net) = video_owner().await;
+        let sink = std::sync::Arc::new(Capture::default());
+        task.events = sink.clone();
+        let joined = owner_join(&mut task, params("owner", 17, true)).await;
+        assert_eq!(*sink.0.lock().unwrap(), ["ND_test"]);
+        let transport = task.engine.transports_of(&joined.participant_sid)[0];
+        let now = Instant::now();
+        task.room.handle_media_event(MediaEvent::IcePath {
+            transport,
+            connection: rtc_core::transport_fallback::IceConnection::Turn,
+            first_connected: Some(now),
+        }, now);
+        task.room.handle_media_event(MediaEvent::TransportConnected {
+            participant: joined.participant_sid.clone(),
+            transport,
+        }, now);
+        task.settle(now);
+        let mut request = params("owner", 17, true);
+        request.reconnect = true;
+        request.participant_sid = Some(joined.participant_sid.clone());
+        let _resumed = owner_join(&mut task, request).await;
+        assert_eq!(*sink.0.lock().unwrap(), ["ND_test", "turn"]);
+        task.shutdown().await;
+        executor.drain().await;
+        net.shutdown();
+    }
+
     #[tokio::test]
     async fn resume_analytics_only_after_successful_resume() {
         struct Resumes(std::sync::Mutex<Vec<(String, String, String, i32)>>);

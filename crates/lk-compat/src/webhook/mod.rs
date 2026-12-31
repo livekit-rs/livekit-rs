@@ -752,6 +752,31 @@ impl EventSink for WebhookNotifier {
         }
     }
 
+    fn participant_admitted(
+        &self,
+        room: &rtc_core::model::RoomInfo,
+        participant: &rtc_core::model::ParticipantInfo,
+        client: &rtc_core::session::ClientMeta,
+        region: &str,
+        node: &str,
+    ) {
+        if !self.inner.analytics.detached() {
+            self.inner.analytics.emit(analytics::admitted(room, participant, client, region, node));
+        }
+    }
+
+    fn participant_active(
+        &self,
+        room: &rtc_core::model::RoomInfo,
+        participant: &rtc_core::model::ParticipantInfo,
+        elapsed_ms: u32,
+        path: &str,
+    ) {
+        if !self.inner.analytics.detached() {
+            self.inner.analytics.emit(analytics::active(room, participant, elapsed_ms, path));
+        }
+    }
+
     fn participant_resumed(
         &self,
         room: &rtc_core::model::RoomInfo,

@@ -272,6 +272,27 @@ mod tests {
     }
 
     #[test]
+    fn admission_analytics_separate_client_and_active_path() {
+        use crate::webhook::analytics::{active, admitted};
+        let client = rtc_core::session::ClientMeta {
+            protocol: 17,
+            ..Default::default()
+        };
+        let join = admitted(&room(), &participant(), &client, "asia", "ND_test");
+        assert_eq!(join.r#type, 2);
+        assert_eq!(join.client_info.unwrap().protocol, 17);
+        let meta = join.client_meta.unwrap();
+        assert_eq!(meta.region, "asia");
+        assert_eq!(meta.node, "ND_test");
+        let connected = active(&room(), &participant(), 123, "turn");
+        assert_eq!(connected.r#type, 11);
+        assert!(connected.client_info.is_none());
+        let meta = connected.client_meta.unwrap();
+        assert_eq!(meta.client_connect_time, 123);
+        assert_eq!(meta.connection_type, "turn");
+    }
+
+    #[test]
     fn lifecycle_analytics_match_go_snapshots() {
         use crate::webhook::analytics::{lifecycle_event, resumed};
         let start = lifecycle_event(&EngineEvent::RoomStarted { room: room() }).unwrap();

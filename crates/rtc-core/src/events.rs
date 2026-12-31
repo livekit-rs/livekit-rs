@@ -130,6 +130,16 @@ pub trait EventSink: Send + Sync + 'static {
     /// Dynacast demand is independent of the layers currently arriving.
     fn max_subscribed_quality(&self, _event: MaxLayerEvent, _mime: String) {}
     fn max_layer_changed(&self, _event: MaxLayerEvent) {}
+    /// Initial admission is separate from the ACTIVE webhook and from session resume.
+    fn participant_admitted(
+        &self,
+        _room: &RoomInfo,
+        _participant: &ParticipantInfo,
+        _client: &crate::session::ClientMeta,
+        _region: &str,
+        _node: &str,
+    ) {}
+    fn participant_active(&self, _room: &RoomInfo, _participant: &ParticipantInfo, _elapsed_ms: u32, _path: &str) {}
     /// Successful resume is analytics-only and keeps the existing participant SID.
     fn participant_resumed(
         &self, _room: &RoomInfo, _participant: &ParticipantInfo, _node: &str, _reason: i32,

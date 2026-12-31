@@ -214,7 +214,7 @@ impl TransportFallback {
     }
     /// Go passes `iceConnectionInfo.Type` of the transport that failed
     /// (`transportmanager.go:64-68`); the engine records the same thing per transport as its ICE path.
-    fn kind(&self, transport: TransportId) -> IceConnection {
+    pub(crate) fn kind(&self, transport: TransportId) -> IceConnection {
         self.paths
             .get(&transport)
             .map_or(IceConnection::Unknown, |(kind, _)| *kind)

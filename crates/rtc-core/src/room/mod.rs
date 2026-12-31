@@ -550,6 +550,22 @@ impl Room {
         std::mem::take(&mut self.effects)
     }
 
+    pub fn participant_connection(&self, sid: &ParticipantSid, now: Instant) -> Option<(u32, &'static str)> {
+        use crate::transport_fallback::IceConnection;
+        let p = self.participants.get(sid)?;
+        // Go checks the publisher first, then the subscriber, skipping unknown paths.
+        let path = std::iter::once(p.publish_transport())
+            .chain(p.transports.iter().map(|(id, _)| *id))
+            .find_map(|id| match p.fallback.kind(id) {
+                IceConnection::Unknown => None,
+                IceConnection::Udp => Some("udp"),
+                IceConnection::Tcp => Some("tcp"),
+                IceConnection::Turn => Some("turn"),
+            })
+            .unwrap_or_default();
+        Some((now.saturating_duration_since(p.connected_at).as_millis() as u32, path))
+    }
+
     pub fn participant_generation(&self, sid: &ParticipantSid) -> Option<SessionGeneration> {
         self.participants.get(sid).map(|p| p.generation)
     }

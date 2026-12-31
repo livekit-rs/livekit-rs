@@ -223,6 +223,40 @@ fn participant_event(
     }
 }
 
+pub(super) fn admitted(
+    room: &rtc_core::model::RoomInfo,
+    participant: &rtc_core::model::ParticipantInfo,
+    client: &rtc_core::session::ClientMeta,
+    region: &str,
+    node: &str,
+) -> AnalyticsEvent {
+    AnalyticsEvent {
+        client_info: Some(crate::convert::meta_to_client_info(client)),
+        client_meta: Some(lk_protocol::livekit::AnalyticsClientMeta {
+            region: region.into(),
+            node: node.into(),
+            ..Default::default()
+        }),
+        ..participant_event(AnalyticsEventType::ParticipantJoined, room, participant)
+    }
+}
+
+pub(super) fn active(
+    room: &rtc_core::model::RoomInfo,
+    participant: &rtc_core::model::ParticipantInfo,
+    elapsed_ms: u32,
+    path: &str,
+) -> AnalyticsEvent {
+    AnalyticsEvent {
+        client_meta: Some(lk_protocol::livekit::AnalyticsClientMeta {
+            client_connect_time: elapsed_ms,
+            connection_type: path.into(),
+            ..Default::default()
+        }),
+        ..participant_event(AnalyticsEventType::ParticipantActive, room, participant)
+    }
+}
+
 pub(super) fn resumed(
     room: &rtc_core::model::RoomInfo,
     participant: &rtc_core::model::ParticipantInfo,
