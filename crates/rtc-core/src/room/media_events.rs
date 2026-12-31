@@ -176,6 +176,9 @@ impl Room {
                             &self.info, &subscriber, &track_sid, crate::events::SubscriptionChange::Requested,
                         ));
                     }
+                    // addSubscriber succeeded. Go resets numAttempts here,
+                    // even when permission is revoked before the SDP bind.
+                    sub.attempt_reported = false;
                     sub.prepared = true;
                     if let (Some(pacer), Some(delays)) =
                         (&self.subscribe_pacer, sub.pace_delays.take())

@@ -3910,6 +3910,48 @@ fn subscription_media_lookup_preserves_live_publications_until_receiver_recovers
 }
 
 #[test]
+fn subscription_rebind_keeps_event_identity_until_downtrack_cleanup() {
+    use crate::events::SubscriptionChange::*;
+    for bound in [true, false] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        let viewer = room.join(join, now).unwrap().sid;
+        room.subscribe(&viewer, &track, now);
+        room.handle_media_event(MediaEvent::SubscriptionPrepared {
+            subscriber: viewer.clone(),
+            track_sid: track.clone(),
+        }, now);
+        if bound {
+            room.subscription_bound(&viewer, &track, now);
+            room.unsubscribe(&viewer, &track, now);
+            room.subscribe(&viewer, &track, now);
+        } else {
+            room.revoke_all_subscriptions(&viewer, now);
+        }
+        room.take_effects();
+        let removed = now + Duration::from_secs(2);
+        room.subscription_removed(&viewer, &track, removed);
+        room.subscription_bound(&viewer, &track, removed + Duration::from_millis(50));
+        let changes: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
+            Effect::Subscription(e) if e.track_sid == track => Some(e.change),
+            _ => None,
+        }).collect();
+        if bound {
+            assert!(matches!(changes.as_slice(), [Requested]), "{changes:?}");
+            let times = room.lifecycle_counters().stream_times;
+            let (_, second) = times.iter().find(|(k, _)| k.direction == "subscribe" && k.count == 2).unwrap();
+            assert_eq!(second.sum_ms, 50);
+        } else {
+            assert!(matches!(changes.as_slice(), [Requested, Bound { .. }]), "{changes:?}");
+        }
+    }
+}
+
+#[test]
 fn subscription_analytics_once_per_binding() {
     use crate::events::SubscriptionChange::*;
     let (mut room, now) = room();

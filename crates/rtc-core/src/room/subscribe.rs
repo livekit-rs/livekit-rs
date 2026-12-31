@@ -146,7 +146,8 @@ impl Room {
             let entry = p.subscriptions.entry(track_sid.clone()).or_default();
             if !entry.desired {
                 entry.attempt_reported = false;
-                entry.event_reported = false;
+                // Go eventSent belongs to the retained subscription, not each
+                // intent. Only cleanup and a fresh entry reset it.
             }
             if synchronous {
                 // subscribeSynchronous records permission without an initial signal.
@@ -226,6 +227,11 @@ impl Room {
         {
             // Go subscribeSynchronous goes straight to addSubscriber.
             if !synchronous {
+                // Go restarts both clocks when reconciliation admits a new
+                // attempt after an outcome, excluding the old teardown wait.
+                if sub.outcome_recorded {
+                    sub.desired_since = Some(now);
+                }
                 self.lifecycle.track_subscribe_attempts += 1;
                 self.effects.push(Effect::subscription(
                     &self.info, sid, track_sid, SubscriptionChange::Requested,
@@ -474,7 +480,6 @@ impl Room {
                 };
                 if sub.desired && !sub.event_reported {
                     self.lifecycle.track_subscribe_cancels += 1;
-                    sub.event_reported = true;
                 }
                 if sub.bound && let Some(&kind) = self.track_kinds.get(track_sid) {
                     self.effects.push(Effect::subscription(
