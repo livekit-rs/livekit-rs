@@ -924,3 +924,32 @@ fn bandwidth_pause_updates_subscriber_quality_once_before_next_tick() {
     assert_eq!(updates[0].quality, ConnectionQuality::Poor);
     assert_eq!(updates[0].score, crate::quality::mos(30.0));
 }
+
+#[test]
+fn bandwidth_pause_reapplies_after_publisher_mute_under_continued_congestion() {
+    use rtc_core::model::ConnectionQuality;
+
+    let now = Instant::now();
+    let (mut engine, tid, _, mut peer, _) =
+        fixture(now, FeedbackMode::NativeSendSide, false, false, true);
+    let camera = add_managed_camera(&mut engine, &mut peer, tid, now);
+    let sid = engine.downs.get(camera).unwrap().spec.track_sid.clone();
+    let quality = |engine: &MediaEngine| {
+        crate::quality::quality_of(engine.downs.get(camera).unwrap().scorer.score())
+    };
+    engine.transports.get_mut(&tid).unwrap().bw_override_bps = 500_000;
+    engine.allocate_transport(tid, now);
+    assert_eq!(quality(&engine), ConnectionQuality::Poor);
+
+    let muted = now + Duration::from_millis(100);
+    engine.set_publisher_muted(&sid, true, muted);
+    engine.allocate_transport(tid, muted);
+    assert_eq!(quality(&engine), ConnectionQuality::Excellent);
+    assert!(!engine.downs.get(camera).unwrap().bw_paused);
+
+    let resumed = muted + Duration::from_millis(100);
+    engine.set_publisher_muted(&sid, false, resumed);
+    engine.allocate_transport(tid, resumed);
+    assert!(engine.downs.get(camera).unwrap().bw_paused);
+    assert_eq!(quality(&engine), ConnectionQuality::Poor);
+}

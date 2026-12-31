@@ -3771,6 +3771,13 @@ impl MediaEngine {
                 d.allocation_deficient = !hold && deficient;
                 d.last_requested_bps = if dry_fallback { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
+                    // Go reports mute instead of bandwidth starvation for this
+                    // allocation. A hidden tile that rejected mute must still
+                    // participate in bandwidth recovery.
+                    if d.pub_muted || d.sub_muted {
+                        d.bw_paused = false;
+                        d.scorer.set_paused(false);
+                    }
                     // Go resyncs every invalid allocation. A quality update
                     // can invalidate the target without a preceding PubMute.
                     if d.current >= 0 || d.target >= 0 {
