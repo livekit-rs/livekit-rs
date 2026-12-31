@@ -82,7 +82,7 @@ impl IoInfo {
         }
         store.store_egress_wire(&value).await?;
         self.events
-            .notify(IoEvent::EgressStarted(Box::new(info.clone())));
+            .notify(IoEvent::EgressStarted(Box::new(value.message)));
         Ok(())
     }
     pub async fn update_egress(&self, info: pb::EgressInfo) -> Result<(), RpcError> {
@@ -92,8 +92,8 @@ impl IoInfo {
         &self,
         value: WireValue<pb::EgressInfo>,
     ) -> Result<(), RpcError> {
-        let info = value.message.clone();
         let result = self.egress_store()?.update_egress_wire(&value).await;
+        let info = value.message;
         match info.status {
             1 | 2 => self.events.notify(IoEvent::EgressUpdated(Box::new(info))),
             3..=6 => self.events.notify(IoEvent::EgressEnded(Box::new(info))),
@@ -138,13 +138,13 @@ impl IoInfo {
         } else {
             store.list_egress_wire(&req.room_name, req.active).await?
         };
+        let (items, wires): (Vec<_>, Vec<_>) =
+            items.into_iter().map(|v| (v.message, v.wire)).unzip();
         let mut value = WireValue::from_message(pb::ListEgressResponse {
-            items: items.iter().map(|v| v.message.clone()).collect(),
+            items,
             ..Default::default()
         });
-        value
-            .wire
-            .replace_repeated("items", items.into_iter().map(|v| v.wire));
+        value.wire.replace_repeated("items", wires);
         Ok(value)
     }
     pub async fn create_ingress_wire(
