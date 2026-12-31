@@ -1943,14 +1943,24 @@ impl DownTrack {
         if !late || self.resync {
             return self.out_time(input, wallclock);
         }
+        self.translate_sender_time(input)
+    }
+
+    fn translate_sender_time(&mut self, input: MediaTime) -> MediaTime {
         // A late packet can precede timestamp zero after a source switch.
         // Go subtracts the offset modulo 2^64 and writes the low 32 bits.
         let shifted = input.numer().wrapping_add_signed(self.ts_offset);
+        // RTPStatsSender.Update lowers extStartTS for earlier presentation
+        // times, including late repairs, without moving firstTime or last_out.
+        if let Some(origin) = self.sender_origin.as_mut()
+            && origin.freq == input.frequency()
+        {
+            origin.numer = origin.numer.min(shifted);
+        }
         MediaTime::new(shifted, input.frequency())
     }
 
-    // Go RTPStatsSender.GetExpectedRTPTimestamp uses the first sent packet.
-    // Anchoring to the last packet would carry pacing delays into later resumes.
+    // GetExpectedRTPTimestamp uses elapsed time since the first in-order packet.
     fn expected_timestamp(&self, last: OutClock, at: Instant) -> u64 {
         let base = self
             .startup_origin
@@ -1991,13 +2001,13 @@ impl DownTrack {
                 _ => self.ts_offset,
             };
         }
-        let out = input.numer().wrapping_add_signed(self.ts_offset);
+        let out = self.translate_sender_time(input);
         self.last_out = Some(OutClock {
-            numer: out,
+            numer: out.numer(),
             freq,
             wallclock,
         });
-        MediaTime::new(out, freq)
+        out
     }
 
     /// Like Go RTPStats.IsActive, real media ends startup for this sender
@@ -3856,6 +3866,27 @@ mod tests {
         let blank = d.synth_time(Duration::ZERO, t, false).unwrap();
         assert_eq!(blank.numer(), 3500);
         assert_eq!(d.out_time(time(2_000_000), t).numer(), 3501);
+    }
+
+    #[test]
+    fn earlier_media_corrects_sender_origin_across_rtp_wrap() {
+        let t = Instant::now();
+        for base in [9_000, (1_u64 << 32) + 100] {
+            for late in [true, false] {
+                let mut d = video(t);
+                let time = |v| MediaTime::new(v, Frequency::NINETY_KHZ);
+                d.out_time(time(base), t);
+                d.media_started();
+                d.out_time(time(base + 9_000), t + Duration::from_millis(100));
+                d.out_original_packet_time(time(base - 3_000), t + Duration::from_millis(200), late);
+                if late {
+                    assert_eq!(d.last_out.unwrap().numer, base + 9_000);
+                }
+                d.stop_forwarding();
+                let resumed = d.out_time(time(500), t + Duration::from_secs(1));
+                assert_eq!(resumed.numer(), base + 87_000);
+            }
+        }
     }
 
     #[test]
