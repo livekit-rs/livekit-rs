@@ -573,6 +573,11 @@ pub struct Vp9Forwarding {
 #[derive(Clone, Copy, Debug)]
 pub struct RedRecovered;
 
+/// The original RED carrier is valid for RED subscribers, but its primary
+/// inverted sequence and timestamp order at ingress. Local only.
+#[derive(Clone, Copy, Debug)]
+pub struct RedPrimaryRejected;
+
 /// Authenticated original AV1 RTP packet observed before frame assembly.
 /// Applications must drain output after every input as for RTP mode. The
 /// packet is boxed so enabling this path does not enlarge the Event union.

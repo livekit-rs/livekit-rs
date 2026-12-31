@@ -1899,10 +1899,12 @@ impl Session {
                 }
                 red_recovered.push((rec_header, Arc::from(b.payload), rec_seq, rec_time));
             }
-            if self.livekit_red_recovery {
-                // Keep the carrier for RED subscribers. The Opus leg filters
-                // inverted primaries separately in RedChains.
-                stream.admit_red_primary(seq_no, receipt_outer.time.numer());
+            if self.livekit_red_recovery
+                && !stream.admit_red_primary(seq_no, receipt_outer.time.numer())
+            {
+                // Preserve the original RED carrier. Only the Opus leg skips
+                // this primary, even if the jitter buffer changes its order.
+                header.ext_vals.user_values.set(crate::media::RedPrimaryRejected);
             }
             (receipt_outer, un.primary)
         } else {

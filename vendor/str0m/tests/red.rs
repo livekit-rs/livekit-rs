@@ -852,3 +852,26 @@ fn livekit_red_late_original_replaces_inverted_copy_and_recovers_older_frames() 
     let frames: Vec<_> = t.media().into_iter().map(|m| m.data[0]).collect();
     assert_eq!(frames, [100, 101, 102, 103, 104]);
 }
+
+#[test]
+fn livekit_red_primary_order_uses_arrival_before_jitter_reordering() {
+    let mut t = raw::connect(None);
+    t.r.rtc.set_livekit_red_recovery(true);
+    for (sn, ts) in [(100u32, 100), (104, 104), (103, 102), (102, 103), (101, 101)] {
+        let body = vec![*t.opus_pt, sn as u8];
+        let pkt = str0m::rtp::RtpWrite::new(t.red_pt, u64::from(sn).into(), ts * 960, t.l.start, body);
+        t.l.direct_api().stream_tx(&t.ssrc).unwrap().write_rtp(pkt);
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let settle = t.l.duration() + Duration::from_secs(1);
+    while t.l.duration() < settle {
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let frames = t.media();
+    assert_eq!(frames.iter().map(|m| m.data[0]).collect::<Vec<_>>(), [100, 101, 102, 103, 104]);
+    let primary: Vec<_> = frames.iter()
+        .filter(|m| m.ext_vals.user_values.get::<str0m::media::RedPrimaryRejected>().is_none())
+        .map(|m| m.data[0])
+        .collect();
+    assert_eq!(primary, [100, 101, 102, 103, 104]);
+}
