@@ -183,16 +183,7 @@ fn an_immediate_mark_carries_a_change_that_was_waiting_on_the_ticker() {
     );
 }
 
-/// The ticker belongs to the proxy, not to the window: `NewProtoProxy` starts `worker()`
-/// (`protoproxy.go:55-57`) and the tick branch is therefore evaluated on boundaries counted from the
-/// room's construction (`:142-157`), while `refreshedAt` only moves when a rebuild changes the object
-/// (`:129-131`). A change that arrives just after an immediate push is thus deferred to the *second*
-/// boundary past the push rather than to the remainder of one interval. This is what the auto-egress
-/// chain's recorder leg measures: the WHIP publisher flips `NumPublishers`
-/// (`room.go:1589-1606`) about a second into the room and the oracle's `ListRooms` still reports zero
-/// at six and nine seconds and one at twelve.
-#[test]
-fn a_deferred_rebuild_waits_for_the_next_boundary_rather_than_the_rest_of_the_window() {
+fn pending_recorder_publication() -> (Room, Instant, Joined) {
     let (mut r, at) = room();
     let viewer = r.join(params("viewer", 17, true), at).unwrap();
     r.tick(at + Duration::from_secs(5));
@@ -218,6 +209,34 @@ fn a_deferred_rebuild_waits_for_the_next_boundary_rather_than_the_rest_of_the_wi
     );
     r.take_effects();
 
+    (r, at, viewer)
+}
+
+#[test]
+fn delayed_tick_checks_elapsed_time_but_stamps_the_scheduled_boundary() {
+    let (mut r, at, viewer) = pending_recorder_publication();
+    r.tick(at + Duration::from_secs(11));
+    let updates = room_updates(&r.take_effects(), &viewer.sid);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].num_publishers, 1);
+    assert_eq!(r.room_refreshed_at, at + Duration::from_secs(10));
+    assert_eq!(r.room_next_publish, at + Duration::from_secs(15));
+    r.tick(at + Duration::from_secs(15));
+    assert!(room_updates(&r.take_effects(), &viewer.sid).is_empty());
+}
+
+/// The ticker belongs to the proxy, not to the window: `NewProtoProxy` starts `worker()`
+/// (`protoproxy.go:55-57`) and the tick branch is therefore evaluated on boundaries counted from the
+/// room's construction (`:142-157`), while `refreshedAt` only moves when a rebuild changes the object
+/// (`:129-131`). A change that arrives just after an immediate push is thus deferred to the *second*
+/// boundary past the push rather than to the remainder of one interval. This is what the auto-egress
+/// chain's recorder leg measures: the WHIP publisher flips `NumPublishers`
+/// (`room.go:1589-1606`) about a second into the room and the oracle's `ListRooms` still reports zero
+/// at six and nine seconds and one at twelve.
+#[test]
+fn a_deferred_rebuild_waits_for_the_next_boundary_rather_than_the_rest_of_the_window() {
+    let (mut r, at, viewer) = pending_recorder_publication();
+    r.tick(at + Duration::from_secs(10));
     r.tick(at + Duration::from_secs(11));
     assert!(
         room_updates(&r.take_effects(), &viewer.sid).is_empty(),

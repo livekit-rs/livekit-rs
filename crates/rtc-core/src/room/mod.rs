@@ -556,21 +556,14 @@ impl Room {
             self.next_batch_flush =
                 next_room_tick(self.next_batch_flush, now, UPDATE_BATCH_INTERVAL);
         }
-        // Go's ticker branch (`protoproxy.go:143-157`): the rebuild is attempted only when the
-        // ticker fires, and only while something is dirty and the window since the last changed push
-        // has run out. The ticker belongs to the proxy, so its phase is the construction's, and the
-        // value it hands out is the scheduled boundary rather than the moment the loop got to it --
-        // both the test and the `refreshedAt` stamp are the boundary's. A late tick therefore runs
-        // the boundaries it overtook, each at its own nominal time, and no others.
-        while now >= self.room_next_publish {
+        // ProtoProxy.worker tests time.Since(refreshedAt) when it handles
+        // the tick, then stamps the changed snapshot with the ticker time.
+        // A stalled worker receives one pending tick and skips missed periods.
+        if now >= self.room_next_publish {
             let boundary = self.room_next_publish;
-            self.room_next_publish += ROOM_UPDATE_INTERVAL;
-            // `checked_duration_since` because an immediate push can land between the boundary and
-            // this tick, in which case the window had plainly not run out when the boundary went past.
+            self.room_next_publish = next_room_tick(boundary, now, ROOM_UPDATE_INTERVAL);
             if self.room_update_dirty
-                && boundary
-                    .checked_duration_since(self.room_refreshed_at)
-                    .is_some_and(|age| age >= ROOM_UPDATE_INTERVAL)
+                && now.saturating_duration_since(self.room_refreshed_at) >= ROOM_UPDATE_INTERVAL
             {
                 self.refresh_room_update(boundary);
             }
