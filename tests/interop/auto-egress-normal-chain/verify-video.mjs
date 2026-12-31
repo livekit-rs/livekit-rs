@@ -1,4 +1,4 @@
-// Verify a downloaded single-track WebM or 720p room composite MP4 against its ListEgress record.
+// Verify a downloaded single-track WebM or 720p participant or room composite MP4 against its ListEgress record.
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
@@ -32,11 +32,16 @@ assert.equal(job.status, 'EGRESS_COMPLETE');
 assert.equal(job.error, '');
 assert.equal(Number(job.file.size), bytes.length);
 const composite = Boolean(job.room_composite);
-if (composite) {
-  assert.equal(job.room_composite.room_name, job.room_name);
+const participant = Boolean(job.participant);
+const mp4 = composite || participant;
+if (mp4) {
+  const request = job.room_composite ?? job.participant;
+  assert.equal(request.room_name, job.room_name);
+  if (participant) assert.ok(request.identity);
   assert.ok(job.room_id && job.room_name);
-  assert.equal(job.source_type, 'EGRESS_SOURCE_TYPE_WEB');
-  assert.equal(job.room_composite.preset, 'H264_720P_30');
+  const sdk = participant || process.env.SDK_COMPOSITE === '1';
+  assert.equal(job.source_type, sdk ? 'EGRESS_SOURCE_TYPE_SDK' : 'EGRESS_SOURCE_TYPE_WEB');
+  assert.equal(request.preset, 'H264_720P_30');
   assert.equal(job.file_results.length, 1);
   assert.deepEqual(job.file_results[0], job.file);
   assert.ok(job.file.filename.endsWith('.mp4'));
@@ -46,11 +51,20 @@ if (composite) {
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage();
-  const decoded = await page.evaluate(async ({ data, composite }) => {
+  const decoded = await page.evaluate(async ({ data, composite, participant }) => {
     const video = document.createElement('video');
     video.muted = true;
     const raw = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-    video.src = URL.createObjectURL(new Blob([raw], { type: composite ? 'video/mp4' : 'video/webm' }));
+    let audioRms;
+    if (participant) {
+      const context = new OfflineAudioContext(1, 1, 48000);
+      const audio = await context.decodeAudioData(raw.slice().buffer);
+      const samples = audio.getChannelData(0);
+      let energy = 0;
+      for (const sample of samples) energy += sample * sample;
+      audioRms = Math.sqrt(energy / samples.length);
+    }
+    video.src = URL.createObjectURL(new Blob([raw], { type: composite || participant ? 'video/mp4' : 'video/webm' }));
     const canvas = document.createElement('canvas');
     canvas.width = 32;
     canvas.height = 18;
@@ -82,13 +96,14 @@ try {
       video.onerror = () => reject(new Error(video.error.message));
       video.play().catch(reject);
     });
-    return { width: video.videoWidth, height: video.videoHeight,
+    return { audioRms, width: video.videoWidth, height: video.videoHeight,
       frames: video.getVideoPlaybackQuality().totalVideoFrames,
       seconds: video.currentTime, distinct: samples.size, positions: positions.size };
-  }, { data: bytes.toString('base64'), composite });
+  }, { data: bytes.toString('base64'), composite, participant });
   console.log(JSON.stringify({ egress: job.egress_id, track: job.track?.track_id, bytes: bytes.length, ...decoded }));
-  assert.equal(decoded.width, composite ? 1280 : 640);
-  assert.equal(decoded.height, composite ? 720 : 360);
+  assert.equal(decoded.width, mp4 ? 1280 : 640);
+  assert.equal(decoded.height, mp4 ? 720 : 360);
+  if (participant) assert.ok(decoded.audioRms > 0.0001, 'missing participant audio');
   if (composite) assert.ok(decoded.positions > 5, 'missing moving publisher video');
   assert.ok(decoded.frames > 30 && decoded.distinct > 10 && decoded.seconds > 1);
 } finally {

@@ -84,14 +84,19 @@ try {
       const options = a.singleLayer && track.kind === 'video'
         ? { simulcast: false, videoCodec: 'vp8' }
         : a.noDtx && track.kind === 'audio' ? { dtx: false } : undefined;
-      const publication = await room.localParticipant.publishTrack(track, options);
+      // Participant Egress selects camera and microphone publications by source.
+      // Raw MediaStreamTracks otherwise arrive as UNKNOWN and the worker skips them.
+      const source = track.kind === 'video'
+        ? window.LivekitClient.Track.Source.Camera : window.LivekitClient.Track.Source.Microphone;
+      const publishOptions = a.captureSources ? { ...options, source } : options;
+      const publication = await room.localParticipant.publishTrack(track, publishOptions);
       if (a.republish) {
         // Reuse the same live capture and SDK connection across both jobs.
         await new Promise((r) => setTimeout(r, a.wait));
         const first = publication.trackSid;
         await room.localParticipant.unpublishTrack(publication.track, false);
         await new Promise((r) => setTimeout(r, 2000));
-        const next = await room.localParticipant.publishTrack(track, options);
+        const next = await room.localParticipant.publishTrack(track, publishOptions);
         if (!first || !next.trackSid || first === next.trackSid) throw new Error('Missing new track SID');
         log.push({ e: 'republished', first, second: next.trackSid });
       }
@@ -133,7 +138,8 @@ try {
       .map((p) => ({ kind: p.kind, sid: p.sid, muted: p.isMuted }));
     return { log, local, reports, sid: room.localParticipant.sid, negotiation: negotiations[0],
       identity: room.localParticipant.identity, engine: room.connectionState };
-  }, { url, token, media, republish, noDtx: process.env.PUBLISH_NO_DTX === '1', singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
+  }, { url, token, media, republish, captureSources: process.env.CAPTURE_SOURCES === '1',
+    noDtx: process.env.PUBLISH_NO_DTX === '1', singleLayer: process.env.SINGLE_LAYER === '1', wait: duration * 1000 });
   emit({ phase: 'published', ...result });
   status = result.log.some((x) => x.e === 'published') ? 'PUBLISHED' : 'NO_PUBLISH';
   if (media === 'video' && !result.reports.some((r) =>
