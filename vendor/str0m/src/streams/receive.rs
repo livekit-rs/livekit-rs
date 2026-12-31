@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -174,11 +174,30 @@ pub(crate) struct StreamRxStats {
     loss: Option<f32>,
 }
 
+#[derive(Debug, Default)]
+struct SourceFloor {
+    oldest: AtomicU64,
+    // Growth creates empty slots below the previous eviction boundary.
+    // Only a subsequent packet insertion makes one of those slots readable.
+    repaired: Mutex<BTreeSet<u64>>,
+}
+
+impl SourceFloor {
+    fn advance(&self, oldest: u64) {
+        self.oldest.fetch_max(oldest, Ordering::Relaxed);
+    }
+
+    fn readable(&self, ordinal: u64) -> bool {
+        ordinal >= self.oldest.load(Ordering::Relaxed)
+            || self.repaired.lock().unwrap().contains(&ordinal)
+    }
+}
+
 // Outgoing caches can stay frozen during a bandwidth pause while the
 // publisher keeps filling its packet buffer. Never extend the source lifetime.
 #[derive(Clone)]
 pub(crate) struct SourceWindow {
-    floor: std::sync::Weak<AtomicU64>,
+    floor: std::sync::Weak<SourceFloor>,
     ordinal: u64,
 }
 
@@ -193,15 +212,14 @@ impl SourceWindow {
     }
 
     pub(super) fn readable(&self) -> bool {
-        self.floor.upgrade().is_some_and(|floor| {
-            floor.load(Ordering::Relaxed) <= self.ordinal
-        })
+        self.floor.upgrade().is_some_and(|floor| floor.readable(self.ordinal))
     }
 }
 
 #[derive(Debug, Default)]
 struct SourceHistory {
-    floor: Arc<AtomicU64>,
+    floor: Arc<SourceFloor>,
+    first_repair: Option<u64>,
     head: Option<u64>,
     // (first padding SN, last padding SN, cumulative excluded packets).
     padding: VecDeque<(u64, u64, u64)>,
@@ -299,8 +317,23 @@ impl SourceHistory {
         if ordinal > self.bucket_head {
             self.bucket_head = ordinal;
             if self.slots > 0 {
-                self.floor.fetch_max(ordinal.saturating_sub(self.slots - 1), Ordering::Relaxed);
+                let oldest = ordinal.saturating_sub(self.slots - 1);
+                self.floor.advance(oldest);
+                // Keep the normal receive path lock-free.
+                if self.first_repair.is_some_and(|first| first < oldest) {
+                    let mut repaired = self.floor.repaired.lock().unwrap();
+                    while repaired.first().is_some_and(|&sn| sn < oldest) {
+                        repaired.pop_first();
+                    }
+                    self.first_repair = repaired.first().copied();
+                }
             }
+        } else if !blank && self.bucket_head - ordinal < self.slots
+            && ordinal < self.floor.oldest.load(Ordering::Relaxed)
+        {
+            let mut repaired = self.floor.repaired.lock().unwrap();
+            repaired.insert(ordinal);
+            self.first_repair = repaired.first().copied();
         }
         if blank {
             return;
@@ -340,11 +373,11 @@ impl SourceHistory {
             // Go inserts the triggering packet before growing. Replaying the
             // pre-growth floor prevents late binding from reviving old packets.
             for (pps, head) in std::mem::take(&mut self.pending_growth) {
-                self.floor.fetch_max(head.saturating_sub(self.slots - 1), Ordering::Relaxed);
+                self.floor.advance(head.saturating_sub(self.slots - 1));
                 self.grow(pps);
             }
             let floor = self.bucket_head.saturating_sub(self.slots - 1);
-            self.floor.fetch_max(floor, Ordering::Relaxed);
+            self.floor.advance(floor);
         }
         match self.ordinal(sn) {
             Some(ordinal) => SourceWindow {
@@ -573,6 +606,38 @@ mod source_history_tests {
         assert!(fresh.readable());
         stream.history.observe(now + Duration::from_secs(2), 610, false);
         assert!(!fresh.readable());
+    }
+
+    #[test]
+    fn source_history_accepts_only_reinserted_packets_in_new_slots() {
+        let now = Instant::now();
+        for (audio, step, limit) in [(false, 300, 512), (true, 70, 128)] {
+            let mut history = SourceHistory::default();
+            let window = |h: &mut SourceHistory, sn| {
+                if audio {
+                    h.audio_window(limit, sn)
+                } else {
+                    h.window(limit, 0, sn)
+                }
+            };
+            history.observe(now, 1, false);
+            let old = window(&mut history, 1);
+            history.observe(now, step + 3, false);
+            history.grow(step + 1);
+            assert!(!old.readable());
+            assert!(!window(&mut history, 2).readable());
+            history.observe(now, 2, false);
+            let repaired = window(&mut history, 2);
+            assert!(repaired.readable());
+            assert!(!old.readable());
+            assert!(!window(&mut history, 3).readable());
+            let tail = window(&mut history, step + 3);
+            assert!(tail.earlier(step as usize + 1).readable());
+            history.observe(now, 2 * step + 1, false);
+            assert!(repaired.readable());
+            history.observe(now, 2 * step + 2, false);
+            assert!(!repaired.readable());
+        }
     }
 
     #[test]
