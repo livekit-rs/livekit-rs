@@ -590,6 +590,7 @@ impl Room {
         // Go addSubscriber deletes the entry in the synchronous OnClose
         // callback. A one-shot peer may instead have an asynchronous downtrack
         // after a receiver retry, in which case the periodic worker owns it.
+        let kind = sub.retired_kind.take().or_else(|| self.track_kinds.get(track_sid).copied());
         let synchronous = sub.synchronous_setup;
         let desired = sub.desired;
         let one_shot = p.capabilities.one_shot;
@@ -606,7 +607,7 @@ impl Room {
                 self.resolve_subscription(sid, track_sid, now);
             }
         }
-        if let Some(&kind) = self.track_kinds.get(track_sid) {
+        if let Some(kind) = kind {
             self.retry_capacity_waiters(sid, kind, now);
         }
     }
@@ -673,7 +674,8 @@ impl Room {
             .subscriptions
             .iter()
             .filter(|(id, sub)| {
-                (sub.requested || sub.closing) && self.track_kinds.get(*id) == Some(&kind)
+                (sub.requested || sub.closing)
+                    && sub.retired_kind.as_ref().or_else(|| self.track_kinds.get(*id)) == Some(&kind)
             })
             .count();
         count < limit as usize

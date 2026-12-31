@@ -121,6 +121,8 @@ pub(crate) struct Subscription {
     pub keep_until: Option<Instant>,
     /// Real engine removal acknowledgement outstanding; never admit a replacement early.
     pub closing: bool,
+    /// The publisher can disappear before the media worker finishes closing the downtrack.
+    pub retired_kind: Option<TrackKind>,
     /// Unresolved explicit intent clock, preserved across resolver retries.
     pub desired_since: Option<Instant>,
     pub prepared: bool,

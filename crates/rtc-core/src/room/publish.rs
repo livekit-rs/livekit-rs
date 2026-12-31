@@ -1288,13 +1288,17 @@ impl Room {
                         crate::events::SubscriptionChange::Unsubscribed(track.kind),
                     ));
                 }
-                if sub.requested || sub.closing {
-                    released.push(subscriber.clone());
+                // Go decrements the subscribed count in handleSubscribedTrackClose.
+                // A request without a downtrack will never receive that callback.
+                let draining = sub.closing || sub.prepared || sub.bound;
+                if sub.requested || draining {
+                    released.push((subscriber.clone(), draining));
                 }
-                // A synchronous downtrack has a close callback but no source
-                // observer. Hold its slot until the media layer finishes flushing.
-                if sub.synchronous_setup && (sub.prepared || sub.bound) {
+                if draining {
                     sub.closing = true;
+                    sub.retired_kind = Some(track.kind);
+                }
+                if draining || sub.observing_source {
                     self.subscription_monitors
                         .remove(&(subscriber.clone(), track_sid.clone()));
                 }
@@ -1307,8 +1311,6 @@ impl Room {
                     sub.observing_source = false;
                     sub.desired = false;
                     sub.desired_since = None;
-                    self.subscription_monitors
-                        .remove(&(subscriber.clone(), track_sid.clone()));
                 }
                 sub.requested = false;
                 sub.bound = false;
@@ -1318,7 +1320,7 @@ impl Room {
         // Go egress clients must detach before the receiver flushes the
         // remaining video subscribers. Audio always drains normally.
         if track.kind == TrackKind::Video {
-            for subscriber in &released {
+            for (subscriber, _) in &released {
                 if self.disable_blank_video(subscriber) {
                     self.media(MediaCommand::Unsubscribe {
                         subscriber: subscriber.clone(),
@@ -1331,9 +1333,11 @@ impl Room {
         self.media(MediaCommand::UnpublishTrack {
             track_sid: track_sid.clone(),
         });
-        for subscriber in released {
+        for (subscriber, draining) in released {
             self.unmark_route(&subscriber, track_sid);
-            self.retry_capacity_waiters(&subscriber, track.kind, now);
+            if !draining {
+                self.retry_capacity_waiters(&subscriber, track.kind, now);
+            }
         }
         // The media timer stops when the last microphone disappears, so
         // there may be no subsequent level snapshot to clear the speaker.

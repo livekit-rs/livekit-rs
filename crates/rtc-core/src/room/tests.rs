@@ -4253,14 +4253,20 @@ fn pending_unsubscribe_delays_new_subscriptions_for_at_most_one_second() {
 
 #[test]
 fn subscription_capacity_released_by_publisher_change() {
-    for revoke in [false, true] {
+    for (kind, revoke, prepared) in [
+        (TrackKind::Video, false, false),
+        (TrackKind::Video, true, true),
+        (TrackKind::Video, false, true),
+        (TrackKind::Audio, false, true),
+    ] {
         let (mut room, now) = room();
         Arc::make_mut(&mut room.policy).subscription_limit_video = Some(1);
+        Arc::make_mut(&mut room.policy).subscription_limit_audio = Some(1);
         let mut publish = |name: &str| {
             let owner = room.join(params(name, 17, true), now).unwrap();
             let transport = room.participants[&owner.sid].primary;
             let track =
-                video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+                video_owner_track(&mut room, now, &owner, transport, kind, true);
             (owner.sid, track)
         };
         let (owner, first) = publish("first");
@@ -4269,6 +4275,15 @@ fn subscription_capacity_released_by_publisher_change() {
         join.auto_subscribe = false;
         let sid = room.join(join, now).unwrap().sid;
         room.subscribe(&sid, &first, now);
+        if prepared {
+            room.handle_media_event(MediaEvent::SubscriptionPrepared {
+                subscriber: sid.clone(),
+                track_sid: first.clone(),
+            }, now);
+            if kind == TrackKind::Audio {
+                room.subscription_bound(&sid, &first, now);
+            }
+        }
         room.subscribe(&sid, &second, now);
         assert!(!room.participants[&sid].subscriptions[&second].requested);
         if revoke {
@@ -4280,10 +4295,15 @@ fn subscription_capacity_released_by_publisher_change() {
                 },
                 now,
             );
-            assert!(!room.participants[&sid].subscriptions[&second].requested);
-            room.subscription_removed(&sid, &first, now);
         } else {
             room.unpublish_track(&owner, &first, true, TrackClose::Announce, now);
+        }
+        if prepared {
+            // A publisher may disappear while its downtrack still flushes blank frames.
+            assert!(!room.participants[&sid].subscriptions[&second].requested);
+            room.resolve_subscription(&sid, &second, now);
+            assert!(!room.participants[&sid].subscriptions[&second].requested);
+            room.subscription_removed(&sid, &first, now + Duration::from_millis(100));
         }
         assert!(room.participants[&sid].subscriptions[&second].requested);
     }
