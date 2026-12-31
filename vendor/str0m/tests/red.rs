@@ -815,3 +815,16 @@ fn livekit_red_zero_offset_recovers_a_distinct_sequence_across_wrap() {
         (65_537, 11_920, 3),
     ]);
 }
+
+#[test]
+fn livekit_red_malformed_start_still_tracks_carrier_sequence() {
+    let mut t = raw::connect(None);
+    t.r.rtc.set_livekit_red_recovery(true);
+    let first = str0m::rtp::RtpWrite::new(t.red_pt, 100.into(), 96_000, t.l.start, vec![239, 0]);
+    t.l.direct_api().stream_tx(&t.ssrc).unwrap().write_rtp(first);
+    progress(&mut t.l, &mut t.r).unwrap();
+
+    t.send_from(101, &[96_960, 97_920, 98_880], &[1, 2], &[0, 1], false);
+    let frames: Vec<_> = t.media().into_iter().map(|m| **m.seq_range.start()).collect();
+    assert_eq!(frames, [101, 102, 103]);
+}

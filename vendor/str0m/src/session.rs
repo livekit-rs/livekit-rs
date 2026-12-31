@@ -1840,12 +1840,14 @@ impl Session {
         } else if is_red && !self.rtp_mode {
             // Frame mode: RED rides the main SSRC/seq. Decode to the primary (Opus) payload
             // and rewrite the header PT; drop the packet if the RED structure is malformed.
-            let Some(un) = un_red(&mut header, data, pt) else {
-                return;
-            };
+            // Like Go, count an authenticated carrier in the recovery window
+            // even when its RED headers cannot be decoded.
             let depth = self
                 .livekit_red_recovery
                 .then(|| stream.livekit_red_depth(seq_no));
+            let Some(un) = un_red(&mut header, data, pt) else {
+                return;
+            };
             for (distance, b) in red_same_pt_blocks(&un.redundant, *pt, depth.is_some()) {
                 // Skip recovery (rather than inject a bad timestamp) if the offset somehow
                 // exceeds the primary's extended media time.
