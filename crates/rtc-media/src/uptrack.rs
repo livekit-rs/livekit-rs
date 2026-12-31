@@ -208,7 +208,9 @@ pub(crate) struct UpTrack {
 
 #[derive(Default)]
 struct KeyframeSeeder {
-    seen: bool,
+    // ReceiverBase.setupBuffer selects the PLI interval once at binding.
+    // A retained RID can move to another spatial index on a later offer.
+    bound_layer: Option<usize>,
     // Keep the receive stream address across stats resets. A missing RID
     // in str0m's writer matches any stream on the MID.
     rid: Option<Rid>,
@@ -253,10 +255,10 @@ impl UpTrack {
         let seeder = &mut self.seeders[layer];
         if key {
             seeder.window = None;
-        } else if !seeder.seen {
+        } else if seeder.bound_layer.is_none() {
             seeder.start(now);
         }
-        seeder.seen = true;
+        seeder.bound_layer.get_or_insert(layer);
         seeder.rid = rid;
     }
 
@@ -296,7 +298,7 @@ impl UpTrack {
         // structure, even before a complete frame or a dynacast update.
         let seeder = &mut self.seeders[layer];
         seeder.rid = rid;
-        seeder.seen = true;
+        seeder.bound_layer.get_or_insert(layer);
         seeder.start(now);
     }
 
@@ -594,7 +596,7 @@ impl UpTrack {
             self.layer_change_at = Some(now);
         }
         let seeder = &mut self.seeders[restarted];
-        if seeder.seen {
+        if seeder.bound_layer.is_some() {
             seeder.start(now);
         }
         // A restarted publisher can reuse both timestamp and sequence number.
@@ -1514,7 +1516,7 @@ impl UpTrack {
     /// declared rid. `None` from this function means no such layer stream.
     pub(crate) fn tracker_rid(&self, spatial: i32) -> Option<Option<Rid>> {
         let i = spatial.clamp(0, 2) as usize;
-        if self.seeders[i].seen {
+        if self.seeders[i].bound_layer.is_some() {
             return Some(self.seeders[i].rid);
         }
         if !self.is_simulcast() && self.sdp_rids.is_empty() {
@@ -1588,7 +1590,7 @@ impl UpTrack {
             // Only stop buffers that actually left the expected range.
             if spatial > layer && spatial <= self.max_expected {
                 seeder.window = None;
-            } else if spatial <= layer && spatial > self.max_expected && seeder.seen {
+            } else if spatial <= layer && spatial > self.max_expected && seeder.bound_layer.is_some() {
                 seeder.start(now);
             }
         }
@@ -2086,7 +2088,7 @@ impl UpTrack {
         };
         let i = if shared { 0 } else { usize::try_from(spatial).ok()? };
         let s = self.stats.get_mut(i)?;
-        let limit = throttle.buffer_interval(i);
+        let limit = throttle.buffer_interval(self.seeders[i].bound_layer.unwrap_or(i));
         if s.last_pli
             .is_some_and(|t| now.saturating_duration_since(t) < limit)
         {
@@ -2094,7 +2096,7 @@ impl UpTrack {
         }
         // Shared SVC uses one PLI throttle, but the underlying RTP
         // stream can still be named. Target its observed RID explicitly.
-        let rid = if self.seeders[i].seen {
+        let rid = if self.seeders[i].bound_layer.is_some() {
             self.seeders[i].rid
         } else if shared {
             None
@@ -2846,7 +2848,7 @@ pub(crate) mod svc_tests {
         let throttle = PliThrottle {
             low: Duration::from_secs(1),
             mid: Duration::from_secs(1),
-            high: Duration::from_secs(1),
+            high: Duration::from_millis(200),
         };
         let high = Some(Rid::from("f"));
         up.renegotiate_receiver(vec!["q".into(), "f".into()], false, now);
@@ -2869,6 +2871,10 @@ pub(crate) mod svc_tests {
         assert_eq!(up.highest_published_rid(), None);
         assert_eq!(up.seed_deadline(), None);
         assert_eq!(up.pli_allowed(2, &throttle, due), Some(high));
+        // A fresh receiver binds at the new index and gets the high interval.
+        up.bind_video_source(high, due);
+        assert_eq!(up.pli_allowed(2, &throttle, due), Some(high));
+        assert_eq!(up.pli_allowed(2, &throttle, due + throttle.high), Some(high));
     }
 
     #[test]
