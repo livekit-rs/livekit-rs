@@ -2422,7 +2422,30 @@ fn revoked_pending_publications_cannot_bind_late_media() {
             now,
         )
         .unwrap();
+        let media = |cid: &str| RemoteMedia {
+            receiver_ssrc: None,
+            registration: crate::media_api::PublicationRegistration::Pending,
+            participant: alice.sid.clone(),
+            transport,
+            mid: "0".into(),
+            kind: TrackKind::Video,
+            msid_track_id: cid.into(),
+            rids: vec![],
+            mime_type: "video/VP8".into(),
+        };
         let effects = room.take_effects();
+        assert!(!signals_to(&effects, &alice.sid).iter().any(|event| matches!(
+            event, SignalEvent::TrackUnpublished { track_sid } if track_sid == &track
+        )));
+        assert_eq!(room.participants[&alice.sid].pending[0].info.sid, track);
+        assert!(!room.participants[&alice.sid].queued.is_empty());
+        room.media_arrives(media("revoked"), now);
+        assert_eq!(room.published_track_count(), 0);
+        let effects = room.take_effects();
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Media(MediaCommand::BindTrack { .. })
+        )));
         assert!(effects.iter().any(|effect| matches!(effect,
             Effect::Media(MediaCommand::UnpublishTrack { track_sid }) if track_sid == &track)));
         assert!(
@@ -2448,17 +2471,6 @@ fn revoked_pending_publications_cannot_bind_late_media() {
             now,
         );
         room.take_effects();
-        let media = |cid: &str| RemoteMedia {
-            receiver_ssrc: None,
-            registration: crate::media_api::PublicationRegistration::Pending,
-            participant: alice.sid.clone(),
-            transport,
-            mid: "0".into(),
-            kind: TrackKind::Video,
-            msid_track_id: cid.into(),
-            rids: vec![],
-            mime_type: "video/VP8".into(),
-        };
         room.media_arrives(media("revoked"), now);
         assert_eq!(room.published_track_count(), 0);
         assert_eq!(room.participants[&alice.sid].pending.len(), 1);
@@ -2471,6 +2483,48 @@ fn revoked_pending_publications_cannot_bind_late_media() {
         room.media_arrives(media("fresh"), now);
         assert_eq!(room.published_track_count(), 1);
     }
+}
+
+#[test]
+fn permission_restored_before_media_preserves_pending_publication() {
+    let (mut room, now) = room();
+    let alice = room.join(params("alice", 16, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &alice.sid, PcRole::Single);
+    room.add_track(
+        &alice.sid,
+        add_track("camera", TrackKind::Video, TrackSource::Camera),
+        now,
+    );
+    let track = room.participants[&alice.sid].pending[0].info.sid.clone();
+    let original = room.participants[&alice.sid].info.permission.clone();
+    let mut restricted = original.clone();
+    restricted.can_publish_sources = vec![TrackSource::Microphone];
+    for permission in [restricted, original] {
+        room.api_update_participant(
+            &Identity::from("alice"),
+            "",
+            "",
+            &BTreeMap::new(),
+            Some(permission),
+            now,
+        )
+        .unwrap();
+    }
+    room.media_arrives(
+        RemoteMedia {
+            receiver_ssrc: None,
+            registration: crate::media_api::PublicationRegistration::Pending,
+            participant: alice.sid.clone(),
+            transport,
+            mid: "0".into(),
+            kind: TrackKind::Video,
+            msid_track_id: "camera".into(),
+            rids: vec![],
+            mime_type: "video/VP8".into(),
+        },
+        now,
+    );
+    assert_eq!(room.participants[&alice.sid].info.tracks[0].sid, track);
 }
 
 #[test]

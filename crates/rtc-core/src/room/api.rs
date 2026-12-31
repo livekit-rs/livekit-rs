@@ -267,13 +267,9 @@ impl Room {
                     );
                     p.mark_dirty();
                 }
-                // Cancel pending requests before removing active publications:
-                // unpublish can release the next queued AddTrack for that cid.
-                let revoked_pending = if let Some(p) = self.participants.get_mut(&sid) {
-                    let (allowed, mut revoked): (Vec<_>, Vec<_>) = std::mem::take(&mut p.pending)
-                        .into_iter()
-                        .partition(|pending| new_perm.can_publish_source(pending.info.source));
-                    p.pending = allowed;
+                // Go SetPermission visits published receivers only. An accepted AddTrack
+                // without media keeps its SID until onMediaTrack checks the current grant.
+                let revoked_deferred = if let Some(p) = self.participants.get_mut(&sid) {
                     // A negotiated receiver may still be waiting for DTLS or first RTP.
                     // Retire it before either event can announce the revoked source.
                     let (allowed, denied): (Vec<_>, Vec<_>) =
@@ -281,16 +277,18 @@ impl Room {
                             .into_iter()
                             .partition(|d| new_perm.can_publish_source(d.info.source));
                     p.deferred_publications = allowed;
-                    revoked.extend(denied.into_iter().map(|mut d| {
-                        // Include negotiated SDP aliases in the late-media filter.
-                        d.pending.info = d.info;
-                        d.pending
-                    }));
-                    revoked
+                    denied
+                        .into_iter()
+                        .map(|mut d| {
+                            // Include negotiated SDP aliases in the late-media filter.
+                            d.pending.info = d.info;
+                            d.pending
+                        })
+                        .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
-                for pending in revoked_pending {
+                for pending in revoked_deferred {
                     self.release_pending_track(&sid, pending, now);
                 }
                 // Release whole pending SID groups first so their queued codec
@@ -298,7 +296,12 @@ impl Room {
                 // denied replacements behind surviving or active publications.
                 if let Some(p) = self.participants.get_mut(&sid) {
                     let mut retired = std::collections::BTreeMap::new();
-                    p.queued.retain(|_, queued| {
+                    p.queued.retain(|cid, queued| {
+                        // Replacements behind a declaration without media belong to
+                        // the same pending group. Release it together if binding fails.
+                        if p.pending.iter().any(|t| t.request.cid == *cid) {
+                            return true;
+                        }
                         queued.retain(|pending| {
                             let (request, info) = (&pending.request, &pending.info);
                             let allowed = new_perm.can_publish_source(request.source);
