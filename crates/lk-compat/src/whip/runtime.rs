@@ -5,7 +5,8 @@ use rtc_core::{
     ids::{Identity, ParticipantSid, RoomKey},
     model::DisconnectReason,
     session::{
-        CandidateInit, JoinParams, SessionOutput, SessionRequest, SignalEvent, SignalTarget,
+        CandidateInit, JoinParams, NamedSubscription, SessionOutput, SessionRequest, SignalEvent,
+        SignalTarget,
     },
 };
 use rtc_runtime::{RoomManager, SessionHandle};
@@ -111,7 +112,7 @@ impl WhipSessions {
         &self,
         params: JoinParams,
         offer: String,
-        targets: Vec<rtc_core::session::NamedSubscription>,
+        targets: Vec<NamedSubscription>,
         deadline: Instant,
     ) -> Result<Answer, Failure> {
         // RPC/HTTP cancellation cannot drop a half-created real participant.
@@ -133,7 +134,7 @@ impl WhipSessions {
         &self,
         mut params: JoinParams,
         offer: String,
-        targets: Vec<rtc_core::session::NamedSubscription>,
+        targets: Vec<NamedSubscription>,
         deadline: Instant,
     ) -> Result<Answer, Failure> {
         let _admission = self.admission.lock().await;
@@ -205,7 +206,9 @@ impl WhipSessions {
                 Err(error) => {
                     let _ = reply.send(Err(error));
                     let cleanup = Instant::now() + std::time::Duration::from_secs(3);
-                    let _ = owner.delete_applied(cleanup).await;
+                    // A failed WHIP join (including a subscription timeout)
+                    // is distinct from an explicit HTTP DELETE.
+                    let _ = owner.leave_applied(cleanup, DisconnectReason::JoinFailure).await;
                 }
             }
             // Participant closure cancels ingress heartbeats immediately, even
@@ -562,16 +565,53 @@ mod trickle_validation {
     }
 }
 
+// Go waits for each requested name in turn. Once a track was subscribed,
+// losing it while waiting for the next name must not block the answer.
+async fn advance_subscriptions<F: Future<Output = bool>>(
+    pending: &mut &[NamedSubscription],
+    mut prepared: impl FnMut(NamedSubscription) -> F,
+) -> bool {
+    while let Some((target, rest)) = pending.split_first() {
+        if !prepared(target.clone()).await {
+            return false;
+        }
+        *pending = rest;
+    }
+    true
+}
+
+#[tokio::test]
+async fn whip_does_not_recheck_a_departed_track_while_waiting_for_the_next() {
+    let targets = ["mic", "cam"].map(|name| NamedSubscription {
+        publisher: Identity("pub".into()),
+        track_name: name.into(),
+    });
+    let mut pending = targets.as_slice();
+    let mut seen = Vec::new();
+    let mut check = |target: NamedSubscription| {
+        seen.push(target.track_name);
+        std::future::ready(matches!(
+            (seen.len(), seen.last().unwrap().as_str()),
+            (1, "mic") | (3, "cam")
+        ))
+    };
+    assert!(!advance_subscriptions(&mut pending, &mut check).await);
+    assert!(advance_subscriptions(&mut pending, &mut check).await);
+    assert_eq!(seen, ["mic", "cam", "cam"]);
+}
+
 impl Owner {
     async fn wait_and_finalize(
         &mut self,
-        targets: Vec<rtc_core::session::NamedSubscription>,
+        targets: Vec<NamedSubscription>,
         id: u32,
         deadline: Instant,
         rx: &mut mpsc::Receiver<Control>,
     ) -> Result<Answer, Failure> {
+        let mut pending = targets.as_slice();
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
-        loop {
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !pending.is_empty() {
             tokio::select! {
              _=tokio::time::sleep_until(deadline.into())=>return Err(Failure::Deadline),
              command=rx.recv()=>match command {
@@ -588,7 +628,11 @@ impl Owner {
               _=>{}
              },
              _=poll.tick()=>{
-              let ready=tokio::time::timeout_at(deadline.into(),self.session.named_subscriptions_prepared(targets.clone())).await.map_err(|_|Failure::Deadline)?;
+              let check = advance_subscriptions(&mut pending, |target| {
+                  self.session.named_subscriptions_prepared(vec![target])
+              });
+              let ready = tokio::time::timeout_at(deadline.into(), check)
+                  .await.map_err(|_| Failure::Deadline)?;
               if ready { break; }
              }
             }
@@ -693,12 +737,18 @@ impl Owner {
     }
 
     async fn delete_applied(&self, deadline: Instant) -> Result<(), Failure> {
+        self.leave_applied(deadline, DisconnectReason::ClientInitiated).await
+    }
+
+    async fn leave_applied(
+        &self,
+        deadline: Instant,
+        reason: DisconnectReason,
+    ) -> Result<(), Failure> {
         // Missing/stale generation within an existing room is source-successful no-op.
         let _current = tokio::time::timeout_at(
             deadline.into(),
-            self.session.apply(SessionRequest::Leave {
-                reason: DisconnectReason::ClientInitiated,
-            }),
+            self.session.apply(SessionRequest::Leave { reason }),
         )
         .await
         .map_err(|_| Failure::Deadline)?;
