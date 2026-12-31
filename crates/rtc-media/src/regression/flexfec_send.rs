@@ -714,6 +714,39 @@ fn loopback(protect: bool) -> Loopback {
         }
     }
     if out.pair_declared {
+        // The subscriber renegotiates twice while the publisher is away.
+        // Its old reports must not enter the new DownTrack's loss window.
+        let spec = engine.downs.get(di).unwrap().spec.clone();
+        let seed = engine.transports[&sub_tid].fec_send[&decl.media].state();
+        let at = negotiated + Duration::from_secs(21);
+        engine.retire_publication(&track, false, at);
+        engine.handle_command(MediaCommand::IceRestart { transport: sub_tid }, at);
+        engine.run(at);
+        answer_server_offer(&mut engine, &mut subscriber, sub_tid, at);
+        let t = engine.transports.get_mut(&sub_tid).unwrap();
+        assert!(!t.fec_send_answered.contains_key(&sub_mid));
+        let report = |extended_highest, cumulative_lost| str0m::ReceiverReportCounters {
+            mid: sub_mid, ssrc: decl.media.into(), extended_highest, cumulative_lost,
+            rtt_ms: 40, received_at: at,
+        };
+        t.apply_fec_reports(&[report(100, 0), report(110, 2)], |_| unreachable!());
+        let at = at + Duration::from_secs(1);
+        engine.handle_command(MediaCommand::IceRestart { transport: sub_tid }, at);
+        engine.run(at);
+        answer_with_fec_mapping(
+            &mut engine, &mut subscriber, sub_tid, &sub_mid, decl.pt, "90000", true, at,
+        );
+        assert!(engine.transports[&sub_tid].fec_send.is_empty());
+        engine.bind_track(pub_tid, &pub_mid.to_string(), track.clone(), at);
+        engine.subscribe(spec, at);
+        let resumed = engine.down_by_key[&(sink.clone(), track.clone())];
+        assert_eq!(engine.downs.get(resumed).unwrap().mid, Some(sub_mid));
+        let flow = &engine.transports[&sub_tid].fec_send[&decl.media];
+        assert_eq!(flow.state(), seed);
+        assert_eq!(flow.loss().update(120, 3), None);
+    }
+    let di = engine.down_by_key[&(sink.clone(), track.clone())];
+    if out.pair_declared {
         // A negotiated MID may outlive its sender during renegotiation.
         let mode = engine.cfg.rtc.congestion_control.effective_feedback_mode();
         let t = engine.transports.get_mut(&sub_tid).unwrap();

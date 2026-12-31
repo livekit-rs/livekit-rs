@@ -1192,6 +1192,12 @@ impl Transport {
     /// Close the encoder but keep Go's DownTrack.fecLoss on the primary sender.
     /// A declined codec stops repairs, not reception reports for the video.
     pub(crate) fn close_fec_send(&mut self, mid: Mid) {
+        // A cached sender already closed its encoder on suspend. An SDP
+        // downgrade during that gap must not restart the old report watcher.
+        // Go seeds only the repair sequence into the next DownTrack.
+        if self.cached_senders.values().any(|sender| sender.mid == mid) {
+            return;
+        }
         let Some(media) = self.fec_send_offers.get(&mid).map(|decl| decl.media) else {
             return;
         };
