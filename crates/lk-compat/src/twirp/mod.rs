@@ -107,8 +107,71 @@ fn not_found() -> Response {
         .into_response()
 }
 
+fn body_limit(configured: u64) -> usize {
+    match configured {
+        0 => usize::MAX,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    }
+}
+
+// Go newAPIDecodeGuard runs after authentication but before mux selection.
+// Only the last two path segments determine the descriptor. Check the entire
+// bounded body before Twirp frames the first JSON value or starts its hooks.
+async fn preflight(req: &mut Request, limit: u64) -> Result<(), TwirpError> {
+    use axum::body::Body;
+    use futures_util::StreamExt;
+
+    if req.method() != Method::POST {
+        return Ok(());
+    }
+    let mut parts = req.uri().path().rsplit('/');
+    let (Some(method), Some(service)) = (parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    let Some(input) = decode_budget::input_descriptor(service, method) else {
+        return Ok(());
+    };
+    let Some(codec) = req.headers().get(header::CONTENT_TYPE)
+        .and_then(|v| Codec::from_content_type(&String::from_utf8_lossy(v.as_bytes())))
+    else {
+        return Ok(());
+    };
+
+    let mut stream = std::mem::replace(req.body_mut(), Body::empty()).into_data_stream();
+    let mut data = Vec::new();
+    let max = body_limit(limit);
+    while let Some(chunk) = stream.next().await {
+        let error = match chunk {
+            Ok(chunk) if chunk.len() <= max - data.len() => {
+                data.extend_from_slice(&chunk);
+                continue;
+            }
+            Ok(chunk) => {
+                data.extend_from_slice(&chunk[..max - data.len()]);
+                axum::Error::new(std::io::Error::other("http: request body too large"))
+            }
+            Err(error) => error,
+        };
+        // A read failure skips the guard. Replay the prefix and failure so
+        // the selected decoder can still consume a complete first JSON value.
+        *req.body_mut() = Body::from_stream(futures_util::stream::iter([
+            Ok(bytes::Bytes::from(data)),
+            Err(error),
+        ]));
+        return Ok(());
+    }
+    if let Some(err) = decode_budget::check(codec, &input, &data, limit) {
+        return Err(err);
+    }
+    *req.body_mut() = Body::from(data);
+    Ok(())
+}
+
 /// Axum handler for `/twirp/{*rest}` (any method).
-pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
+pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response {
+    if let Err(err) = preflight(&mut req, state.config.http.max_request_body).await {
+        return err.into_response();
+    }
     let path = req.uri().path().to_string();
     let Some(service) = Service::for_path(&path) else {
         // Not one of the registered prefixes: Go mux default handler. Upstream records no
@@ -131,24 +194,22 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
             (e.into_response(), status, code)
         }
     };
-    if !trace.guard_rejected {
-        if let Some(id) = trace.egress_id.as_deref() {
-            tracing::info!(
-                egressID = id,
-                method = trace.method().unwrap_or_default(),
-                sourceType = trace.egress_types.source,
-                outputType = trace.egress_types.output,
-                status, code = %code, "Twirp egress start"
-            );
-        }
-        state.twirp_stats.record(
-            service.metric_name(),
-            trace.method(),
-            status,
-            &code,
-            started.elapsed(),
+    if let Some(id) = trace.egress_id.as_deref() {
+        tracing::info!(
+            egressID = id,
+            method = trace.method().unwrap_or_default(),
+            sourceType = trace.egress_types.source,
+            outputType = trace.egress_types.output,
+            status, code = %code, "Twirp egress start"
         );
     }
+    state.twirp_stats.record(
+        service.metric_name(),
+        trace.method(),
+        status,
+        &code,
+        started.elapsed(),
+    );
     resp
 }
 
@@ -157,14 +218,14 @@ async fn read_body(
     codec: Codec,
     body: axum::body::Body,
     limit: usize,
-) -> Result<Vec<u8>, TwirpError> {
+) -> Result<bytes::Bytes, TwirpError> {
     match codec {
         Codec::Json => body_reader::json(body, limit)
             .await
+            .map(bytes::Bytes::from)
             .map_err(|_| codec.body_read_error()),
         Codec::Protobuf => to_bytes(body, limit)
             .await
-            .map(|b| b.to_vec())
             .map_err(|_| codec.body_read_error()),
     }
 }
@@ -176,9 +237,6 @@ struct Trace {
     routed_method: Option<String>,
     egress_id: Option<String>,
     egress_types: other_services::EgressTypes,
-    /// Set for a body the decode-budget preflight refused: no Twirp interceptor ran, so the request is
-    /// absent from the twirp metrics.
-    guard_rejected: bool,
 }
 
 impl Trace {
@@ -292,10 +350,7 @@ async fn serve(
         .get::<RequestAuth>()
         .and_then(|a| a.0.clone());
 
-    let limit = match state.config.http.max_request_body {
-        0 => usize::MAX,
-        n => usize::try_from(n).unwrap_or(usize::MAX),
-    };
+    let limit = body_limit(state.config.http.max_request_body);
     let body = match read_body(codec, req.into_body(), limit).await {
         Ok(body) => body,
         Err(err) => {
@@ -305,17 +360,6 @@ async fn serve(
             return Err(err);
         }
     };
-    if let Some(input) = decode_budget::input_descriptor(service.name(), &rpc)
-        && let Some(err) = decode_budget::check(
-            codec,
-            &input,
-            &body,
-            state.config.http.max_request_body,
-        )
-    {
-        trace.guard_rejected = true;
-        return Err(err);
-    }
     trace.routed(&rpc);
 
     let call = async {
@@ -648,6 +692,21 @@ mod request_metrics {
         assert_eq!(status, 400);
         assert_eq!(body, complexity);
 
+        // The guard resolves the descriptor even before the mux or
+        // generated server rejects extra path segments.
+        for path in [
+            "/twirp/extra/livekit.RoomService/ListRooms",
+            "/twirp/livekit.RoomService/extra/livekit.RoomService/ListRooms",
+        ] {
+            let request = Request::post(path)
+                .header("content-type", "application/protobuf")
+                .body(Body::from(b"\x0a\x00".repeat(101)))
+                .unwrap();
+            let (status, body) = ask(&state, request, Some(&admin)).await;
+            assert_eq!(status, 400);
+            assert_eq!(body, complexity);
+        }
+
         // The rejection bypasses `WithMetrics`, so neither the status nor the latency child exists.
         assert!(
             state.twirp_stats.snapshot().status.is_empty(),
@@ -690,6 +749,27 @@ mod request_metrics {
         .await;
         assert_eq!(status, 401, "{body}");
         assert_eq!(state.twirp_stats.snapshot().status.len(), 1);
+        // A body read failure bypasses preflight. JSON may still decode its
+        // first value, while protobuf requires a clean EOF.
+        let (status, body) = ask(
+            &state,
+            post(Body::from(format!("{{}}{}", " ".repeat(800))), "application/json"),
+            Some(&admin),
+        ).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = ask(
+            &state,
+            post(Body::from(b"\x0a\x00".repeat(401)), "application/protobuf"),
+            Some(&admin),
+        ).await;
+        assert_eq!(status, 400);
+        assert_ne!(body, complexity);
+        let (status, _) = ask(
+            &state,
+            json_post("/twirp/extra/livekit.RoomService/ListRooms", "{}"),
+            Some(&admin),
+        ).await;
+        assert_eq!(status, 404);
         state.manager().close_all().await;
         net.shutdown();
     }
