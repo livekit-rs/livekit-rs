@@ -786,6 +786,8 @@ yaml_struct! { RoomAgentDispatch => "livekit.RoomAgentDispatch" {
     restart_policy: i32 = 0,
     deployment: String = String::new(),
     attributes: BTreeMap<String, String> = BTreeMap::new(),
+    thread_id: String = String::new(),
+    thread_session_channel: i32 = 0,
 }}
 
 /// The protocol YAML decoder appends generated message values: absent and empty

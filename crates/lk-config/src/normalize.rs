@@ -393,8 +393,8 @@ fn preset(p: &RoomConfiguration) -> RoomPreset {
                         restart_policy: agent.restart_policy,
                         deployment: agent.deployment,
                         attributes: agent.attributes,
-                        thread_id: String::new(),
-                        thread_session_channel: 0,
+                        thread_id: agent.thread_id,
+                        thread_session_channel: agent.thread_session_channel,
                     }
                 })
                 .collect()
@@ -1239,7 +1239,7 @@ mod tests {
     #[test]
     fn typed_room_agent_preset_projects_to_neutral_options_without_losing_null_entries() {
         let mut config = Config::default();
-        crate::official::decode_yaml("room:\n  room_configurations:\n    p:\n      agents:\n        - {agent_name: assistant, metadata: context, restart_policy: 1, deployment: prod, attributes: {k: v}}\n        - null\n", true, &mut config).unwrap();
+        crate::official::decode_yaml("room:\n  room_configurations:\n    p:\n      agents:\n        - {agent_name: assistant, metadata: context, restart_policy: 1, deployment: prod, attributes: {k: v}, thread_id: AT_23456789ABCD, thread_session_channel: TSC_CHAT}\n        - null\n", true, &mut config).unwrap();
         let projected = preset(config.room.room_configurations["p"].as_ref().unwrap());
         let agents = projected.agent_dispatches.unwrap();
         assert_eq!(agents.len(), 2);
@@ -1248,6 +1248,8 @@ mod tests {
         assert_eq!(agents[0].restart_policy, 1);
         assert_eq!(agents[0].deployment, "prod");
         assert_eq!(agents[0].attributes["k"], "v");
+        assert_eq!(agents[0].thread_id, "AT_23456789ABCD");
+        assert_eq!(agents[0].thread_session_channel, 2);
         assert_eq!(
             agents[1],
             rtc_core::permission::RoomAgentDispatchOptions::default()
