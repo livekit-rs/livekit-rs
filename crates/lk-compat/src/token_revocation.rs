@@ -278,21 +278,40 @@ impl TokenRevocationStore for RedisRevocationStore {
         ttl: Duration,
     ) -> BoxFuture<'_, Result<(), RevocationError>> {
         Box::pin(async move {
-            let mut command = redis::cmd("EVAL");
-            command
-                .arg(REVOKE_SCRIPT)
-                .arg(1)
-                .arg(revocation_key(&identity, &room))
-                .arg(unix_seconds(not_before))
-                .arg(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX));
+            // Match go-redis Script.Run. Redis identifies cached Lua by its
+            // SHA-1 digest, shared by Go and Rust on each serving node.
+            static SCRIPT_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                use sha1::{Digest, Sha1};
+                format!("{:x}", Sha1::digest(REVOKE_SCRIPT.as_bytes()))
+            });
+            let key = revocation_key(&identity, &room);
+            let cutoff = unix_seconds(not_before);
+            let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+            let command = |name: &str, script: &str| {
+                let mut cmd = redis::cmd(name);
+                cmd.arg(script).arg(1).arg(&key).arg(cutoff).arg(ttl_ms);
+                cmd
+            };
             let mut lease = self.lease();
-            let _: i64 = command
-                .query_async(&mut lease)
-                .await
-                .map_err(|source| RevocationError::Redis {
-                    context: "could not revoke participant tokens",
-                    source,
-                })?;
+            let cached = command("EVALSHA", &SCRIPT_ID)
+                .query_async::<i64>(&mut lease)
+                .await;
+            // Fall back only on NOSCRIPT, as in go-redis. Never replay
+            // a timeout or a script error, which could extend the expiry.
+            match cached {
+                Err(error)
+                    if error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript) =>
+                {
+                    command("EVAL", REVOKE_SCRIPT)
+                        .query_async::<i64>(&mut lease)
+                        .await
+                }
+                result => result,
+            }
+            .map_err(|source| RevocationError::Redis {
+                context: "could not revoke participant tokens",
+                source,
+            })?;
             Ok(())
         })
     }

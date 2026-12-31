@@ -1061,6 +1061,24 @@ async fn independent_revocation_clients_keep_the_latest_cutoff_and_longest_expir
             .unwrap();
         assert!((10_001..=120_000).contains(&remaining));
     }
+    // A sub-millisecond TTL becomes PX 0. Redis rejects the script and
+    // the caller must receive the error without creating a revocation.
+    assert!(
+        a.revoke_room_participant(
+            room.into(),
+            "invalid-ttl".into(),
+            UNIX_EPOCH,
+            Duration::from_micros(500),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        b.is_room_participant_revoked("invalid-ttl".into(), room.into())
+            .await
+            .unwrap(),
+        None
+    );
     redis::cmd("SET")
         .arg(key)
         .arg("corrupt")
