@@ -215,6 +215,14 @@ fn byte(data: &[u8], index: &mut usize) -> Option<u8> {
 // VP9 descriptor length validation; selector decisions remain in the
 // existing fixed-Go spatial-first VP9 consumer. Source bytes are never changed.
 pub(crate) fn vp9(data: &[u8]) -> Option<Payload<'_>> {
+    // Without a dependency descriptor the payload supplies the SFU layer.
+    vp9_payload(data).filter(|p| {
+        p.spatial <= crate::layers::MAX_SPATIAL
+            && i32::from(p.temporal) <= crate::layers::MAX_TEMPORAL
+    })
+}
+
+fn vp9_payload(data: &[u8]) -> Option<Payload<'_>> {
     let flags = *data.first()?;
     let mut i = 1;
     if flags & 0x80 != 0 {
@@ -263,12 +271,8 @@ pub(crate) fn vp9(data: &[u8]) -> Option<Payload<'_>> {
             }
         }
     }
-    // BufferBase.processVideoPacket rejects empty VP9 bodies and layers
-    // outside the SFU ladder before tracking or selecting the packet.
-    if spatial > crate::layers::MAX_SPATIAL
-        || i32::from(temporal) > crate::layers::MAX_TEMPORAL
-        || i >= data.len()
-    {
+    // Pion VP9Packet.Unmarshal accepts spatial IDs 0..4 and all three TID bits.
+    if spatial >= 5 || i >= data.len() {
         return None;
     }
     let body = &data[i..];
@@ -345,7 +349,9 @@ pub(crate) fn h265_seed(payload: &[u8]) -> bool {
 }
 
 pub(crate) fn vp9_key(data: &[u8]) -> bool {
-    vp9(data).is_some_and(|payload| payload.key)
+    // With DD, BufferBase takes the layer from DD and only inspects the
+    // VP9 payload for a keyframe. Its TID/SID never index the SFU ladder.
+    vp9_payload(data).is_some_and(|payload| payload.key)
 }
 
 pub(crate) fn vp9_layer(data: &[u8]) -> Option<(usize, usize)> {
@@ -903,6 +909,18 @@ mod tests {
         assert!(predicted.relevant_drop(Codec::Av1, false, true, 0));
         assert!(predicted.relevant_drop(Codec::Av1, true, true, 1));
         assert!(!predicted.relevant_drop(Codec::Vp9, true, false, -1));
+    }
+
+    #[test]
+    fn vp9_dd_keyframe_detection_is_independent_of_the_payload_layer_cap() {
+        for layer in [3 << 1, 4 << 1, 4 << 5, 7 << 5] {
+            let packet = [0x3c, layer, 0x80, 0];
+            assert!(vp9_key(&packet));
+            assert!(vp9_layer(&packet).is_none());
+        }
+        assert!(!vp9_key(&[0x3c, 5 << 1, 0x80, 0]));
+        assert!(!vp9_key(&[0x3c, 4 << 5]));
+        assert!(!vp9_key(&[0x3c, 4 << 5, 0x84]));
     }
 
     #[test]
