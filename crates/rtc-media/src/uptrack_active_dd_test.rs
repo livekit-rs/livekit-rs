@@ -123,3 +123,52 @@ fn check_dd_mask(mime: &str) {
         "DD has no idle timeout"
     );
 }
+
+#[test]
+fn unregistered_dd_source_layer_cannot_restart_base_after_resume() {
+    let start = Instant::now();
+    let interval = Duration::from_millis(125);
+    let mut up = svc_tests::track(start);
+    up.mime = "video/AV1".into();
+    up.spec.codecs.push(TrackCodec {
+        mime_type: up.mime.clone(),
+        layer_mode: VideoLayerMode::MultipleSpatialLayersPerStream,
+        ..Default::default()
+    });
+    up.configure_bitrate_reports(VideoBitrateReport {
+        video: [Some(interval), None, None],
+        ..Default::default()
+    });
+    let mut parser = crate::av1::PacketReceiver::default();
+    let mut observe = |up: &mut UpTrack, seq: u64, raw: &[u8], now| {
+        let mut ext = ExtensionValues::default();
+        ext.user_values
+            .set(crate::av1::RawDescriptor(Arc::from(raw)));
+        let parsed = parser.parse(&ext, seq, now, false).unwrap();
+        assert!(parsed.active_targets_updated);
+        up.on_av1_packet(
+            &parsed,
+            MediaTime::new(seq * 3000, Frequency::NINETY_KHZ),
+            100,
+            128,
+            now,
+        );
+        parsed.spatial()
+    };
+    observe(&mut up, 1, &[0xc0, 0, 1, 0x80, 0x01, 0xba, 0x20], start);
+    assert!(up.layer_available(0, start));
+    up.set_bitrate_muted(true, start);
+    let resume = start + interval;
+    up.set_bitrate_muted(false, resume);
+    // S1 has no reporting interval. Its mask update reaches the parser,
+    // but ReceiverBase cannot dispatch it to a tracker.
+    assert_eq!(observe(&mut up, 2, &[0xc1, 0, 2, 0x44], resume), 1);
+    assert!(!up.layer_available(0, resume));
+    assert_eq!(up.next_bitrate_report(), None);
+    let base = resume + interval;
+    assert_eq!(observe(&mut up, 3, &[0xc0, 0, 3, 0x46], base), 0);
+    assert!(up.layer_available(0, base));
+    assert_eq!(up.next_bitrate_report(), Some(base + interval));
+    up.advance_bitrate_reports(base + interval);
+    assert_eq!(up.bitrates(), [8192, 0, 0]);
+}

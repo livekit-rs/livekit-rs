@@ -1056,6 +1056,10 @@ impl UpTrack {
             self.reset_cost_measurements(now);
         }
         self.svc = !stream_spatial;
+        if packet.temporal() == 0 && self.av1_packet_t0_time != Some(time) {
+            self.av1_packet_t0_time = Some(time);
+            self.svc_base_rate.observe(0, packet.attached(), time);
+        }
         if stream_spatial {
             self.on_frame(0, None, packet.temporal() as usize, payload_bytes, now);
         } else if per_spatial_packet {
@@ -1077,6 +1081,13 @@ impl UpTrack {
             }
             let tracks_dd_activity = self.tracks_dd_activity();
             if self.dd_bitrate_aggregated {
+                // ReceiverBase dispatches Observe through the packet's own
+                // spatial tracker. Without it, even a new mask must not start
+                // the shared clock or change another layer's availability.
+                let source = usize::from(packet.spatial());
+                if source >= self.stats.len() || !self.layer_tracker_configured(source) {
+                    return;
+                }
                 let active_spatial = packet
                     .active_spatial_ceiling()
                     .filter(|_| !self.muted && payload_bytes != 0);
@@ -1140,10 +1151,6 @@ impl UpTrack {
             if resumed {
                 self.update_layer_quality(now);
             }
-        }
-        if packet.temporal() == 0 && self.av1_packet_t0_time != Some(time) {
-            self.av1_packet_t0_time = Some(time);
-            self.svc_base_rate.observe(0, packet.attached(), time);
         }
     }
 
