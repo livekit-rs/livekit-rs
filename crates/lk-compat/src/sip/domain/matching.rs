@@ -238,50 +238,103 @@ pub fn validate_dispatch_conflicts(rules: &[pb::SipDispatchRuleInfo]) -> Result<
 pub(crate) fn validate_dispatch_refs<'a>(
     rules: impl IntoIterator<Item = &'a pb::SipDispatchRuleInfo>,
 ) -> Result<(), String> {
-    // A rule expands to trunks × callers × callees. Keep one copy of each
-    // normalized number and borrow the PIN and trunk ID from the rule.
-    let mut numbers = HashMap::<std::borrow::Cow<'a, str>, usize>::new();
-    let mut ids = |values: &'a [String]| {
-        if values.is_empty() {
-            return vec![0];
-        }
-        values
-            .iter()
-            .map(|value| {
-                let number = normalized(value);
-                if number.is_empty() {
-                    return 0;
-                }
-                let next = numbers.len() + 1;
-                *numbers.entry(number).or_insert(next)
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut buckets: HashMap<(&str, &str, usize, usize), &pb::SipDispatchRuleInfo> = HashMap::new();
+    // The Go validator visits (trunk, caller, callee) in that order.
+    // Store independent axes so a large rule never needs a Cartesian product.
+    type Axis = HashMap<usize, usize>;
+    let mut values = HashMap::<std::borrow::Cow<'a, str>, usize>::new();
+    let mut postings: [HashMap<(&str, usize), Vec<usize>>; 3] = Default::default();
+    let mut previous: Vec<(&pb::SipDispatchRuleInfo, [Axis; 3])> = Vec::new();
     for rule in rules {
         let (pin, _) = rule_pin_room(rule)?;
-        let callers = ids(&rule.inbound_numbers);
-        let callees = ids(&rule.numbers);
-        let trunks = rule
-            .trunk_ids
-            .iter()
-            .map(String::as_str)
-            .chain(rule.trunk_ids.is_empty().then_some(""));
-        for trunk in trunks {
-            for &caller in &callers {
-                for &callee in &callees {
-                    let key = (pin, trunk, caller, callee);
-                    if let Some(other) = buckets.get(&key) {
-                        return Err(format!(
-                            "Dispatch rule for the same trunk, inbound number, number, and PIN combination already exists in dispatch rule {} {}",
-                            quote(id(&other.sip_dispatch_rule_id)),
-                            quote(name(&other.name))
-                        ));
+        let mut first: Option<([usize; 3], &pb::SipDispatchRuleInfo)> = None;
+        let fields = [&rule.trunk_ids, &rule.inbound_numbers, &rule.numbers];
+        let axes: [Axis; 3] = std::array::from_fn(|axis| {
+            let mut positions = Axis::new();
+            if fields[axis].is_empty() {
+                positions.insert(0, 0);
+            }
+            for (position, raw) in fields[axis].iter().enumerate() {
+                let key = if axis == 0 {
+                    raw.as_str().into()
+                } else {
+                    normalized(raw)
+                };
+                let next = values.len() + 1;
+                let key = if key.is_empty() {
+                    0
+                } else {
+                    *values.entry(key).or_insert(next)
+                };
+                if let std::collections::hash_map::Entry::Vacant(entry) = positions.entry(key) {
+                    entry.insert(position);
+                } else {
+                    // A repeated value collides with this rule at the first
+                    // combination using its second occurrence.
+                    let mut at = [0; 3];
+                    at[axis] = position;
+                    if first.is_none_or(|(best, _)| at < best) {
+                        first = Some((at, rule));
                     }
-                    buckets.insert(key, rule);
                 }
             }
+            positions
+        });
+
+        // Start with the least common axis for this PIN. A previous rule
+        // conflicts iff it intersects the current rule on all three axes.
+        let rarest = (0..3)
+            .min_by_key(|&axis| {
+                axes[axis]
+                    .keys()
+                    .filter_map(|key| postings[axis].get(&(pin, *key)))
+                    .map(Vec::len)
+                    .sum::<usize>()
+            })
+            .unwrap();
+        let mut visited = HashSet::new();
+        for &index in axes[rarest]
+            .keys()
+            .filter_map(|key| postings[rarest].get(&(pin, *key)))
+            .flatten()
+        {
+            if !visited.insert(index) {
+                continue;
+            }
+            let (other, prior) = &previous[index];
+            let overlap = |axis: usize| {
+                let current = &axes[axis];
+                let old = &prior[axis];
+                if old.len() < current.len() {
+                    old.keys().filter_map(|key| current.get(key).copied()).min()
+                } else {
+                    current
+                        .iter()
+                        .filter_map(|(key, &i)| old.contains_key(key).then_some(i))
+                        .min()
+                }
+            };
+            if let (Some(t), Some(a), Some(b)) = (overlap(0), overlap(1), overlap(2))
+                && first.is_none_or(|(best, _)| [t, a, b] < best)
+            {
+                first = Some(([t, a, b], *other));
+            }
         }
+        if let Some((_, other)) = first {
+            return Err(format!(
+                "Dispatch rule for the same trunk, inbound number, number, and PIN combination already exists in dispatch rule {} {}",
+                quote(id(&other.sip_dispatch_rule_id)),
+                quote(name(&other.name))
+            ));
+        }
+        for (axis, positions) in axes.iter().enumerate() {
+            for &key in positions.keys() {
+                postings[axis]
+                    .entry((pin, key))
+                    .or_default()
+                    .push(previous.len());
+            }
+        }
+        previous.push((rule, axes));
     }
     Ok(())
 }

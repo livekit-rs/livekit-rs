@@ -806,3 +806,27 @@ fn address_masks_match_ip_rules_only_against_the_source() {
         &["198.51.100.2".into(), "carrier.example".into()]
     ));
 }
+
+#[test]
+fn large_dispatch_rules_preserve_first_conflict_without_expanding_combinations() {
+    let mut all = direct("all", "42");
+    all.trunk_ids = (0..1000).map(|i| format!("ST_{i}")).collect();
+    all.inbound_numbers = (0..1000).map(|i| i.to_string()).collect();
+    all.numbers = all.inbound_numbers.clone();
+    let mut later = direct("later", "42");
+    later.trunk_ids = vec!["ST_999".into()];
+    later.inbound_numbers = vec!["+999".into()];
+    later.numbers = vec!["999".into()];
+    let mut earlier = later.clone();
+    earlier.sip_dispatch_rule_id = "earlier".into();
+    earlier.trunk_ids = vec!["ST_1".into()];
+    validate_dispatch_refs([&all]).unwrap();
+    let conflict = validate_dispatch_refs([&later, &earlier, &all]).unwrap_err();
+    assert!(conflict.contains("earlier"));
+    all.numbers.push("+9-99".into());
+    assert!(
+        validate_dispatch_refs([&later, &all])
+            .unwrap_err()
+            .contains("\"all\"")
+    );
+}
