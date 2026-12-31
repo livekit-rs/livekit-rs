@@ -167,6 +167,32 @@ fn initial_target<'a>(raw: &'a str, parsed: &url::Url) -> Option<&'a str> {
     Some(raw)
 }
 
+/// Go resolves relative Location paths before unescaping them. Protect
+/// percent escapes during the join so encoded dots stay literal, including
+/// in the base path of a later hop. Only use the parsed destination authority.
+fn redirect_target(previous: &str, location: &str, next: &url::Url) -> Option<String> {
+    let previous = previous.split('#').next()?;
+    let reference = location.split('#').next()?;
+    let (path, query) = match reference.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None if reference.is_empty() => ("", previous.split_once('?').map(|(_, q)| q)),
+        None => (reference, None),
+    };
+    let base = url::Url::parse(&previous.replace('%', "%25")).ok()?;
+    let resolved = base.join(&path.replace('%', "%25")).ok()?;
+    if resolved.origin() != next.origin() {
+        return None;
+    }
+    let mut target = next[..url::Position::BeforePath].to_owned();
+    target.push_str(&resolved.path().replace("%25", "%"));
+    if let Some(query) = query {
+        target.push('?');
+        target.push_str(query);
+    }
+    initial_target(&target, next)?;
+    Some(target)
+}
+
 /// Derive the previous hop for same-origin webhook redirects. Never forward
 /// the receiver's query parameters or an explicit referrer across origins.
 fn redirect_referer(
@@ -659,7 +685,7 @@ impl HttpsClient {
                 "initial endpoint must use http or https".into(),
             ));
         }
-        let mut initial = initial_target(raw, &url);
+        let mut target = initial_target(raw, &url).map(Cow::Borrowed);
         // Boxed so the two arms below await the same future: with no total there is no timer to
         // wrap it in, and `async` blocks cannot be named at this position.
         let exchange = Box::pin(async {
@@ -669,7 +695,8 @@ impl HttpsClient {
             let mut explicit_referer = headers.get(header::REFERER).cloned();
             for hop in 0..10 {
                 self.check_literal(&url)?;
-                let original = initial.take();
+                let wire = target.take();
+                let original = wire.as_deref();
                 let mut request = Request::builder()
                     .method(method.clone())
                     .uri(original.unwrap_or(url.as_str()))
@@ -716,6 +743,8 @@ impl HttpsClient {
                 if !self.follow_redirects {
                     return Ok(response);
                 }
+                target = redirect_target(original.unwrap_or(url.as_str()), &location, &next)
+                    .map(Cow::Owned);
                 // net/http drains small or unknown-length redirect bodies
                 // before following Location, within the same exchange deadline.
                 const REDIRECT_LIMIT: usize = 2 << 10;
@@ -856,7 +885,11 @@ mod tests {
         let url = format!("http://{}/start", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            for path in ["/start", "/middle", "/end"] {
+            for path in [
+                "/start",
+                "/hooks/%2E%2e/middle?tag='x'&sig=a%2Fb",
+                "/hooks/%2E%2e/end?sig='a'+b",
+            ] {
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
                     head.push(stream.read_u8().await.unwrap());
@@ -867,11 +900,11 @@ mod tests {
                 assert_eq!(&payload, b"egress_ended");
                 let (headers, body) = match path {
                     "/start" => (
-                        "307 Redirect\r\nLocation: /middle\r\nContent-Length: 4",
+                        "307 Redirect\r\nLocation: /hooks/%2E%2e/middle?tag='x'&sig=a%2Fb#local\r\nContent-Length: 4",
                         "next",
                     ),
-                    "/middle" => (
-                        "308 Redirect\r\nLocation: /end\r\nTransfer-Encoding: chunked",
+                    "/hooks/%2E%2e/middle?tag='x'&sig=a%2Fb" => (
+                        "308 Redirect\r\nLocation: end?sig='a'+b\r\nTransfer-Encoding: chunked",
                         "4\r\nnext\r\n0\r\n\r\n",
                     ),
                     _ => ("200 OK\r\nContent-Length: 0", ""),
