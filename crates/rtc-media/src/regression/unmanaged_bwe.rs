@@ -263,6 +263,7 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
             engine.transports.get_mut(&tid).unwrap().bw_override_bps = 1_000_000;
             engine.allocate_transport(tid, start);
         }
+        let mut startup_headers = Vec::new();
         for tick in 0..3000u64 {
             let now = start + Duration::from_millis(tick);
             peer.handle_input(Input::Timeout(now)).unwrap();
@@ -332,6 +333,11 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
             engine.handle_timeout(now);
             let outbound: Vec<_> = packets.0.lock().unwrap().drain(..).collect();
             for bytes in outbound {
+                // Startup padding may already consume RTX sequence numbers.
+                // Keep the headers before draining the handshake traffic.
+                if native && probe && bytes.len() >= 12 && bytes[0] >> 6 == 2 {
+                    startup_headers.push((u32::from_be_bytes(bytes[8..12].try_into().unwrap()), u16::from_be_bytes([bytes[2], bytes[3]])));
+                }
                 peer.handle_input(Input::Receive(
                     now,
                     Receive::new(Protocol::Udp, server_addr, peer_addr, &bytes).unwrap(),
@@ -548,10 +554,16 @@ fn controlled_consumer_with_extensions(mode: FeedbackMode, probe: bool, offer_as
                 let Some(ssrc) = api.stream_tx_by_mid(mid, None).unwrap().rtx() else {
                     continue;
                 };
-                let mut seqs = wire.iter()
+                let mut burst = wire.iter()
                     .filter(|p| p.get(8..12) == Some(ssrc.to_be_bytes().as_slice()))
                     .map(|p| u16::from_be_bytes([p[2], p[3]]));
-                if let Some(first) = seqs.next() {
+                if let Some(start) = burst.next() {
+                    let mut seqs = startup_headers.iter()
+                        .filter(|(source, _)| *source == *ssrc)
+                        .map(|(_, seq)| *seq)
+                        .chain(std::iter::once(start))
+                        .chain(burst);
+                    let first = seqs.next().unwrap();
                     saw_rtx = true;
                     assert!((0x8001..=0xc000).contains(&first), "initial RTX sequence {first}");
                     for (offset, seq) in seqs.enumerate() {

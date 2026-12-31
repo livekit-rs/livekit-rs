@@ -6233,6 +6233,22 @@ fn simulcast_first_grant_follows_published_rids_before_bitrate_feedback() {
     let d = e.downs.get(di).unwrap();
     assert_eq!(d.last_grant.spatial, 2);
     assert_eq!(d.last_requested_bps, 400_000);
+
+    // After locking high, only the low RID remains active. The transport
+    // is still unconstrained, so the bandwidth ceiling does not change.
+    let d = e.downs.get_mut(di).unwrap();
+    d.current = 2;
+    d.target = 2;
+    d.next_pli_at = None;
+    let later = at + Duration::from_secs(10);
+    let up = e.ups.get_mut(ui).unwrap();
+    up.on_frame(0, Some(str0m::media::Rid::from("q")), 0, 20_000, later);
+    assert_eq!(up.available(later), [true, false, false]);
+    e.allocate_changed_tracks(tid, &[di], later, false);
+    let d = e.downs.get(di).unwrap();
+    assert_eq!(d.last_grant.spatial, 0);
+    assert_eq!(d.target, 0);
+    assert!(d.layer_lock_deadline().is_some());
 }
 
 #[test]

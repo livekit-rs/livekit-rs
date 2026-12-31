@@ -3697,7 +3697,12 @@ impl MediaEngine {
                     continue;
                 }
                 let awaiting_first_frame = t.connected && d.current < 0 && d.next_pli_at.is_none();
-                if resumed || old_ceiling != d.spatial_ceiling() || awaiting_first_frame {
+                // Go AllocateOptimal wakes the keyframe requester even when
+                // the budget stays open. Tracker changes can move the PLI
+                // destination independently of the opportunistic grant.
+                if optimal_pass || optimal_change(di) || resumed
+                    || old_ceiling != d.spatial_ceiling() || awaiting_first_frame
+                {
                     reacquire.push(di);
                 }
             }
