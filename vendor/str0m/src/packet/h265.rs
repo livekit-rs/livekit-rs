@@ -1419,6 +1419,11 @@ pub struct H265Depacketizer {
 }
 
 impl H265Depacketizer {
+    pub(super) fn uses_donl(&self) -> bool {
+        self.might_need_donl
+    }
+
+
     /// with_donl can be called to specify whether or not DONL might be parsed.
     /// DONL may need to be parsed if `sprop-max-don-diff` is greater than 0 on the RTP stream.
     pub fn with_donl(&mut self, value: bool) {

@@ -273,7 +273,10 @@ pub(crate) struct Vp8Fragment {
 
 /// Original H.26x RTP boundaries shared by all subscribers of a frame.
 #[derive(Clone, Debug)]
-pub struct H26xFragments(pub(crate) std::sync::Arc<[H26xFragment]>);
+pub struct H26xFragments {
+    pub(crate) packets: std::sync::Arc<[H26xFragment]>,
+    pub(crate) donl: bool,
+}
 
 #[derive(Debug)]
 pub(crate) struct H26xFragment {

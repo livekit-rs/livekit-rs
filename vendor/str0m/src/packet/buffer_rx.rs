@@ -734,9 +734,10 @@ impl DepacketizingBuffer {
             .then(|| Vec::with_capacity(stop - start + 1));
         // A single plain NAL already round-trips without retaining a copy.
         let head = self.queue[start].remaining().first().copied().unwrap_or_default();
+        let donl = matches!(&self.depack, CodecDepacketizer::H265(p) if p.uses_donl());
         let preserve = match self.depack {
             CodecDepacketizer::H264(_) => start != stop || head & 31 >= 24,
-            CodecDepacketizer::H265(_) => start != stop || (head >> 1) & 63 >= 48,
+            CodecDepacketizer::H265(_) => donl || start != stop || (head >> 1) & 63 >= 48,
             _ => false,
         };
         let mut h26x_parts = preserve.then(|| Vec::with_capacity(stop - start + 1));
@@ -883,7 +884,7 @@ impl DepacketizingBuffer {
             last.header.ext_vals.user_values.set(wire);
         }
         if let (Some(parts), Some(last)) = (h26x_parts, meta.last_mut()) {
-            last.header.ext_vals.user_values.set(crate::media::H26xFragments(parts.into()));
+            last.header.ext_vals.user_values.set(crate::media::H26xFragments { packets: parts.into(), donl });
         }
         if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
             last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into(), picture_bounds));

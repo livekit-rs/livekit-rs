@@ -106,6 +106,53 @@ fn split_h26x(payload: &[u8], hevc: bool, mtu: usize, out: &mut Vec<Vec<u8>>) ->
     Some(())
 }
 
+// RFC 7798 section 4.4. DONL is present on a single NAL or the
+// starting FU only. An AP stores subsequent decode numbers as DOND.
+fn split_h265_donl(payload: &[u8], mtu: usize, out: &mut Vec<Vec<u8>>) -> Option<()> {
+    let [first, second, rest @ ..] = payload else { return None };
+    let kind = (first >> 1) & 63;
+    if payload.len() <= mtu || (kind == 49 && *rest.first()? & 0x80 == 0) {
+        return split_h26x(payload, true, mtu, out);
+    }
+    if kind == 48 {
+        let [hi, lo, data @ ..] = rest else { return None };
+        let mut units = data;
+        let mut don = u16::from_be_bytes([*hi, *lo]);
+        loop {
+            let [hi, lo, body @ ..] = units else { return None };
+            let size = usize::from(u16::from_be_bytes([*hi, *lo]));
+            let unit = body.get(..size)?;
+            if size < 2 || (unit[0] >> 1) & 63 >= 48 {
+                return None;
+            }
+            let mut single = Vec::with_capacity(size + 2);
+            single.extend_from_slice(&unit[..2]);
+            single.extend_from_slice(&don.to_be_bytes());
+            single.extend_from_slice(&unit[2..]);
+            split_h265_donl(&single, mtu, out)?;
+            let Some((&delta, tail)) = body[size..].split_first() else { break };
+            don = don.wrapping_add(u16::from(delta) + 1);
+            units = tail;
+        }
+        return Some(());
+    }
+    let (flags, body) = match kind {
+        0..=47 => (kind | 0xc0, rest),
+        49 => (*rest.first()?, &rest[1..]),
+        _ => return None,
+    };
+    if mtu <= 5 {
+        return None;
+    }
+    let indicator = (first & 0x81) | (49 << 1);
+    let mut start = vec![indicator, *second, flags & !0x40];
+    start.extend_from_slice(body.get(..mtu - 3)?);
+    out.push(start);
+    let mut tail = vec![indicator, *second, flags & !0x80];
+    tail.extend_from_slice(&body[mtu - 3..]);
+    split_h26x(&tail, true, mtu, out)
+}
+
 impl Payloader {
     pub(crate) fn new(spec: CodecSpec, vp9_mode: Vp9PacketizerMode) -> Self {
         let mut pack = CodecPacketizer::new(spec.codec, vp9_mode);
@@ -149,17 +196,20 @@ impl Payloader {
         let fragments = ext_vals.user_values.get::<crate::media::Vp8Fragments>();
         let mut sources = Vec::new();
         let preserved = original.as_ref().and_then(|parts| {
-            let mut packets = Vec::with_capacity(parts.0.len());
+            let mut packets = Vec::with_capacity(parts.packets.len());
             let hevc = matches!(self.pack, CodecPacketizer::H265(_));
-            for (index, part) in parts.0.iter().enumerate() {
-                // The negotiated packetizer owns DONL and DOND insertion.
-                if part.payload.len() > mtu
-                    && matches!(&self.pack, CodecPacketizer::H265(p) if p.uses_donl())
-                {
-                    return None;
+            let donl = matches!(&self.pack, CodecPacketizer::H265(p) if p.uses_donl());
+            // Different negotiated layouts require conversion from Annex B.
+            if parts.donl != donl {
+                return None;
+            }
+            for (index, part) in parts.packets.iter().enumerate() {
+                if donl {
+                    split_h265_donl(&part.payload, mtu, &mut packets)?;
+                } else {
+                    split_h26x(&part.payload, hevc, mtu, &mut packets)?;
                 }
-                split_h26x(&part.payload, hevc, mtu, &mut packets)?;
-                sources.resize(packets.len(), (part.received, parts.0.len() - 1 - index));
+                sources.resize(packets.len(), (part.received, parts.packets.len() - 1 - index));
             }
             Some(packets)
         });
@@ -207,7 +257,7 @@ impl Payloader {
 
             let previous_data = sink.last_packet();
             let source = original.as_ref().and_then(|parts| {
-                sources.get(idx).map(|&(_, distance)| &parts.0[parts.0.len() - 1 - distance])
+                sources.get(idx).map(|&(_, distance)| &parts.packets[parts.packets.len() - 1 - distance])
             });
             let marker = if let Some(part) = source {
                 part.marker && (last || sources[idx + 1].1 != sources[idx].1)
@@ -412,6 +462,73 @@ mod frame_custom_tests {
         }
     }
     #[test]
+    fn h26x_donl_preserves_source_order_across_mtu_split() {
+        let spec = CodecSpec {
+            codec: Codec::H265,
+            clock_rate: Frequency::NINETY_KHZ,
+            channels: None,
+            format: FormatParams { sprop_max_don_diff: Some(32), ..Default::default() },
+        };
+        let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
+        let mut sink = Sink::default();
+        let now = Instant::now();
+        let mut values = ExtensionValues::default();
+        values.user_values.set(crate::media::H26xForwarding);
+        let parts = [crate::media::H26xFragment {
+            payload: [38, 1, 0x12, 0x34, 1, 2, 3, 4, 5, 6].into(),
+            received: now,
+            capture: None,
+            marker: true,
+            key_frame: false,
+        }];
+        values.user_values.set(crate::media::H26xFragments { packets: parts.into(), donl: true });
+        let sample = || ToPayload {
+            pt: Pt::new_with_value(96),
+            rid: None,
+            wallclock: now,
+            rtp_time: MediaTime::from_millis(10),
+            not_before: None,
+            start_of_talk_spurt: false,
+            source_sequence: None,
+            sequence_gap: 0,
+            dropped_slot: None,
+            data: vec![0, 0, 0, 1, 38, 1, 1, 2, 3, 4, 5, 6].into(),
+            ext_vals: values.clone(),
+        };
+        payloader.push_sample(sample(), 7, &mut sink).unwrap();
+        assert_eq!(sink.0.len(), 2);
+        assert_eq!(sink.0[0].payload, [98, 1, 0x93, 0x12, 0x34, 1, 2]);
+        assert_eq!(sink.0[1].payload, [98, 1, 0x53, 3, 4, 5, 6]);
+        assert!(!sink.0[0].marker && sink.0[1].marker);
+
+        // A subscriber without DONL must not decode the order as NAL data.
+        let mut plain = Payloader::new(CodecSpec {
+            format: FormatParams::default(),
+            ..spec
+        }, Vp9PacketizerMode::default());
+        sink.0.clear();
+        plain.push_sample(sample(), 1200, &mut sink).unwrap();
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(sink.0[0].payload, [38, 1, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn h26x_donl_ap_wraps_and_continuations_omit_donl() {
+        let mut out = Vec::new();
+        let ap = [96, 1, 255, 255, 0, 3, 66, 1, 9, 1, 0, 3, 68, 1, 8];
+        super::split_h265_donl(&ap, 7, &mut out).unwrap();
+        assert_eq!(out, [[66, 1, 255, 255, 9], [68, 1, 0, 1, 8]]);
+        out.clear();
+        super::split_h265_donl(&[98, 1, 0x93, 0, 7, 1, 2, 3, 4], 7, &mut out).unwrap();
+        assert_eq!(out[0], [98, 1, 0x93, 0, 7, 1, 2]);
+        assert_eq!(out[1], [98, 1, 19, 3, 4]);
+        out.clear();
+        super::split_h265_donl(&[98, 1, 0x53, 5, 6, 7, 8, 9], 7, &mut out).unwrap();
+        assert_eq!(out[0], [98, 1, 19, 5, 6, 7, 8]);
+        assert_eq!(out[1], [98, 1, 0x53, 9]);
+    }
+
+    #[test]
     fn h26x_mtu_split_preserves_fu_edges_and_aggregate_units() {
         let mut out = Vec::new();
         super::split_h26x(&[0x7c, 0x85, 1, 2, 3, 4], false, 4, &mut out).unwrap();
@@ -463,7 +580,7 @@ mod frame_custom_tests {
                 }).collect();
                 let mut values = ExtensionValues::default();
                 values.user_values.set(crate::media::H26xForwarding);
-                values.user_values.set(crate::media::H26xFragments(parts.into()));
+                values.user_values.set(crate::media::H26xFragments { packets: parts.into(), donl: false });
                 values.user_values.set(crate::FecKeyFrame);
                 payloader.push_sample(ToPayload {
                     pt: Pt::new_with_value(96),
