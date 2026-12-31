@@ -127,7 +127,7 @@ pub(super) fn encode(dd: &Descriptor, s: &Structure, frame: u16, active: u32) ->
             });
         }
         if candidate.indications != dep.indications {
-            bits += 2 * s.targets;
+            bits += 2 * dep.indications.len();
         }
         if candidate.chains != dep.chains {
             bits += 8 * s.chains;
@@ -164,9 +164,8 @@ pub(super) fn encode(dd: &Descriptor, s: &Structure, frame: u16, active: u32) ->
         w.bits(active, s.targets);
     }
     if custom_dti {
-        if dd.dependency.indications.len() != s.targets {
-            return None;
-        }
+        // Go writes every indication carried by the source frame, even
+        // when a restart changed the subscriber's template target count.
         for d in &dd.dependency.indications {
             if *d > 3 {
                 return None;

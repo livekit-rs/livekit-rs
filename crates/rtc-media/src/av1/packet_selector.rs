@@ -137,7 +137,14 @@ impl Selector {
             frames: vec![dd.clone()],
             packet_layers: vec![],
             packet_frames: vec![],
-            structure: parsed.structure.clone(),
+            // A delayed packet may have been parsed against an older template
+            // with the same keyframe number. Select and write against the
+            // structure actually installed for this subscriber.
+            structure: dd
+                .attached
+                .as_ref()
+                .or(self.state.source_structure.as_ref())?
+                .clone(),
             active_targets: self.active_targets,
             frame_target_masks: vec![self.active_targets],
             units: vec![],
@@ -182,7 +189,7 @@ impl Selector {
         } else {
             active
         };
-        let descriptor = packet_descriptor::encode(dd, &parsed.structure, frame, active);
+        let descriptor = packet_descriptor::encode(dd, &picture.structure, frame, active);
         if descriptor.is_none() || parsed.integrity {
             self.state
                 .record_source_decision(parsed.frame, descriptor.is_some());
@@ -430,4 +437,38 @@ fn mismatched_chain_count_drops_only_the_incompatible_frame() {
     assert_eq!(selector.state.source_decisions.get(2), Decision::Dropped);
     assert_eq!(selector.layer_locked(0), Some(true));
     assert!(selector.select(&next, 0, 0, true, 0, 9000).is_some());
+}
+
+#[test]
+fn delayed_frame_uses_subscriber_templates_after_target_count_changes() {
+    use super::{PacketReceiver, RawDescriptor};
+    let now = std::time::Instant::now();
+    let parse = |rx: &mut PacketReceiver, raw: &[u8], generation| {
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(RawDescriptor(Arc::from(raw)));
+        let mut packet = rx.parse(&ext, raw[2].into(), now, false).unwrap();
+        packet.generation = generation;
+        packet
+    };
+    let one = &[0xc0, 0, 1, 0x80, 0, 0xe0][..];
+    let two = &[0xc0, 0, 1, 0x80, 1, 0xba, 0x20][..];
+    for (before, after) in [(one, two), (two, one)] {
+        let mut selector = Selector::default();
+        let mut old = PacketReceiver::default();
+        let mut current = PacketReceiver::default();
+        let key = parse(&mut old, before, 0);
+        let delayed = parse(&mut old, &[0xc0, 0, 2], 0);
+        let restart = parse(&mut current, after, 1);
+        let next = parse(&mut current, &[0xc0, 0, 3], 1);
+        for packet in [&key, &restart] {
+            assert!(selector.select(packet, 1, 0, true, 0, 3000).is_some());
+        }
+        let late = selector.select(&delayed, 1, 0, true, 0, 6000);
+        if after == two {
+            assert!(late.is_none());
+        } else {
+            assert_eq!(&*late.unwrap().descriptor, &[0xc0, 0, 2, 0x66, 0x80]);
+        }
+        assert!(selector.select(&next, 1, 0, true, 0, 9000).is_some());
+    }
 }
