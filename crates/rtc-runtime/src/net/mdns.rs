@@ -30,8 +30,8 @@ pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Where a query is sent in production. Tests point the same list at a
 /// unicast responder so resolution does not depend on the local network.
 pub(crate) const GROUPS: [SocketAddr; 2] = [GROUP_V4, GROUP_V6];
-/// How long one socket waits for a reply before the query is re-sent.
-const WAIT_SLICE: Duration = Duration::from_millis(250);
+/// Pion mdns defaultQueryInterval.
+const QUERY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Which flavour of mDNS hostname a candidate carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,53 +139,56 @@ pub(crate) async fn resolve_via(
         return None;
     }
     let deadline = Instant::now() + timeout;
-    let mut sockets = Vec::new();
-    for target in targets {
-        let bind: SocketAddr = if target.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        if let Ok(socket) = UdpSocket::bind(bind).await {
-            sockets.push((socket, *target));
-        }
+    // As in Pion sendQuestion, send each available record type separately
+    // over each transport. An IPv4 responder can return an IPv6 address.
+    let mut questions = Vec::new();
+    if targets.iter().any(SocketAddr::is_ipv4) {
+        questions.push(query_packet(&query, RecordType::A));
     }
-    if sockets.is_empty() {
-        return None;
+    if targets.iter().any(SocketAddr::is_ipv6) {
+        questions.push(query_packet(&query, RecordType::Aaaa));
     }
-    let mut buf = [0u8; 1500];
-    while Instant::now() < deadline {
-        for (socket, target, record) in sockets
-            .iter()
-            .map(|(socket, target)| (socket, target, record_type(target)))
-        {
-            // A unicast-response query, like every mDNS resolver that does not
-            // own port 5353: responders answer to the querier's source port.
-            let packet = query_packet(&query, record);
-            if socket.send_to(&packet, *target).await.is_err() {
-                continue;
+
+    // Listen concurrently so one silent family cannot delay the other.
+    // Dropping the set cancels outstanding lookups on success or cancellation.
+    let mut lookups = tokio::task::JoinSet::new();
+    for &target in targets {
+        let query = query.clone();
+        let questions = questions.clone();
+        lookups.spawn(async move {
+            let bind = if target.is_ipv4() {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+            } else {
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+            };
+            let socket = UdpSocket::bind(bind).await.ok()?;
+            let mut buf = [0u8; 1500];
+            let mut retries = tokio::time::interval(QUERY_INTERVAL);
+            retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while Instant::now() < deadline {
+                tokio::select! {
+                    _ = retries.tick() => {
+                        for packet in &questions {
+                            let _ = socket.send_to(packet, target).await;
+                        }
+                    }
+                    result = socket.recv_from(&mut buf) => {
+                        let (len, _) = result.ok()?;
+                        if let Some(ip) = response_ip(&buf[..len], &query) {
+                            return Some(ip);
+                        }
+                    }
+                }
             }
-            let wait = (deadline - Instant::now()).min(WAIT_SLICE);
-            if wait.is_zero() {
-                return None;
-            }
-            let slice = tokio::time::timeout(wait, socket.recv_from(&mut buf)).await;
-            if let Ok(Ok((len, _))) = slice
-                && let Some(ip) = response_ip(&buf[..len], &query)
-            {
-                return Some(ip);
-            }
+            None
+        });
+    }
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, lookups.join_next()).await {
+        if let Ok(Some(ip)) = result {
+            return Some(ip);
         }
     }
     None
-}
-
-fn record_type(target: &SocketAddr) -> RecordType {
-    if target.is_ipv4() {
-        RecordType::A
-    } else {
-        RecordType::Aaaa
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +206,7 @@ impl RecordType {
     }
 }
 
-/// One-question mDNS query with the unicast-response bit set in QCLASS.
+/// Chromium accepts one question with plain IN class (no QU bit).
 fn query_packet(name: &str, record: RecordType) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
     packet.extend_from_slice(&0u16.to_be_bytes()); // id: unused in mDNS
@@ -219,7 +222,7 @@ fn query_packet(name: &str, record: RecordType) -> Vec<u8> {
     }
     packet.push(0);
     packet.extend_from_slice(&record.code().to_be_bytes());
-    packet.extend_from_slice(&0x8001u16.to_be_bytes()); // IN + QU
+    packet.extend_from_slice(&1u16.to_be_bytes()); // IN
     packet
 }
 
@@ -451,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn query_packet_encodes_a_single_unicast_response_question() {
+    fn query_packet_encodes_a_single_plain_in_question() {
         let packet = query_packet("abcd-1234.local", RecordType::Aaaa);
         assert_eq!(&packet[0..2], &[0, 0]);
         assert_eq!(&packet[4..6], &[0, 1], "one question");
@@ -464,8 +467,8 @@ mod tests {
         );
         assert_eq!(
             &packet[qname_end + 2..qname_end + 4],
-            &0x8001u16.to_be_bytes(),
-            "IN with QU bit"
+            &1u16.to_be_bytes(),
+            "plain IN without QU"
         );
     }
 
@@ -500,6 +503,44 @@ mod tests {
         let target = responder("abcd-1234.local", ip).await;
         assert_eq!(
             resolve_via("abcd-1234.local", Duration::from_secs(2), &[target]).await,
+            Some(ip)
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_sends_separate_plain_questions_over_ipv4() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = socket.local_addr().unwrap();
+        let targets = [target, SocketAddr::from((Ipv6Addr::LOCALHOST, 0))];
+        let lookup = tokio::spawn(async move {
+            resolve_via("peer.local", Duration::from_secs(2), &targets).await
+        });
+        let mut buf = [0u8; 512];
+        let mut types = Vec::new();
+        for _ in 0..2 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[4..6], &[0, 1]);
+            assert_eq!(&buf[n - 2..n], &[0, 1]);
+            types.push(u16::from_be_bytes([buf[n - 4], buf[n - 3]]));
+        }
+        lookup.abort();
+        types.sort_unstable();
+        assert_eq!(types, [1, 28]);
+    }
+
+    #[tokio::test]
+    async fn silent_first_target_does_not_block_other_ice_answers() {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+        let targets = [
+            silent.local_addr().unwrap(),
+            responder("peer.local", ip).await,
+        ];
+        assert_eq!(
+            resolve_via("peer.local", Duration::from_millis(200), &targets).await,
             Some(ip)
         );
     }
