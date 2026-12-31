@@ -108,6 +108,19 @@ impl MediaStore {
             self.bucket_head = self.bucket_head.max(index);
             self.packets.entry(sn).or_insert(raw);
         }
+        self.prune();
+    }
+
+    fn observe_rtx(&mut self, seq: u16) {
+        let Some(sn) = self.extend(seq) else { return };
+        self.head = Some(self.head.map_or(sn, |head| head.max(sn)));
+        if let Some(index) = self.ordinal(sn) {
+            self.bucket_head = self.bucket_head.max(index);
+        }
+        self.prune();
+    }
+
+    fn prune(&mut self) {
         // Only inserted packets advance the bucket. A gap followed by padding
         // can leave the publisher head ahead of the last occupied slot.
         let capacity = self.capacity.max(INITIAL_MEDIA_PACKETS) as u64;
@@ -182,6 +195,11 @@ impl FecFlow {
     /// repair window that was retained earlier, and the counter deltas of exactly this feed are
     /// accumulated for `rtpStats.UpdateFEC` and `prometheus.RecordFECUpstream`.
     pub(crate) fn ingest(&mut self, input: &FecInput, totals: &mut FecStats) -> Vec<Vec<u8>> {
+        if let FecInput::Rtx { seq, .. } = input {
+            // Go stores the rewritten RTP but excludes it from DecodeFEC and lookup.
+            self.media.observe_rtx(*seq);
+            return Vec::new();
+        }
         if let FecInput::Reset { .. } = input {
             // Go drops the decoder and runs creation again, which keeps the negotiated payload
             // type and mutable ids but discards every retained repair packet.
@@ -378,6 +396,20 @@ mod tests {
             store.insert(400, media_packet(400, b"expired"));
             assert!(store.lookup(400, &mut dst).is_none());
             assert!(store.lookup(402, &mut dst).is_some());
+        }
+    }
+
+    #[test]
+    fn rtx_moves_the_bucket_without_supplying_xor_input() {
+        let mut f = flow();
+        let mut totals = FecStats::default();
+        f.media.insert(100, media_packet(100, b"first"));
+        for seq in [399, 400] {
+            let input = FecInput::Rtx { ssrc: 99u32.into(), seq };
+            assert!(f.ingest(&input, &mut totals).is_empty());
+            let mut dst = [0; 1500];
+            assert_eq!(f.media.lookup(100, &mut dst).is_some(), seq == 399);
+            assert!(f.media.lookup(seq, &mut dst).is_none());
         }
     }
 

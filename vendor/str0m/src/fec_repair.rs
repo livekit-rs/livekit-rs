@@ -66,6 +66,13 @@ pub enum FecInput {
         /// Plaintext bytes of the media packet, including padding.
         wire: Vec<u8>,
     },
+    /// A retransmission occupies a bucket slot without supplying XOR bytes.
+    Rtx {
+        /// Protected media stream.
+        ssrc: Ssrc,
+        /// Original sequence number, not the outer RTX counter.
+        seq: u16,
+    },
     /// The protected source restarted, so repair packets retained against the previous
     /// sequence space must be dropped (`recreateFECDecoderLocked`,
     /// `pkg/sfu/buffer/buffer_base.go:1077-1085`).
@@ -81,15 +88,16 @@ impl FecInput {
         match self {
             FecInput::Repair { ssrc, .. }
             | FecInput::Media { ssrc, .. }
+            | FecInput::Rtx { ssrc, .. }
             | FecInput::Reset { ssrc } => *ssrc,
         }
     }
 
-    /// The authenticated plaintext for a `Repair`/`Media` input. A `Reset` carries no packet.
+    /// The authenticated plaintext for a `Repair`/`Media` input. A `Reset` or `Rtx` carries no packet.
     pub fn wire(&self) -> &[u8] {
         match self {
             FecInput::Repair { wire, .. } | FecInput::Media { wire, .. } => wire,
-            FecInput::Reset { .. } => &[],
+            FecInput::Rtx { .. } | FecInput::Reset { .. } => &[],
         }
     }
 }
@@ -171,6 +179,10 @@ impl FecIngress {
 
     pub fn push(&mut self, input: FecInput) {
         self.inputs.push_back((input, None));
+    }
+
+    pub(crate) fn push_rtx(&mut self, ssrc: Ssrc, seq: u16, capacity: usize) {
+        self.inputs.push_back((FecInput::Rtx { ssrc, seq }, Some(capacity)));
     }
 
     pub(crate) fn push_media(&mut self, ssrc: Ssrc, wire: Vec<u8>, capacity: usize) {

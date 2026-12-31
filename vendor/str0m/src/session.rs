@@ -1942,6 +1942,12 @@ impl Session {
             return;
         }
 
+        if is_repair && receipt.is_new_packet && self.fec.protects(header.ssrc)
+            && self.fec.accepts_mid(Some(mid))
+        {
+            self.fec.push_rtx(header.ssrc, header.sequence_number, stream.video_source_capacity());
+        }
+
         // For RED (frame mode) `data` is now just the unwrapped primary; count the full RED wire
         // payload instead so receive accounting matches the sender's byte count.
         let rx_bytes = if is_red && !self.rtp_mode {
@@ -4881,6 +4887,10 @@ mod tests {
                 assert_eq!(*packet.packet.seq_no, 17);
             }
         }
+        let inputs = session.fec.take();
+        assert_eq!(inputs.iter().filter(|input| matches!(input,
+            crate::FecInput::Rtx { ssrc, seq: 17 } if **ssrc == 101
+        )).count(), 1);
         // RTX delivered OSN 17 first. The FEC decoder can still reconstruct
         // it because retransmissions cannot serve as protected media.
         let before = session.streams.take_receive_traffic().pop().unwrap();
