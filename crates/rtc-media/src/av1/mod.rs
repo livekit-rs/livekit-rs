@@ -77,6 +77,7 @@ impl Admission {
         &mut self,
         codec: str0m::format::Codec,
         raw: &[u8],
+        payload: &[u8],
         sequence: u16,
         clock: Option<std::time::Instant>,
     ) -> Option<u64> {
@@ -118,7 +119,11 @@ impl Admission {
         if restarted && attached.is_none() {
             self.request_keyframe = true;
         }
-        let supported = i32::from(temporal) <= crate::layers::MAX_TEMPORAL
+        // BufferBase parses DD before validating VP8. Keep the descriptor
+        // state pending when str0m will discard the malformed media packet.
+        let valid_media = codec != str0m::format::Codec::Vp8
+            || str0m::rtp::Vp8Descriptor::parse(payload).is_ok();
+        let supported = valid_media && i32::from(temporal) <= crate::layers::MAX_TEMPORAL
             && (codec == str0m::format::Codec::Vp8
                 || i32::from(spatial) <= crate::layers::MAX_SPATIAL);
         if let Some(next) = attached {
@@ -166,7 +171,8 @@ impl str0m::rtp::VideoAdmission for Admission {
         use str0m::format::Codec;
         if !self.disabled {
             if let Some(raw) = header.ext_vals.user_values.get::<RawDescriptor>() {
-                let Some(extended) = self.descriptor(codec, &raw.0, header.sequence_number, clock)
+                let Some(extended) =
+                    self.descriptor(codec, &raw.0, payload, header.sequence_number, clock)
                 else {
                     return false;
                 };
@@ -1954,4 +1960,34 @@ fn dd_rate_restart_keeps_valid_limits_from_filtered_packets() {
     key[2] = 3;
     assert_eq!(receive(3, 31, &key), Some(Some((0, 0))));
     assert_eq!(receive(4, 32, &[0xc3, 0, 4]), Some(None));
+}
+
+#[test]
+fn vp8_dd_truncated_media_preserves_structure_for_next_delta() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let mut admission = Admission::default();
+    let mut receiver = PacketReceiver::default();
+    let mut rates = RateParser::default();
+    let now = std::time::Instant::now();
+    let mut receive = |sequence: u16, raw: &[u8], payload: &[u8]| {
+        let mut header = str0m::rtp::RtpHeader {
+            sequence_number: sequence,
+            ..Default::default()
+        };
+        header.ext_vals.user_values.set(RawDescriptor(raw.into()));
+        if !admission.admit(Codec::Vp8, &mut header, payload, Some(now))
+            || str0m::rtp::Vp8Descriptor::parse(payload).is_err()
+        {
+            return None;
+        }
+        let parsed = receiver.parse(&header.ext_vals, sequence.into(), now, true)?;
+        let sample = rates.parse(&header.ext_vals, sequence.into())?;
+        Some((parsed.keyframe, parsed.active, sample.temporal, sample.maximum))
+    };
+    let key = [0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0];
+    assert_eq!(receive(1, &key, &[0x10]), None);
+    assert_eq!(
+        receive(2, &[0xc3, 0, 2], &[0x10, 1]),
+        Some((1, 1, 3, Some((0, 4))))
+    );
 }
