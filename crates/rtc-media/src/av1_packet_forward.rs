@@ -423,10 +423,18 @@ impl MediaEngine {
                 // The sender-side FlexFEC encoder needs the frame flag of each packet it protects;
                 // the stream borrow owns the transport until the writes are done, so the frame is
                 // recorded here and handed over below (`pkg/sfu/downtrack.go:1140`).
-                let mut fec_frame: Option<(u32, bool)> = None;
+                let mut forwarded_media = false;
                 match (slot, selection) {
                     (PacketSlot::Media(sequence), Some(selection)) => {
+                        let keyframe = match codec {
+                            Codec::Vp9 => crate::dd_fallback::vp9_key(&packet.payload),
+                            Codec::Av1 => crate::dd_fallback::av1_key(&packet.payload),
+                            _ => false,
+                        };
                         let mut exts = packet.header.ext_vals.clone();
+                        if keyframe {
+                            exts.user_values.set(str0m::FecKeyFrame);
+                        }
                         if d.spec.strip_packet_trailer {
                             exts.user_values.set(crate::packet_trailer::layer_filter(parsed.last_packet()));
                         }
@@ -476,12 +484,7 @@ impl MediaEngine {
                             .csrc(&packet.header.csrc[..packet.header.csrc_count])
                             .nackable(nackable),
                         );
-                        let keyframe = match codec {
-                            Codec::Vp9 => crate::dd_fallback::vp9_key(&packet.payload),
-                            Codec::Av1 => crate::dd_fallback::av1_key(&packet.payload),
-                            _ => false,
-                        };
-                        fec_frame = Some((rtp_time.numer() as u32, keyframe));
+                        forwarded_media = true;
                         if keyframe {
                             // Go DownTrack.WriteRTP: a forwarded keyframe packet ends
                             // the FlagStopRTXOnPLI throttle.
@@ -531,8 +534,8 @@ impl MediaEngine {
                     }
                     _ => {}
                 }
-                if let Some((timestamp, keyframe)) = fec_frame {
-                    t.note_fec_frame(mid, timestamp, keyframe, d.current);
+                if forwarded_media {
+                    t.note_fec_layer(mid, d.current);
                 }
                 if !dirty.contains(&target) {
                     dirty.push(target);

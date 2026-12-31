@@ -2738,6 +2738,7 @@ impl Session {
         {
             self.fec_egress.push_media(
                 crate::fec_egress::FecSendSample {
+                    key_frame: header.ext_vals.user_values.get::<crate::FecKeyFrame>().is_some(),
                     ssrc: header.ssrc,
                     seq: header.sequence_number,
                     wire: buf[..plain_size].to_vec(),

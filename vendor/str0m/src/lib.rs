@@ -727,7 +727,7 @@ use crate::crypto::dtls::DtlsOutput;
 use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};
 use crate::dtls::is_would_block;
 use dtls::Dtls;
-pub use fec_egress::{FecRepairSent, FecSendPair, FecSendSample, ReceiverReportCounters};
+pub use fec_egress::{FecKeyFrame, FecRepairSent, FecSendPair, FecSendSample, ReceiverReportCounters};
 pub use fec_repair::{FecInput, FecPair};
 pub use media_telemetry::MediaTraffic;
 pub use receive_traffic::ReceiveTraffic;

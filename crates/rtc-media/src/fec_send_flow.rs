@@ -14,7 +14,6 @@
 //!
 //! [`crate::flexfec_tx`] deliberately stays free of str0m types, so the wiring lives here.
 
-use std::collections::{HashMap, VecDeque};
 
 use str0m::FecSendSample;
 
@@ -23,12 +22,6 @@ use crate::flexfec_tx::{
     EncoderState, FecEncoder, LossAggregator, NetworkStats, OverheadEstimate, Protection,
     ProtectionMode, RtpHeader,
 };
-
-/// How many packet timestamps a flow remembers for the key-frame flag of a frame. Go reads
-/// `IsKeyFrame` off the packet it forwards (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
-/// numbers inside the send stream, so the correlation here is by RTP timestamp, which every packet
-/// of one frame shares.
-const MAX_TRACKED_FRAME_TIMESTAMPS: usize = 512;
 
 /// What a negotiated pair says about the stream it protects, resolved from the sections this
 /// server sent and the peer answered.
@@ -89,9 +82,6 @@ pub(crate) struct FecSendFlow {
     loss: LossAggregator,
     /// Go: `d.fecProtection` — kept even while no encoder exists, so a repeated setting is a no-op.
     protection: Protection,
-    /// `timestamp -> IsKeyFrame` of the frames this flow forwarded.
-    key_frames: HashMap<u32, bool>,
-    key_order: VecDeque<u32>,
     /// Whether the overhead a listener was last told about differs from the current estimate by
     /// enough to re-run allocation (`downtrack_fec.go:112-118`).
     notified: OverheadEstimate,
@@ -134,11 +124,14 @@ impl FecSendFlow {
             encoder,
             loss,
             protection,
-            key_frames: HashMap::new(),
-            key_order: VecDeque::new(),
             notified,
             alloc_due: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encoding_key_frame(&self) -> bool {
+        self.encoder.frame().1
     }
 
     pub(crate) fn cfg(&self) -> &FecSendCfg {
@@ -158,32 +151,8 @@ impl FecSendFlow {
         }
         self.protection = protection;
         self.encoder.set_protection(protection);
-        if !self.enabled() {
-            self.key_frames.clear();
-            self.key_order.clear();
-        }
         self.notified = self.encoder.overhead();
         true
-    }
-
-    /// Remember that the frame with `timestamp` is a key frame, as the forwarding pass knows it.
-    pub(crate) fn note_frame(&mut self, timestamp: u32, key: bool) {
-        if !self.enabled() {
-            return;
-        }
-        // Match Go Encoder.encode's frameKey latch even if several
-        // fragments are queued before the pacer reads their timestamp.
-        if let Some(known) = self.key_frames.get_mut(&timestamp) {
-            *known |= key;
-            return;
-        }
-        self.key_frames.insert(timestamp, key);
-        self.key_order.push_back(timestamp);
-        if self.key_order.len() > MAX_TRACKED_FRAME_TIMESTAMPS {
-            if let Some(oldest) = self.key_order.pop_front() {
-                self.key_frames.remove(&oldest);
-            }
-        }
     }
 
     /// Whether outbound media of this flow has to be protected at all. Go hands the pacer the
@@ -213,27 +182,7 @@ impl FecSendFlow {
             let Some((wire, timing)) = cleared_media(sample, &self.cfg) else {
                 continue;
             };
-            let timestamp = u32::from_be_bytes([
-                wire.get(4).copied().unwrap_or(0),
-                wire.get(5).copied().unwrap_or(0),
-                wire.get(6).copied().unwrap_or(0),
-                wire.get(7).copied().unwrap_or(0),
-            ]);
-            // Go carries the key flag on the packet. Retire our timestamp
-            // correlation on the marker so a later frame cannot inherit it.
-            let key = if wire[1] & 0x80 != 0 {
-                let key = self.key_frames.remove(&timestamp);
-                if key.is_some()
-                    && let Some(index) = self.key_order.iter().position(|&ts| ts == timestamp)
-                {
-                    self.key_order.remove(index);
-                }
-                key
-            } else {
-                self.key_frames.get(&timestamp).copied()
-            }
-            .unwrap_or(false);
-            for repair in self.encoder.encode_at(now_ns, &wire, key) {
+            for repair in self.encoder.encode_at(now_ns, &wire, sample.key_frame) {
                 let stamped = reserve_extensions(&repair.wire, &timing);
                 out.push(stamped);
             }
@@ -510,6 +459,7 @@ mod tests {
         ];
         wire.extend_from_slice(payload);
         FecSendSample {
+            key_frame: true,
             ssrc: 1001u32.into(),
             seq,
             wire,
@@ -563,28 +513,27 @@ mod tests {
     fn disabled_frames_do_not_mark_reused_timestamps_as_keyframes() {
         let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
-        flow.note_frame(1000, true);
         flow.set_protection(Protection::default());
-        flow.note_frame(4000, true);
+        assert!(flow.encode(&[media(1, 1000, true, &[1; 400])], 0).is_empty());
         fixed(&mut flow);
         for (seq, timestamp) in [(1, 1000), (2, 4000)] {
-            flow.note_frame(timestamp, false);
-            let _ = flow.encode(&[media(seq, timestamp, true, &[1; 400])], 0);
+            let mut packet = media(seq, timestamp, seq != 1, &[1; 400]);
+            packet.key_frame = false;
+            let _ = flow.encode(&[packet], 0);
             assert_eq!(flow.encoder.frame(), (timestamp, false));
         }
     }
 
     #[test]
-    fn completed_key_frame_does_not_mark_a_later_packet_with_reused_timestamp() {
+    fn missing_marker_does_not_mark_a_later_packet_with_reused_timestamp() {
         let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
         for (seq, timestamp, key) in [(1, 1000, true), (2, 4000, false), (3, 1000, false)] {
-            flow.note_frame(timestamp, key);
-            let _ = flow.encode(&[media(seq, timestamp, true, &[1; 400])], 0);
+            let mut packet = media(seq, timestamp, seq != 1, &[1; 400]);
+            packet.key_frame = key;
+            let _ = flow.encode(&[packet], 0);
             assert_eq!(flow.encoder.frame(), (timestamp, key));
         }
-        assert!(flow.key_order.is_empty());
-        assert!(flow.key_frames.is_empty());
     }
 
     #[test]
@@ -593,13 +542,13 @@ mod tests {
         fixed(&mut flow);
         // Packet forwarding can queue the continuation before the pacer
         // drains the start packet. Only the start identifies the keyframe.
-        flow.note_frame(1000, true);
-        flow.note_frame(1000, false);
-        flow.note_frame(4000, false);
-        let frame = [media(1, 1000, false, &[1; 400]), media(2, 1000, true, &[2; 400])];
+        let mut frame = [media(1, 1000, false, &[1; 400]), media(2, 1000, true, &[2; 400])];
+        frame[1].key_frame = false;
         let _ = flow.encode(&frame, 0);
         assert_eq!(flow.encoder.frame(), (1000, true));
-        let _ = flow.encode(&[media(3, 4000, true, &[3; 400])], 33_000_000);
+        let mut delta = media(3, 4000, true, &[3; 400]);
+        delta.key_frame = false;
+        let _ = flow.encode(&[delta], 33_000_000);
         assert_eq!(flow.encoder.frame(), (4000, false));
     }
 
@@ -633,7 +582,6 @@ mod tests {
             }
             let mut flow = FecSendFlow::new(cfg, None, LossAggregator::default(), Protection::default(), 0, 0);
             fixed(&mut flow);
-            flow.note_frame(1000, true);
             let repairs = flow.encode(&[packet], 0);
             let header = RtpHeader::unmarshal(&repairs[0]).unwrap();
             assert_eq!(header.extensions.iter().any(|e| e.0 == 4), ast, "{mode:?}");
@@ -654,7 +602,6 @@ mod tests {
         fixed(&mut flow);
         for (index, estimated) in [true, false, true].into_iter().enumerate() {
             let ts = 1000 + index as u32 * 3000;
-            flow.note_frame(ts, true);
             let mut packet = media(index as u16 + 1, ts, true, &[1; 400]);
             if !estimated {
                 // Remove the two timing entries, retaining an unrelated extension.
@@ -674,7 +621,6 @@ mod tests {
         let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
         let seed = flow.state();
-        flow.note_frame(1000, true);
         let drive = [
             media(1, 1000, false, &[1u8; 400]),
             media(2, 1000, false, &[2u8; 400]),
@@ -761,12 +707,10 @@ mod tests {
                 drive.push(media(seq, ts, idx + 1 == count, &[seq as u8; 400]));
                 seq += 1;
             }
-            flow.note_frame(ts, true);
             let repairs = flow.protect(&drive, 0, &mut FecSendStats::default());
             assert_eq!(repairs.len(), want, "a {count} packet group at factor 89");
             ts += 3000;
         }
-        flow.note_frame(ts, true);
         assert!(
             flow.protect(
                 &[media(seq, ts, false, &[1u8; 400])],
@@ -778,7 +722,6 @@ mod tests {
         );
         seq += 1;
         let closed = ts + 3000;
-        flow.note_frame(closed, true);
         let next: Vec<FecSendSample> = (0..4u16)
             .map(|idx| media(seq + idx, closed, idx == 3, &[2u8; 400]))
             .collect();
@@ -825,7 +768,6 @@ mod tests {
         let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);
         let seed = flow.state();
-        flow.note_frame(1000, true);
         let mut other = media(1, 1000, true, b"abc");
         other.ssrc = 2002u32.into();
         assert!(
@@ -881,7 +823,6 @@ mod tests {
         fixed(&mut flow);
         let seed = flow.state();
         assert_eq!(seed.ssrc, 5000);
-        flow.note_frame(1000, true);
         let repairs = flow.protect(
             &[media(1, 1000, true, &[1u8; 400])],
             0,
@@ -953,7 +894,6 @@ mod tests {
                 let now_ns = (second + 1) * 1_000_000_000;
                 for frame in 0..8u32 {
                     let ts = (second as u32 * 8 + frame + 1) * 3750;
-                    flow.note_frame(ts, true);
                     for packet in 0..3 {
                         flow.protect(
                             &[media(seq, ts, packet == 2, &[seq as u8; 400])],

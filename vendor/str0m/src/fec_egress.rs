@@ -56,10 +56,11 @@ pub struct FecSendPair {
 /// condition in `pkg/sfu/pacer/base.go:92`.
 #[derive(Debug, Clone)]
 pub struct FecSendSample {
+    /// Key-frame hint carried locally with the outgoing packet.
+    pub key_frame: bool,
     /// The protected media SSRC.
     pub ssrc: Ssrc,
-    /// The RTP sequence number of the packet, which is how the engine correlates the sample with
-    /// the frame it wrote.
+    /// RTP sequence number assigned by the sender.
     pub seq: u16,
     /// Cleartext bytes of the media packet.
     pub wire: Vec<u8>,
@@ -349,6 +350,10 @@ pub(crate) fn set_extension_value(wire: &mut [u8], id: u8, value: &[u8]) -> bool
     false
 }
 
+/// Local key-frame metadata for the repair encoder. Never serialized on RTP.
+#[derive(Debug, Clone, Copy)]
+pub struct FecKeyFrame;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +373,7 @@ mod tests {
 
     fn sample(ssrc: u32, seq: u16) -> FecSendSample {
         FecSendSample {
+            key_frame: false,
             ssrc: Ssrc::from(ssrc),
             seq,
             wire: vec![

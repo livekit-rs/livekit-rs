@@ -588,13 +588,16 @@ impl MediaEngine {
             // The sender-side FlexFEC encoder needs the frame flag of each packet it protects; the
             // stream borrow owns the transport until the writes are done, so it is recorded here and
             // handed over below (`pkg/sfu/downtrack.go:1140`).
-            let mut fec_frame: Option<u32> = None;
+            let mut forwarded_media = false;
             match slot {
                 PacketSlot::Media(sequence) if !blank => {
                     let Some(output_temporal) = selected else {
                         continue;
                     };
                     let mut extensions = packet.header.ext_vals.clone();
+                    if key {
+                        extensions.user_values.set(str0m::FecKeyFrame);
+                    }
                     if down.spec.strip_packet_trailer {
                         let filter = match parsed.as_ref() {
                             Some(dd) => crate::packet_trailer::layer_filter(dd.last_packet()),
@@ -672,7 +675,7 @@ impl MediaEngine {
                     stream.set_rtx_max_spatial(down.rtx_max_spatial());
                     changed |= previous != (down.current, down.forwarded_temporal_cap());
                     admissions.accepted(spatial, temporal, spatial);
-                    fec_frame = Some(time.numer() as u32);
+                    forwarded_media = true;
                     down.first_payload(now, &mut self.events);
                     if resumed {
                         down.notify_stream_state(StreamState::Active, &mut self.events);
@@ -687,8 +690,8 @@ impl MediaEngine {
                     ).marker(packet.header.marker))
                 }
             }
-            if let Some(timestamp) = fec_frame {
-                transport.note_fec_frame(mid, timestamp, key, down.current);
+            if forwarded_media {
+                transport.note_fec_layer(mid, down.current);
             }
             if !self.dirty.contains(&target) {
                 self.dirty.push(target);

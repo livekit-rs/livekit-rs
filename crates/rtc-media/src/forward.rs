@@ -1569,6 +1569,9 @@ impl MediaEngine {
                 }
                 let rtp_time = d.out_time(data.time, data.network_time);
                 let mut w = writer;
+                if keyframe {
+                    w = w.user_extension_value(str0m::FecKeyFrame);
+                }
                 if d.spec.strip_packet_trailer {
                     w = w.user_extension_value(crate::packet_trailer::filter(data.params.spec().codec));
                 }
@@ -1702,7 +1705,7 @@ impl MediaEngine {
                     // the forwarding layer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence
                     // numbers inside its send stream, so the identity travels by RTP timestamp.
                     let sent_layer = vp9_output.map_or(d.current, |(mask, _)| mask.ilog2() as i32);
-                    t.note_fec_frame(mid, rtp_time.numer() as u32, keyframe, sent_layer);
+                    t.note_fec_layer(mid, sent_layer);
                     let reference = if svc.is_some() {
                         vp9_output.map(|(mask, _)| mask.trailing_zeros() as i32)
                     } else if up.svc {

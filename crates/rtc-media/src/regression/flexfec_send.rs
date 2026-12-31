@@ -603,6 +603,9 @@ fn loopback(protect: bool) -> Loopback {
         out.mutable.sort_unstable();
         out.mutable.dedup();
         let overhead = flow.overhead();
+        if !out.repairs.is_empty() {
+            assert!(flow.encoding_key_frame(), "VP8 key flag must reach the pacer");
+        }
         out.overhead_percent = overhead.layer_percent.max(overhead.configured_percent);
         out.pair_declared = engine.transports[&sub_tid]
             .rtc
@@ -727,7 +730,7 @@ fn loopback(protect: bool) -> Loopback {
             assert_eq!(t.fec_overhead_percents(sub_mid), [0; 3]);
             assert!(!t.set_fec_protection(sub_mid, Default::default()));
             let layer = t.fec_send[&decl.media].overhead().layer;
-            t.note_fec_frame(sub_mid, 1234, true, 2);
+            t.note_fec_layer(sub_mid, 2);
             assert_eq!(t.fec_send[&decl.media].overhead().layer, layer);
             assert_eq!(t.bind_fec_send(sub_mid, mode, protection, 0), None);
             assert!(!t.fec_send.contains_key(&decl.media));
@@ -1676,7 +1679,6 @@ fn flow_rows() -> Vec<(
             0,
             0,
         );
-        flow.note_frame(MEDIA_TS, true);
         let mut media = Vec::new();
         let mut repairs = Vec::new();
         for i in 0..packets {
@@ -1694,6 +1696,7 @@ fn flow_rows() -> Vec<(
             );
             media.push(wire.clone());
             let sample = str0m::FecSendSample {
+                key_frame: i == 0,
                 ssrc: cfg.media.into(),
                 seq,
                 wire,

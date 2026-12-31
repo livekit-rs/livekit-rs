@@ -680,10 +680,13 @@ impl MediaEngine {
                 // The sender-side FlexFEC encoder needs the frame flag of each packet it protects;
                 // the stream borrow owns the transport until the writes are done, so the timestamp is
                 // recorded here and handed over below (`pkg/sfu/downtrack.go:1140`).
-                let mut fec_frame: Option<u32> = None;
+                let mut forwarded_media = false;
                 match slot {
                     crate::av1::PacketSlot::Media(sequence) if selected => {
                         let mut extensions = packet.header.ext_vals.clone();
+                        if info.key {
+                            extensions.user_values.set(str0m::FecKeyFrame);
+                        }
                         if d.spec.strip_packet_trailer {
                             extensions.user_values.set(crate::packet_trailer::filter(codec));
                         }
@@ -759,7 +762,7 @@ impl MediaEngine {
                         let layer = dd_layer.unwrap_or((info.spatial, info.temporal));
                         d.observe_reference_layer(layer.0);
                         admissions.accepted(layer.0, layer.1, layer.0);
-                        fec_frame = Some(time.numer() as u32);
+                        forwarded_media = true;
                         d.first_payload(now, events);
                         if starting {
                             d.notify_stream_state(StreamState::Active, events);
@@ -775,8 +778,8 @@ impl MediaEngine {
                     }
                     _ => {}
                 }
-                if let Some(timestamp) = fec_frame {
-                    t.note_fec_frame(mid, timestamp, info.key, d.current);
+                if forwarded_media {
+                    t.note_fec_layer(mid, d.current);
                 }
                 if !dirty.contains(&target) {
                     dirty.push(target);

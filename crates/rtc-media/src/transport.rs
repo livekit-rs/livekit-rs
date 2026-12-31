@@ -997,19 +997,8 @@ impl Transport {
         true
     }
 
-    /// Tell a flow that a packet of the frame at this timestamp left, whether the frame is a key
-    /// frame, and which spatial layer the munger now forwards. Go reads `IsKeyFrame` off the packet
-    /// handed to the pacer (`pkg/sfu/downtrack.go:1140`); str0m assigns the sequence numbers inside
-    /// its send stream, so the write site reports the frame identity instead and the flow matches it
-    /// back by timestamp. A layer that moved on the packet path re-attributes the overhead
-    /// (`downtrack.go:1252-1254`).
-    pub(crate) fn note_fec_frame(
-        &mut self,
-        mid: Mid,
-        timestamp: u32,
-        key_frame: bool,
-        spatial: i32,
-    ) {
+    /// Attribute repair overhead to the spatial layer actually forwarded.
+    pub(crate) fn note_fec_layer(&mut self, mid: Mid, spatial: i32) {
         if self.fec_send.is_empty() {
             return;
         }
@@ -1017,7 +1006,6 @@ impl Transport {
             return;
         };
         if let Some(flow) = self.fec_send.get_mut(&media) {
-            flow.note_frame(timestamp, key_frame);
             flow.set_measurement_layer(spatial);
             if flow.take_alloc_due() {
                 self.fec_alloc_due.insert(media);
