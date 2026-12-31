@@ -1614,16 +1614,22 @@ impl DownTrack {
         };
         let base = translate(&mut ids.base, header.tl0_pic_idx(), 0xff);
         let key = translate(&mut ids.key, header.key_idx(), 0x1f);
-        if !has_picture
-            && header.tl0_pic_idx().is_none()
-            && header.key_idx().is_none()
-            && (!temporal || (payload[2] & 0x1f == 0
-                && descriptor_tid.is_none_or(|tid| tid == payload[2] >> 6)))
+        // VP8.MarshalTo rebuilds X and the extension octet from I/L/T/K.
+        // Keep the input offset at two even when the empty extension vanishes.
+        if payload[0] & 0x80 == 0
+            || (payload[1] == 0x20
+                && payload[2] & 0x1f == 0
+                && descriptor_tid.is_none_or(|tid| tid == payload[2] >> 6))
         {
             return Some(payload.clone());
         }
         let mut output = Vec::with_capacity(payload.len() + 1);
-        output.extend_from_slice(&payload[..2]);
+        let fields = payload[1] & 0xf0;
+        if fields == 0 {
+            output.push(payload[0] & !0x80);
+        } else {
+            output.extend_from_slice(&[payload[0], fields]);
+        }
         let mut pos = 2;
         if has_picture {
             if picture > 127 {
@@ -2492,6 +2498,25 @@ mod tests {
         }
         // The old hole at 11 must not admit a late fragment of picture 139.
         assert!(send(&mut d, 11, false, true).is_none());
+    }
+
+    #[test]
+    fn vp8_dd_rebuilds_extension_flags_and_preserves_media_across_switch() {
+        let mut down = video(Instant::now());
+        let send = |d: &mut DownTrack, raw: &[u8]| {
+            let payload = std::sync::Arc::<[u8]>::from(raw);
+            let header = str0m::rtp::Vp8Descriptor::parse(&payload).unwrap();
+            d.vp8_dd_payload(&payload, &header, None, true, false, false).unwrap()
+        };
+        down.start_vp8_dd(1);
+        assert_eq!(&*send(&mut down, &[0x90, 0x80, 127, 0x55]), &[0x90, 0x80, 127, 0x55]);
+        down.start_vp8_dd(2);
+        assert_eq!(&*send(&mut down, &[0x90, 0x8f, 42, 0x55]), &[0x90, 0x80, 0x80, 0x80, 0x55]);
+        assert_eq!(&*send(&mut down, &[0x90, 0x2f, 0x20, 0x55]), &[0x90, 0x20, 0x20, 0x55]);
+        for flags in [0, 0x0f] {
+            assert_eq!(&*send(&mut down, &[0x90, flags, 0x55]), &[0x10, 0x55]);
+        }
+        assert_eq!(&*send(&mut down, &[0x10, 0x55]), &[0x10, 0x55]);
     }
 
     #[test]
