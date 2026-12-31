@@ -2061,3 +2061,44 @@ fn dd_integrity_distinguishes_filtered_fragments_from_network_loss() {
         assert_eq!(receive(end, &[0x43, 0, 1], &[0x10, 1]), Some(!lost));
     }
 }
+
+#[test]
+fn dd_mask_orders_filtered_updates_across_padding_and_reordering() {
+    use str0m::{format::Codec, rtp::VideoAdmission};
+    let now = std::time::Instant::now();
+    for base in [100u64, 65534] {
+        for order in [[0, 1, 2, 3, 4], [0, 2, 3, 1, 4]] {
+            let mut admission = Admission::default();
+            let mut receiver = PacketReceiver::default();
+            let mut source = crate::dd_fallback::Source::default();
+            let mut masks = Vec::new();
+            for (step, i) in order.into_iter().enumerate() {
+                let sn = base + u64::from(i);
+                let late = step == 3 && i == 1;
+                let Some(normalized) = source.normalize_sequence(1, sn, i == 2, late) else {
+                    continue;
+                };
+                let mut header = str0m::rtp::RtpHeader {
+                    sequence_number: sn as u16,
+                    ..Default::default()
+                };
+                // The filtered packet disables the target. A delta with no
+                // mask carries that update across padding in either direction.
+                let (raw, payload): (&[u8], &[u8]) = match i {
+                    0 => (&[0xc3, 0, 1, 0x80, 0, 0x55, 0xff, 0xf0, 0], &[0x10, 1]),
+                    4 => (&[0xc3, 0, 5, 68], &[0x10, 1]),
+                    _ if step < 3 => (&[0xc3, 0, i + 1, 64], &[0x10]),
+                    _ => (&[0xc3, 0, i + 1], &[0x10, 1]),
+                };
+                header.ext_vals.user_values.set(RawDescriptor(raw.into()));
+                if admission.admit(Codec::Vp8, &mut header, payload, Some(now)) {
+                    let parsed = receiver.parse_with_recovery(
+                        &header.ext_vals, normalized, Some((&source, sn)), now, true, &mut false,
+                    ).unwrap();
+                    masks.push(parsed.active);
+                }
+            }
+            assert_eq!(masks, [1, 0, 1], "base={base} order={order:?}");
+        }
+    }
+}

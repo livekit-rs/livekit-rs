@@ -120,12 +120,15 @@ impl Receiver {
             }
             self.frames = snapshot.frames;
         }
+        // Admission measures offsets in the source RTP sequence space.
+        // Compare masks there too. Padding removal preserves order, but
+        // changes distances between the filtered packet and its carrier.
+        let source_position = i128::from(source.map_or(sequence, |(_, sn)| sn));
         if let Some(history) = values.user_values.get::<super::FilteredHistory>() {
             // Rebase to the native RTP cycle before excluding padding. A
             // delayed fragment can be newer than the packet carrying it.
-            let raw = source.map_or(sequence, |(_, sn)| sn);
             for fragment in &history.fragments {
-                let position = i128::from(raw) + i128::from(fragment.sequence)
+                let position = source_position + i128::from(fragment.sequence)
                     - i128::from(history.anchor);
                 let Ok(sn) = u64::try_from(position) else { continue };
                 let sn = match source {
@@ -153,7 +156,7 @@ impl Receiver {
         if let Some(mask) = values.user_values.get::<super::PendingMask>() {
             // Reconstruct the rejected packet's position relative to this
             // packet, which may itself have arrived out of order.
-            let position = i128::from(sequence) + mask.offset;
+            let position = source_position + mask.offset;
             if self.active_sequence.is_none_or(|old| position > old) {
                 mask_changed = self.active != mask.active;
                 self.active = mask.active;
@@ -186,11 +189,11 @@ impl Receiver {
         let structure = self.structure.clone()?;
         let mut active_targets_updated = updated || pending.is_some() || (mask_changed && !restarted);
         if let Some(active) = dd.active
-            && self.active_sequence.is_none_or(|old| i128::from(sequence) > old)
+            && self.active_sequence.is_none_or(|old| source_position > old)
         {
             active_targets_updated |= self.active != active;
             self.active = active;
-            self.active_sequence = Some(i128::from(sequence));
+            self.active_sequence = Some(source_position);
         }
         Some(Parsed {
             descriptor: dd,
