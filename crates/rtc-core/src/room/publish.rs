@@ -285,7 +285,9 @@ impl Room {
             track: spec,
         });
 
-        self.retry_parked_media(sid, now);
+        if new_attempt {
+            self.retry_parked_media(sid, now);
+        }
     }
 
     // Go retries pending receivers after acknowledging both new tracks and
@@ -1121,6 +1123,7 @@ impl Room {
         });
         if let Some(next) = next {
             self.add_track_with_info(sid, next.request, now, Some((next.info, next.created_at)));
+            self.retry_parked_media(sid, now);
         }
     }
 
@@ -1411,6 +1414,9 @@ impl Room {
         for next in replacements {
             self.add_track_with_info(sid, next.request, now, Some((next.info, next.created_at)));
         }
+        // One close can free several codec and SDP aliases. Register every
+        // replacement before kind fallback can claim a sibling's receiver.
+        self.retry_parked_media(sid, now);
     }
 
     /// Publisher or admin mute. Returns the updated track, `None` when unknown.

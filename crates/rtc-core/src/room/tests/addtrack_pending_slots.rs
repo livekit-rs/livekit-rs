@@ -358,3 +358,58 @@ fn abandoned_replacements_expire_without_retiring_the_live_track() {
     room.unpublish_track(&sid, &active, false, TrackClose::Announce, later);
     assert!(accepted(&signals_to(&room.take_effects(), &sid)).is_empty());
 }
+
+#[test]
+fn closing_track_promotes_all_aliases_before_retrying_parked_receivers() {
+    let (mut room, sid, generation) = connected_publisher();
+    let now = Instant::now();
+    let transport = room.participants[&sid].primary;
+    let declare_codec = |room: &mut Room, cid: &str, codec: &str| {
+        let mut req = add_track(cid, TrackKind::Video, TrackSource::Camera);
+        req.simulcast_codecs = vec![SimulcastCodecRequest {
+            codec: "vp8".into(),
+            cid: codec.into(),
+            layers: vec![],
+            layer_mode: Default::default(),
+        }];
+        room.handle_request(&sid, generation, SessionRequest::AddTrack(req), now);
+    };
+    let media = |mid: &str, cid: &str| RemoteMedia {
+        receiver_ssrc: None,
+        registration: crate::media_api::PublicationRegistration::Pending,
+        participant: sid.clone(),
+        transport,
+        mid: mid.into(),
+        kind: TrackKind::Video,
+        msid_track_id: cid.into(),
+        rids: vec![],
+        mime_type: "video/VP8".into(),
+    };
+    declare_codec(&mut room, "live", "codec");
+    room.media_arrives(media("1", "browser"), now);
+    let old = room.participants[&sid].info.tracks[0].sid.clone();
+    declare_codec(&mut room, "codec", "new-a");
+    declare_codec(&mut room, "browser", "new-b");
+    for (mid, cid) in [("2", "new-a"), ("3", "new-b")] {
+        room.remote_media_added(media(mid, cid), now);
+    }
+    assert_eq!(room.participants[&sid].parked_media.len(), 2);
+    room.take_effects();
+    let a = room.participants[&sid].queued["codec"][0].info.sid.clone();
+    let b = room.participants[&sid].queued["browser"][0].info.sid.clone();
+    room.unpublish_track(&sid, &old, false, TrackClose::Announce, now);
+    let mut announced = 0;
+    let mut bound = 0;
+    for effect in room.take_effects() {
+        match effect {
+            Effect::Media(MediaCommand::ExpectTrack { .. }) => announced += 1,
+            Effect::Media(MediaCommand::BindTrack { mid, track_sid, .. }) => {
+                assert_eq!(announced, 2);
+                assert_eq!(&track_sid, if mid == "2" { &a } else { &b });
+                bound += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(bound, 2);
+}
