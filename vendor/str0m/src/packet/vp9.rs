@@ -279,10 +279,9 @@ impl Vp9Packetizer {
             }
             self.initialized = true;
         }
-        self.forwarding_complete = Some(hint.complete);
-        if hint.temporal == 0 {
-            self.tl0picidx = self.tl0picidx.wrapping_add(1);
-        }
+        // A later spatial component can still fail reference translation.
+        // Only emitted base pictures may consume a TL0PICIDX.
+        let tl0picidx = self.tl0picidx.wrapping_add(u8::from(hint.temporal == 0));
         let mut result = Vec::new();
         let mut previous = 0usize;
         for (spatial, end) in hint.ends.into_iter().enumerate() {
@@ -388,7 +387,7 @@ impl Vp9Packetizer {
                         | u8::from(hint.dependent[spatial]),
                 );
                 if !flexible {
-                    packet.push(self.tl0picidx);
+                    packet.push(tl0picidx);
                 } else if predicted {
                     for (index, diff) in references[..ref_count].iter().enumerate() {
                         packet.push((diff << 1) | u8::from(index + 1 < ref_count));
@@ -401,10 +400,16 @@ impl Vp9Packetizer {
                 result.push(packet);
             }
         }
+        if result.is_empty() {
+            return Ok(result);
+        }
+        self.forwarding_complete = Some(hint.complete);
+        self.tl0picidx = tl0picidx;
+        // A key picture resets the reference chain even without an I field.
+        if hint.keyframe {
+            self.forwarding_history.clear();
+        }
         if hint.picture_bits > 0 {
-            if hint.keyframe {
-                self.forwarding_history.clear();
-            }
             self.forwarding_history
                 .push_back((hint.source_picture_id, self.picture_id));
             while self.forwarding_history.len() > 512 {
@@ -2073,6 +2078,32 @@ mod original_reference_translation_tests {
         );
         assert_eq!(p.picture_id, before);
     }
+    #[test]
+    fn vp9_missing_reference_does_not_advance_base_layer_or_marker() {
+        let mut p = Vp9Packetizer::default();
+        let mut base = hint(10, true, [0; 3]);
+        base.flexible = [false; 3];
+        let first = p.packetize_forwarding(1200, &[0x80, 1], base).unwrap();
+        let mut lost = hint(12, false, [1, 0, 0]);
+        lost.complete = false;
+        assert!(p.packetize_forwarding(1200, &[0x84, 2], lost).is_err());
+        let previous_marker = p.is_marker(&first[0], None, true);
+        base.source_picture_id = 13;
+        let recovered = p.packetize_forwarding(1200, &[0x80, 3], base).unwrap();
+        assert_eq!(recovered[0][4], first[0][4].wrapping_add(1));
+        assert!(previous_marker);
+    }
+
+    #[test]
+    fn vp9_key_without_picture_id_breaks_old_reference_chain() {
+        let mut p = Vp9Packetizer::default();
+        p.packetize_forwarding(1200, &[0x80, 1], hint(10, true, [0; 3])).unwrap();
+        let mut reset = hint(0, true, [0; 3]);
+        reset.picture_bits = 0;
+        p.packetize_forwarding(1200, &[0x80, 2], reset).unwrap();
+        assert!(p.packetize_forwarding(1200, &[0x84, 3], hint(12, false, [2, 0, 0])).is_err());
+    }
+
     #[test]
     fn each_new_reference_descriptor_clears_old_reference_tail() {
         let mut dep = Vp9Depacketizer::default();
