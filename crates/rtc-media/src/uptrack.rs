@@ -206,7 +206,7 @@ pub(crate) struct UpTrack {
     pub(crate) red_chain: crate::red_chain::RedChains,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct KeyframeSeeder {
     seen: bool,
     // Keep the receive stream address across stats resets. A missing RID
@@ -664,35 +664,33 @@ impl UpTrack {
             // An additional simulcast encoding does not replace its siblings.
             // Never carry a clock or DD parser into a newly occupied slot.
             if !new_receiver && !self.sdp_rids.is_empty() && self.rate_is_per_encoding(None) {
-                let counts = self.tracker_counts;
-                let seeders = self.seeders;
+                let from = std::array::from_fn(|slot| {
+                    previous.iter().position(|rid| {
+                        !rid.is_empty() && rid == &next[slot] && !next[..slot].contains(rid)
+                    })
+                });
                 let last_pli = self.stats.each_ref().map(|stat| stat.last_pli);
-                for slot in 0..3 {
-                    if previous[slot].is_empty() || previous[slot] != next[slot] {
-                        // Don't advertise a new RID before its first packet or
-                        // subtract the previous encoding's cumulative count.
-                        if self.layer_available(slot as i32, now) {
-                            self.layer_change_at.get_or_insert(now);
-                        }
-                        self.stats[slot] = Default::default();
-                        // A retained buffer keeps its counter and PLI timers,
-                        // but the new spatial tracker needs fresh packets.
-                        // Only the first occurrence of a RID owns the buffer.
-                        let old = previous.iter().position(|rid| {
-                            !rid.is_empty() && rid == &next[slot] && !next[..slot].contains(rid)
-                        });
-                        self.tracker_counts[slot] = old.and_then(|i| counts[i]);
-                        self.stats[slot].last_pli = old.and_then(|i| last_pli[i]);
-                        self.seeders[slot] = old.map(|i| seeders[i]).unwrap_or_default();
-                        self.trackers[slot].reset();
-                        if let Some(tracker) = &mut self.frame_trackers[slot] {
-                            tracker.reset();
-                        }
-                        self.publisher_reports[slot] = None;
-                        self.one_dd.reset_layer(slot);
-                        self.source_rates.reset_layer(slot);
+                for (slot, old) in from.into_iter().enumerate() {
+                    if old == Some(slot) {
+                        continue;
+                    }
+                    // A new spatial tracker needs fresh packets, even when
+                    // its receive buffer already has a valid sender clock.
+                    if self.layer_available(slot as i32, now) {
+                        self.layer_change_at.get_or_insert(now);
+                    }
+                    self.stats[slot] = Default::default();
+                    self.stats[slot].last_pli = old.and_then(|i| last_pli[i]);
+                    self.trackers[slot].reset();
+                    if let Some(tracker) = &mut self.frame_trackers[slot] {
+                        tracker.reset();
                     }
                 }
+                layers::remap_buffers(&mut self.tracker_counts, from);
+                layers::remap_buffers(&mut self.seeders, from);
+                layers::remap_buffers(&mut self.publisher_reports, from);
+                self.one_dd.remap_buffers(from);
+                self.source_rates.remap_buffers(from);
             } else {
                 self.publisher_reports = [None; 3];
                 self.seeders = Default::default();

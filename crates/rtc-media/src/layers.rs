@@ -7,6 +7,12 @@
 pub(crate) use rtc_core::model::rid_space_from_sdp;
 use rtc_core::model::{VideoLayer, VideoQuality};
 
+/// Move each retained receive buffer at most once, including when two
+/// RIDs swap slots. New encodings start with empty state.
+pub(crate) fn remap_buffers<T: Default>(buffers: &mut [T; 3], from: [Option<usize>; 3]) {
+    *buffers = from.map(|old| old.map(|i| std::mem::take(&mut buffers[i])).unwrap_or_default());
+}
+
 /// Spatial value meaning "no layer" (upstream `InvalidLayerSpatial`).
 pub(crate) const INVALID_SPATIAL: i32 = -1;
 

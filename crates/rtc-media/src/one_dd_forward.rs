@@ -38,11 +38,11 @@ fn update_report(slot: &mut Option<SenderInfo>, report: SenderInfo) {
 }
 
 impl Sources {
-    pub(crate) fn reset_layer(&mut self, layer: usize) {
-        self.encodings[layer] = None;
-        self.frame_source_id[layer] = None;
-        self.frame_ssrc[layer] = None;
-        self.frame_reports[layer] = None;
+    pub(crate) fn remap_buffers(&mut self, from: [Option<usize>; 3]) {
+        crate::layers::remap_buffers(&mut self.encodings, from);
+        crate::layers::remap_buffers(&mut self.frame_source_id, from);
+        crate::layers::remap_buffers(&mut self.frame_ssrc, from);
+        crate::layers::remap_buffers(&mut self.frame_reports, from);
     }
 
     pub(crate) fn frame_packet_cost_owned(&self, layer: usize) -> bool {

@@ -136,8 +136,8 @@ pub(crate) struct PacketObs<'a> {
     pub(crate) values: &'a str0m::rtp::ExtensionValues,
 }
 impl Receivers {
-    pub(crate) fn reset_layer(&mut self, layer: usize) {
-        self.encodings[layer] = Encoding::default();
+    pub(crate) fn remap_buffers(&mut self, from: [Option<usize>; 3]) {
+        crate::layers::remap_buffers(&mut self.encodings, from);
     }
 
     // BufferBase recreates a negotiated DD calculator even after VP8/VP9
@@ -666,25 +666,45 @@ mod receiver_domain_tests {
     }
 
     #[test]
-    fn rid_expansion_retains_only_unchanged_receiver_slots() {
+    fn rid_expansion_moves_buffer_history_but_requires_fresh_activity() {
         let now = std::time::Instant::now();
         let mut up = crate::uptrack::svc_tests::track(now);
         up.renegotiate_receiver(vec!["q".into(), "f".into()], false, now);
-        for slot in 0..2 {
-            up.source_rates.observe(
-                10 + slot as u64,
-                slot,
-                true,
-                Codec::Vp9,
-                obs(1, 3000, &payload(1), &Default::default()),
-            );
+        for frame in 0..64u8 {
+            for (slot, step) in [6000, 3000].into_iter().enumerate() {
+                up.source_rates.observe(
+                    10 + slot as u64,
+                    slot,
+                    true,
+                    Codec::Vp9,
+                    obs(1 + u64::from(frame), 3000 + u32::from(frame) * step,
+                        &payload(frame), &Default::default()),
+                );
+            }
         }
+        assert_eq!(up.temporal_rates(1)[0], 30.0);
+        let report = str0m::rtp::rtcp::SenderInfo {
+            ssrc: 43.into(),
+            ntp_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(10),
+            rtp_time: str0m::media::MediaTime::from_90khz(9000),
+            sender_packet_count: 64,
+            sender_octet_count: 6400,
+        };
+        up.publisher_reports[1] = Some((report, now));
+        up.one_dd.observe_frame_source(1, 43, Some(report));
         up.observe_layer_count(0, 7, now);
         up.observe_layer_count(1, 7, now);
         assert_eq!(up.available(now), [true, true, false]);
         // Adding h keeps q at S0 but replaces f at S1.
         up.renegotiate_receiver(vec!["q".into(), "h".into(), "f".into()], false, now);
-        assert_eq!(up.source_rates.test_source_ids(), [Some(10), None, None]);
+        assert_eq!(up.temporal_rates(2)[0], 30.0);
+        assert_eq!(up.temporal_rates(1), [0.0; 4]);
+        assert_eq!(up.temporal_rates(0)[0], 15.0);
+        assert_eq!(up.source_rates.test_source_ids(), [Some(10), None, Some(11)]);
+        assert_eq!(up.publisher_reports[1], None);
+        assert_eq!(up.publisher_reports[2], Some((report, now)));
+        assert_eq!(up.one_dd.get_report(1), None);
+        assert_eq!(up.one_dd.get_report(2), Some(report));
         assert_eq!(up.available(now), [true, false, false]);
         // Polling the moved f stream must not replay its previous packets.
         up.observe_layer_count(2, 7, now);
