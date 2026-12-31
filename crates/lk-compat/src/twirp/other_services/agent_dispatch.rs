@@ -195,104 +195,71 @@ pub async fn call(
     )?;
     match prepared {
         DispatchRequest::Create(req) => {
-            if let Some(router) = &state.room_control {
-                if state.config.room.auto_create {
+            if state.config.room.auto_create {
+                let room = pb::CreateRoomRequest {
+                    name: req.room.clone(),
+                    ..Default::default()
+                };
+                if let Some(router) = &state.room_control {
                     router
-                        .create_room(pb::CreateRoomRequest {
-                            name: req.room.clone(),
-                            ..Default::default()
-                        })
+                        .create_room(room)
                         .await
                         .map_err(crate::twirp::worker_error::failure)?;
+                } else {
+                    // Keep owner retries without requiring the roomCreate grant.
+                    crate::twirp::room_service::create_local_owner_request(state, room).await?;
                 }
-                let dispatch = router
-                    .create_dispatch(pb::AgentDispatch {
-                        id: rtc_core::ids::new_sid("AD_"),
-                        agent_name: req.agent_name,
-                        room: req.room,
-                        metadata: req.metadata,
-                        restart_policy: req.restart_policy,
-                        deployment: req.deployment,
-                        attributes: req.attributes,
-                        thread_id: req.thread_id,
-                        thread_session_channel: req.thread_session_channel,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(crate::twirp::worker_error::failure)?;
-                return Ok(encode::<pb::AgentDispatch, tj::AgentDispatch>(
-                    codec, &dispatch,
-                ));
             }
-            if state.config.room.auto_create {
-                // Fixed AgentDispatchService calls router.CreateRoom, including
-                // its method-scoped retry/accepted-operation boundary. Reuse
-                // that local boundary without RoomService's roomCreate grant.
-                crate::twirp::room_service::create_local_owner_request(
-                    state,
-                    pb::CreateRoomRequest {
-                        name: req.room.clone(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+            // Destructure exhaustively so protocol additions require an explicit
+            // decision for both local and remote owners.
+            let pb::CreateAgentDispatchRequest {
+                agent_name,
+                room,
+                metadata,
+                restart_policy,
+                deployment,
+                attributes,
+                thread_id,
+                thread_session_channel,
+            } = req;
+            let request = pb::AgentDispatch {
+                id: rtc_core::ids::new_sid("AD_"),
+                agent_name,
+                room,
+                metadata,
+                restart_policy,
+                deployment,
+                attributes,
+                thread_id,
+                thread_session_channel,
+                state: None,
+            };
+            let dispatch = match &state.room_control {
+                Some(router) => router.create_dispatch(request).await,
+                None => state.local_dispatch.create(request).await,
             }
-            let dispatch = state
-                .local_dispatch
-                .create(pb::AgentDispatch {
-                    id: rtc_core::ids::new_sid("AD_"),
-                    agent_name: req.agent_name,
-                    room: req.room,
-                    metadata: req.metadata,
-                    restart_policy: req.restart_policy,
-                    deployment: req.deployment,
-                    attributes: req.attributes,
-                    thread_id: req.thread_id,
-                    thread_session_channel: req.thread_session_channel,
-                    ..Default::default()
-                })
-                .await
-                .map_err(crate::twirp::worker_error::failure)?;
+            .map_err(crate::twirp::worker_error::failure)?;
             Ok(encode::<pb::AgentDispatch, tj::AgentDispatch>(
                 codec, &dispatch,
             ))
         }
 
         DispatchRequest::Delete(req) => {
-            if let Some(router) = &state.room_control {
-                let dispatch = router
-                    .delete_dispatch(req)
-                    .await
-                    .map_err(crate::twirp::worker_error::failure)?;
-                return Ok(encode::<pb::AgentDispatch, tj::AgentDispatch>(
-                    codec, &dispatch,
-                ));
+            let dispatch = match &state.room_control {
+                Some(router) => router.delete_dispatch(req).await,
+                None => state.local_dispatch.delete(req).await,
             }
-            let dispatch = state
-                .local_dispatch
-                .delete(req)
-                .await
-                .map_err(crate::twirp::worker_error::failure)?;
+            .map_err(crate::twirp::worker_error::failure)?;
             Ok(encode::<pb::AgentDispatch, tj::AgentDispatch>(
                 codec, &dispatch,
             ))
         }
         DispatchRequest::List(req) => {
-            if let Some(router) = &state.room_control {
-                let dispatches = router
-                    .list_dispatches(req)
-                    .await
-                    .map_err(crate::twirp::worker_error::failure)?;
-                return Ok(encode::<
-                    pb::ListAgentDispatchResponse,
-                    tj::ListAgentDispatchResponse,
-                >(codec, &dispatches));
+            let result = match &state.room_control {
+                Some(router) => router.list_dispatches(req).await,
+                None => state.local_dispatch.list(req).await,
             }
-            let result = state
-                .local_dispatch
-                .list(req)
-                .await
-                .map_err(crate::twirp::worker_error::failure)?;
+            .map_err(crate::twirp::worker_error::failure)?;
             Ok(encode::<
                 pb::ListAgentDispatchResponse,
                 tj::ListAgentDispatchResponse,
