@@ -4898,6 +4898,16 @@ fn receiver_ping_wakes_idle_padding_only_when_due() {
         e.transports[&tid].remote_feedback.as_ref().unwrap().deadline()
     };
     assert_eq!(deadline(&e), Some(due));
+    // A queued notification can outlive its binding. Go looks up the
+    // track in this allocator before deciding to stop its current probe.
+    e.downs.get_mut(di).unwrap().transport = Some(TransportId::next());
+    e.allocate_changed_tracks(tid, &[di], due, false);
+    assert_eq!(deadline(&e), Some(due));
+    e.downs.get_mut(di).unwrap().transport = Some(tid);
+    e.downs.get_mut(di).unwrap().codec_failed = true;
+    e.allocate_changed_tracks(tid, &[di], due, false);
+    assert_eq!(deadline(&e), Some(due));
+    e.downs.get_mut(di).unwrap().codec_failed = false;
     static DISPATCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let dispatch = due + Duration::from_millis(45);
     DISPATCH.set(dispatch).unwrap();

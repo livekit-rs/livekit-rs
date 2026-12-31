@@ -2398,14 +2398,21 @@ impl MediaEngine {
         now: Instant,
         binding: bool,
     ) {
-        let mut changes = Some(HashMap::new());
+        let mut changes = HashMap::new();
+        let mut has_live_track = false;
         // Go SetDirty coalesces duplicate notifications without moving
         // their place in the allocator queue. Only requests compete for
         // headroom after the fixed grants have been priced.
         let mut requests = Vec::new();
         for &di in tracks {
             let Some(d) = self.downs.get(di) else { continue };
+            // Go handleSignalAllocateTrack resolves membership at dispatch.
+            // A stale callback must not cancel a probe on the old transport.
+            if d.allocator_transport() != Some(tid) {
+                continue;
+            }
             let Some(up) = self.ups.get(d.up) else { continue };
+            has_live_track = true;
             let obs = up.bitrate_observation();
             let rates = up.active_bitrates(obs.bitrates, up.available(now));
             let grant = d.last_grant;
@@ -2418,24 +2425,20 @@ impl MediaEngine {
                     .min(crate::layers::MAX_TEMPORAL),
             };
             let (highest, needed) = allocator::optimal_at(&rates, cap);
-            // A transport may receive several layer events together.
-            // None means at least one track needs a fresh allocation.
             // A live bitrate can arrive before the receiver's first temporal
             // sample. Go can already negotiate a cooperative transition then.
             if d.unmanaged_screenshare(up) {
                 // Go allocateTrack grants an unmanaged share independently.
                 // Only allocateAllTracks redistributes the channel around it.
-                let Some(list) = &mut changes else { break };
-                list.insert(di, LayerChange::Optimal);
+                changes.insert(di, LayerChange::Optimal);
                 continue;
             }
             // Go handles mute before looking for a measured layer. A
             // publisher mute can reset the tracker, but still only releases
             // this grant and lets peers use any remaining headroom.
-            if d.is_video() && (d.sub_muted || d.pub_muted) {
-                let Some(list) = &mut changes else { break };
+            if d.sub_muted || d.pub_muted {
                 if grant.valid() {
-                    list.insert(di, LayerChange::Lower(allocator::LayerGrant::PAUSED));
+                    changes.insert(di, LayerChange::Lower(allocator::LayerGrant::PAUSED));
                 }
                 continue;
             }
@@ -2449,35 +2452,31 @@ impl MediaEngine {
                 && !grant.valid() && d.current < 0
                 && needed == 0 && up.max_seen_temporal.is_none()
             {
-                let Some(list) = &mut changes else { break };
-                list.insert(di, LayerChange::AwaitSample);
+                changes.insert(di, LayerChange::AwaitSample);
                 continue;
             }
-            // No first report is also a dry feed. Go falls back to the
-            // currently forwarded layer without rebuilding peer grants.
-            if !d.is_video() {
-                changes = None;
-                break;
-            }
-            let Some(list) = &mut changes else { break };
             if needed > 0 && !grant.valid() {
-                if list.insert(di, LayerChange::Resume).is_none() {
+                if changes.insert(di, LayerChange::Resume).is_none() {
                     requests.push(di);
                 }
             } else if needed > 0 && grant.above(highest) {
-                list.insert(di, LayerChange::Lower(highest));
+                changes.insert(di, LayerChange::Lower(highest));
             } else if needed == 0 || rates[grant.spatial as usize][grant.temporal as usize] == 0 {
                 // Go's cooperative transition falls back to the locked
                 // layer. Equal targets keep their last requested price.
                 let current = d.current_layer(up);
                 if grant.above(current) {
-                    list.insert(di, LayerChange::Lower(current));
+                    changes.insert(di, LayerChange::Lower(current));
                 } else if current.above(grant)
-                    && list.insert(di, LayerChange::Upgrade(current)).is_none()
+                    && changes.insert(di, LayerChange::Upgrade(current)).is_none()
                 {
                     requests.push(di);
                 }
             }
+        }
+        // A live no-op still stops a probe, even when changes is empty.
+        if !has_live_track {
+            return;
         }
         let Some(t) = self.transports.get_mut(&tid) else { return };
         if !t.allocates_subscriptions() || !t.usable() {
@@ -2491,15 +2490,14 @@ impl MediaEngine {
         // Pooling multiple releases can let a costly track jump ahead
         // of one that could already resume after the first downgrade.
         if t.needs_cooperative_allocation()
-            && let Some(list) = &mut changes
-            && list.len() > 1
-            && list.values().any(|change| {
+            && changes.len() > 1
+            && changes.values().any(|change| {
                 matches!(change, LayerChange::Lower(_))
                     || (!requests.is_empty() && matches!(change, LayerChange::Optimal))
             })
         {
             for &di in tracks {
-                if list.remove(&di).is_some() {
+                if changes.remove(&di).is_some() {
                     self.allocate_changed_tracks(tid, &[di], now, binding);
                 }
             }
@@ -2518,21 +2516,19 @@ impl MediaEngine {
             t.rtc.bwe().cancel_validation(now);
             t.prober_deadline = None;
         }
-        let pass = match changes.as_ref() {
-            Some(list) if t.needs_cooperative_allocation() => {
-                if list.is_empty() {
-                    AllocationPass::Retain
-                } else {
-                    AllocationPass::Cooperative(list, &requests)
-                }
+        let pass = if t.needs_cooperative_allocation() {
+            if changes.is_empty() {
+                AllocationPass::Retain
+            } else {
+                AllocationPass::Cooperative(&changes, &requests)
             }
-            // Go handleSignalAllocateTrack runs AllocateOptimal only on
-            // the dirty track. Refresh peer prices without committing them.
-            _ if (t.has_bwe || t.bw_override_bps == 0)
-                && !t.allocator_deficient && !t.estimator_congested() => {
-                AllocationPass::StableTracks(tracks)
-            }
-            _ => AllocationPass::Rebuild,
+        } else if (t.has_bwe || t.bw_override_bps == 0)
+            && !t.allocator_deficient && !t.estimator_congested()
+        {
+            // AllocateOptimal commits only the dirty tracks.
+            AllocationPass::StableTracks(tracks)
+        } else {
+            AllocationPass::Rebuild
         };
         self.update_transport_allocation(tid, now, pass);
     }
