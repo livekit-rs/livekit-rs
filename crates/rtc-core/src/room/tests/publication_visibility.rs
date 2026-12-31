@@ -1657,6 +1657,36 @@ fn publisher_rid_reoffer_updates_bound_video_without_republishing() {
     assert_eq!(track.layers, original_layers);
     assert_eq!(track.codecs[0].layers[0].rid, "f");
     assert!(room.take_effects().is_empty());
+
+    // A frame queued before the reoffer still carries the previous RID.
+    let mut layers = original_layers;
+    layers[0].ssrc = 42;
+    room.handle_media_event(
+        MediaEvent::TrackMediaStarted {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            layers,
+        },
+        now,
+    );
+    room.handle_media_event(
+        MediaEvent::LayerRepairBound {
+            participant: alice.sid.clone(),
+            transport,
+            track_sid: ack.sid.clone(),
+            primary: 42,
+            repair: 43,
+            rid: "f".into(),
+        },
+        now,
+    );
+    let track = &room.participants[&alice.sid].info.tracks[0];
+    for layer in [&track.layers[0], &track.codecs[0].layers[0]] {
+        assert_eq!(layer.rid, "f");
+        assert_eq!((layer.ssrc, layer.repair_ssrc), (42, 43));
+    }
 }
 
 #[test]

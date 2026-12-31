@@ -820,6 +820,11 @@ fn update_receiver_metadata(
             layer.width = old.width;
             layer.height = old.height;
         }
+        // UpdateCodecRids may have applied a newer offer since the frame
+        // was queued. Match Go UpdateTrackInfo by retaining its nonempty RID.
+        if !old.rid.is_empty() && old.rid != layer.rid {
+            layer.rid.clone_from(&old.rid);
+        }
         if old.ssrc != 0 {
             // Never attach a different source's repair stream to this primary.
             if old.ssrc != layer.ssrc || old.repair_ssrc != 0 {
