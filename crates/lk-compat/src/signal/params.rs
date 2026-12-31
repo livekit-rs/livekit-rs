@@ -473,12 +473,13 @@ pub(crate) fn augment_client_info(
         // Go trims leading `" \t"` only (`net/textproto/reader.go:579`), this engine's HTTP layer trims
         // both ends (`httparse-1.10.1/src/lib.rs:1228`). That asymmetry is outside this function's
         // contract and is disclosed in the unit notes rather than papered over here.
-        let ua_header = headers
+        // Go limits the raw header before matching. HeaderValue::to_str would
+        // discard even valid browser tokens alongside non-ASCII device names.
+        let bytes = headers
             .get("User-Agent")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let ua = truncate_user_agent(ua_header);
-        let (browser, browser_version, os, os_version, device) = super::uaparse::labels(ua);
+            .map_or(&[][..], |value| value.as_bytes());
+        let ua = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+        let (browser, browser_version, os, os_version, device) = super::uaparse::labels(&ua);
         if client.device_model.is_empty() {
             client.device_model = device;
         }
@@ -491,20 +492,6 @@ pub(crate) fn augment_client_info(
             client.os_version = os_version;
         }
     }
-}
-
-/// `utils.go:327-330`: the parser only sees the first 1024 header bytes. Go slices bytes, so a rune
-/// can be cut in half; the cut here is moved back to a rune boundary, which only differs when a
-/// marker straddles byte 1024.
-fn truncate_user_agent(ua: &str) -> &str {
-    if ua.len() <= 1024 {
-        return ua;
-    }
-    let mut end = 1024;
-    while !ua.is_char_boundary(end) {
-        end -= 1;
-    }
-    &ua[..end]
 }
 
 /// `AddTrackRequest` → engine `AddTrack`; `token` lets the session echo the
@@ -846,6 +833,28 @@ mod sdk_bound_ingress_tests {
     }
 
     #[test]
+    fn non_ascii_user_agent_keeps_firefox_codec_restrictions() {
+        let query = HashMap::from([("sdk".into(), "js".into())]);
+        for prefix in ["设备".as_bytes(), &[0xff]] {
+            let mut ua = prefix.to_vec();
+            ua.extend_from_slice(
+                b" Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("User-Agent", axum::http::HeaderValue::from_bytes(&ua).unwrap());
+            let client = parse_join(Some(grants()), &query, &headers, None, false, true)
+                .unwrap()
+                .params
+                .client;
+            assert_eq!(client.browser, "Firefox");
+            assert_eq!(client.browser_version, "128.0");
+            assert_eq!(client.os, "Linux");
+            let codecs = rtc_core::client_codecs::CodecRestrictions::for_client(&client);
+            assert!(!codecs.can_subscribe("video/AV1"));
+        }
+    }
+
+    #[test]
     fn the_user_agent_parser_only_sees_the_first_1024_bytes() {
         let early = format!(
             "Mozilla/5.0 Firefox/156.0 {}x",
@@ -867,9 +876,7 @@ mod sdk_bound_ingress_tests {
             "Other",
             "the marker starts beyond byte 1024, so only the fallback is learned"
         );
-        // 1023 filler bytes + a two-byte rune puts rune 1024 mid-character. Go slices the byte
-        // sequence, this build steps back to the rune boundary; the graded outcome is identical
-        // because the marker is outside the window either way.
+        // The byte limit splits this character before the browser marker.
         let straddle = format!("{}é Chrome/120.0", "x".repeat(1023));
         assert_eq!(
             join_with_sdk(pb::client_info::Sdk::Js as i32, &straddle)
