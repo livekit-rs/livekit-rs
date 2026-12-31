@@ -14,6 +14,7 @@ pub(crate) fn is_go_print(c: char) -> bool {
 mod headers;
 mod matching;
 pub use headers::{validate_header_name, validate_header_value};
+pub(crate) use matching::validate_dispatch_refs;
 pub use matching::{
     dispatch_priority, match_address_masks, match_numbers, normalize_number,
     validate_dispatch_conflicts, validate_inbound_conflicts,

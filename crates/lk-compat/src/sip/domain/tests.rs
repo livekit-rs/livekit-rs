@@ -254,6 +254,27 @@ fn conflict_buckets_normalize_numbers_without_overrejecting_specific_rules() {
     assert!(validate_dispatch_conflicts(&[duplicate]).is_err());
 }
 #[test]
+fn dispatch_conflicts_keep_caller_callee_order_and_first_matching_rule() {
+    let mut a = direct("first", "42");
+    a.trunk_ids = vec!["east".into(), "west".into()];
+    a.inbound_numbers = vec!["123".into(), "456".into()];
+    a.numbers = vec!["+7 (89)".into(), "987".into()];
+    let mut b = direct("second", "42");
+    b.trunk_ids = vec!["west".into()];
+    b.inbound_numbers = vec!["789".into()];
+    b.numbers = vec!["456".into()];
+    validate_dispatch_refs([&a, &b]).unwrap();
+    std::mem::swap(&mut b.inbound_numbers, &mut b.numbers);
+    assert!(
+        validate_dispatch_refs([&a, &b])
+            .unwrap_err()
+            .contains("first")
+    );
+    b.numbers.clear();
+    validate_dispatch_refs([&a, &b]).unwrap();
+}
+
+#[test]
 fn number_and_address_matching_preserve_permissive_source_edges() {
     for (input, out) in [
         ("", ""),

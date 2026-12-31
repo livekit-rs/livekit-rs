@@ -5,32 +5,32 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 pub fn normalize_number(number: &str) -> String {
-    if number.is_empty() {
-        return String::new();
-    }
-    let tail = number.strip_prefix('+').unwrap_or(number);
-    if tail.is_empty()
-        || !tail
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b"- ()".contains(&b))
-    {
-        return number.to_string();
-    }
-    let digits: String = number
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
-        .collect();
-    if digits.starts_with('+') {
-        digits
-    } else {
-        format!("+{digits}")
-    }
+    normalized(number).into_owned()
 }
+
+fn normalized(number: &str) -> std::borrow::Cow<'_, str> {
+    let tail = number.strip_prefix('+').unwrap_or(number);
+    if tail.is_empty() || (number.starts_with('+') && tail.bytes().all(|b| b.is_ascii_digit())) {
+        return number.into();
+    }
+    if !tail
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b"- ()".contains(&b))
+    {
+        return number.into();
+    }
+    let mut digits = String::with_capacity(1 + tail.len());
+    digits.push('+');
+    digits.extend(tail.chars().filter(char::is_ascii_digit));
+    digits.into()
+}
+
 pub fn match_numbers(number: &str, allowed: &[String]) -> bool {
-    allowed.is_empty()
-        || allowed
-            .iter()
-            .any(|a| a == number || normalize_number(a) == normalize_number(number))
+    if allowed.is_empty() || allowed.iter().any(|a| a == number) {
+        return true;
+    }
+    let number = normalized(number);
+    allowed.iter().any(|a| normalized(a) == number)
 }
 fn valid_mask(mask: &str) -> bool {
     !mask.contains(['(', ')', '+', '*', ';', ',', ' ', '\t', '\n', '\r']) && !mask.contains("://")
@@ -232,35 +232,45 @@ pub fn dispatch_priority(info: &pb::SipDispatchRuleInfo) -> i32 {
         + if info.numbers.is_empty() { 1000 } else { 0 }
 }
 pub fn validate_dispatch_conflicts(rules: &[pb::SipDispatchRuleInfo]) -> Result<(), String> {
-    let mut buckets: HashMap<(String, String, String, String), &pb::SipDispatchRuleInfo> =
-        HashMap::new();
+    validate_dispatch_refs(rules)
+}
+
+pub(crate) fn validate_dispatch_refs<'a>(
+    rules: impl IntoIterator<Item = &'a pb::SipDispatchRuleInfo>,
+) -> Result<(), String> {
+    // A rule expands to trunks × callers × callees. Keep one copy of each
+    // normalized number and borrow the PIN and trunk ID from the rule.
+    let mut numbers = HashMap::<std::borrow::Cow<'a, str>, usize>::new();
+    let mut ids = |values: &'a [String]| {
+        if values.is_empty() {
+            return vec![0];
+        }
+        values
+            .iter()
+            .map(|value| {
+                let number = normalized(value);
+                if number.is_empty() {
+                    return 0;
+                }
+                let next = numbers.len() + 1;
+                *numbers.entry(number).or_insert(next)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut buckets: HashMap<(&str, &str, usize, usize), &pb::SipDispatchRuleInfo> = HashMap::new();
     for rule in rules {
         let (pin, _) = rule_pin_room(rule)?;
-        let defaults = vec![String::new()];
-        let trunks = if rule.trunk_ids.is_empty() {
-            &defaults
-        } else {
-            &rule.trunk_ids
-        };
-        let inbound = if rule.inbound_numbers.is_empty() {
-            &defaults
-        } else {
-            &rule.inbound_numbers
-        };
-        let numbers = if rule.numbers.is_empty() {
-            &defaults
-        } else {
-            &rule.numbers
-        };
+        let callers = ids(&rule.inbound_numbers);
+        let callees = ids(&rule.numbers);
+        let trunks = rule
+            .trunk_ids
+            .iter()
+            .map(String::as_str)
+            .chain(rule.trunk_ids.is_empty().then_some(""));
         for trunk in trunks {
-            for inbound in inbound {
-                for n in numbers {
-                    let key = (
-                        pin.to_string(),
-                        trunk.clone(),
-                        normalize_number(inbound),
-                        normalize_number(n),
-                    );
+            for &caller in &callers {
+                for &callee in &callees {
+                    let key = (pin, trunk, caller, callee);
                     if let Some(other) = buckets.get(&key) {
                         return Err(format!(
                             "Dispatch rule for the same trunk, inbound number, number, and PIN combination already exists in dispatch rule {} {}",

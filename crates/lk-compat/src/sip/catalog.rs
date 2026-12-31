@@ -516,34 +516,15 @@ pub fn outbound_as_legacy(v: &SipOutboundTrunkInfo) -> SipTrunkInfo {
     }
 }
 
-pub fn normalize_number(value: &str) -> String {
-    let digits = value.strip_prefix('+').unwrap_or(value);
-    if digits.is_empty()
-        || !digits
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b"- ()".contains(&b))
-    {
-        return value.to_owned();
-    }
-    let stripped: String = value
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
-        .collect();
-    if stripped.starts_with('+') {
-        stripped
-    } else {
-        format!("+{stripped}")
-    }
-}
+pub use super::domain::normalize_number;
+
 pub fn inbound_filter(req: &ListSipInboundTrunkRequest, v: &SipInboundTrunkInfo) -> bool {
     (req.trunk_ids.is_empty() || req.trunk_ids.contains(&v.sip_trunk_id))
         && (req.numbers.is_empty()
             || v.numbers.is_empty()
-            || v.numbers.iter().any(|n| {
-                req.numbers
-                    .iter()
-                    .any(|r| r == n || normalize_number(r) == normalize_number(n))
-            }))
+            || v.numbers
+                .iter()
+                .any(|n| super::domain::match_numbers(n, &req.numbers)))
 }
 pub fn outbound_filter(req: &ListSipOutboundTrunkRequest, v: &SipOutboundTrunkInfo) -> bool {
     (req.trunk_ids.is_empty() || req.trunk_ids.contains(&v.sip_trunk_id))

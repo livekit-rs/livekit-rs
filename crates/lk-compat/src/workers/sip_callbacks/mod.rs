@@ -302,16 +302,15 @@ fn match_rule<'a>(
     req: &rpc::EvaluateSipDispatchRulesRequest,
 ) -> Result<Option<&'a Stored<pb::SipDispatchRuleInfo>>, RpcError> {
     // The fixed iterator validates every rule before number/PIN filtering.
-    domain::validate_dispatch_conflicts(&rules.iter().map(|v| v.value.clone()).collect::<Vec<_>>())
-        .map_err(|e| {
-            // GetPinAndRoom emits a typed psrpc error, unlike the validator
-            // conflict (a Twirp error). This fixed variant has no user data.
-            if e == "unsupported SIP Dispatch Rule: <nil>" {
-                RpcError::new("invalid_argument", e)
-            } else {
-                twirp_error("invalid_argument", e)
-            }
-        })?;
+    domain::validate_dispatch_refs(rules.iter().map(|v| &v.value)).map_err(|e| {
+        // GetPinAndRoom emits a typed psrpc error, unlike the validator
+        // conflict (a Twirp error). This fixed variant has no user data.
+        if e == "unsupported SIP Dispatch Rule: <nil>" {
+            RpcError::new("invalid_argument", e)
+        } else {
+            twirp_error("invalid_argument", e)
+        }
+    })?;
     let mut specific: Option<&Stored<pb::SipDispatchRuleInfo>> = None;
     let mut default: Option<&Stored<pb::SipDispatchRuleInfo>> = None;
     for rule in rules {
