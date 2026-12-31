@@ -746,6 +746,7 @@ fn report_after(
         assert_eq!(up.svc_published, Some(1));
         let before = up.bitrate_observation();
         assert!(before.completed_at[0].is_some() && before.completed_at[1].is_some());
+        assert!(up.layer_available(0, release_at));
         up.set_expected_at(-1, release_at);
         up.set_expected_at(1, release_at);
         let after = up.bitrate_observation();
@@ -753,6 +754,10 @@ fn report_after(
         assert_eq!(after.bitrates[0], [0; 4]);
         assert_eq!(after.completed_at[1], before.completed_at[1]);
         assert_eq!(after.bitrates[1], before.bitrates[1]);
+        // The DD mask still includes S0, but the ordinary tracker must wait
+        // for a new packet after a dynacast reset.
+        assert!(!up.layer_available(0, release_at));
+        assert!(up.layer_available(1, release_at));
     }
     engine.handle_command(
         MediaCommand::UnpublishTrack {
@@ -977,13 +982,20 @@ fn independent_vp9_missing_dd_prices_the_payload_temporal_layers() {
 
 #[test]
 fn late_av1_descriptor_preserves_the_base_tracker_window() {
-    let now = Instant::now();
-    let mut engine = engine(now);
-    engine.cfg.video.bitrate_report.video = [Some(Duration::from_millis(125)), Some(Duration::from_millis(125)), None];
-    assert_eq!(
-        report_after(engine, TrackSource::Camera, now, ReportProfile::LateAv1Dd),
-        [Some(Duration::from_millis(125)), Some(Duration::from_millis(125)), None],
-    );
+    for frame_mode in [false, true] {
+        let now = Instant::now();
+        let mut engine = engine(now);
+        if frame_mode {
+            engine.cfg.video.stream_trackers.video =
+                [Some(rtc_core::config::StreamTrackerSpec::Frame { min_fps: 5.0 }); 3];
+        }
+        let interval = Some(Duration::from_millis(125));
+        engine.cfg.video.bitrate_report.video = [interval, interval, None];
+        assert_eq!(
+            report_after(engine, TrackSource::Camera, now, ReportProfile::LateAv1Dd),
+            [interval, interval, None],
+        );
+    }
 }
 
 #[test]

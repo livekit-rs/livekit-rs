@@ -527,6 +527,11 @@ impl MediaEngine {
                     }
                 } else {
                     up.observe_missing_av1_dd();
+                    // Once SVC starts the SSRC counter covers every layer.
+                    // Count descriptor-free S0 directly instead of polling it.
+                    if up.ordinary_av1_base() && up.svc && !up.muted && !up.frame_tracking_eligible() {
+                        up.observe_packet_delta(0, 1, now);
+                    }
                 }
                 // ReceiverBase charges the full logical RTP packet for either codec.
                 up.on_frame(

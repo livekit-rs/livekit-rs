@@ -800,6 +800,12 @@ impl UpTrack {
         }
     }
 
+    // A descriptor arriving after ordinary S0 registration does not replace
+    // that tracker. Only its own packets can start or resume its activity.
+    pub(crate) fn ordinary_av1_base(&self) -> bool {
+        self.ordinary_av1_base
+    }
+
     fn dd_tracks_layer(&self, spatial: usize) -> bool {
         self.dd_bitrate_aggregated && !(self.ordinary_av1_base && spatial == 0)
     }
@@ -1284,7 +1290,7 @@ impl UpTrack {
     }
 
     fn packet_trackers_active(&self) -> bool {
-        self.packet_tracked && (self.packet_tracking_eligible()
+        self.packet_tracked && (self.ordinary_av1_base || self.packet_tracking_eligible()
             || self.independent_dd_trackers() || self.vp9_packet_tracking())
     }
 
@@ -1316,12 +1322,19 @@ impl UpTrack {
 
     pub(crate) fn frame_tracking_eligible(&self) -> bool {
         self.kind == TrackKind::Video
-            && !self.dd_bitrate_aggregated
+            && (!self.dd_bitrate_aggregated || self.ordinary_av1_base)
             && self.frame_trackers.iter().any(Option::is_some)
     }
 
     pub(crate) fn frame_tracker_spatial(&self, data: &str0m::media::MediaPacket) -> Option<usize> {
         if !self.frame_tracking_eligible() || data.packet.payload.is_empty() {
+            return None;
+        }
+        // The parsed descriptor supplies the spatial ID. Counting by SSRC
+        // here would also credit enhancement packets to the base tracker.
+        if self.ordinary_av1_base
+            && data.packet.header.ext_vals.user_values.get::<crate::av1::RawDescriptor>().is_some()
+        {
             return None;
         }
         // Sparse DD tracking observes the parsed layer after descriptor validation.
