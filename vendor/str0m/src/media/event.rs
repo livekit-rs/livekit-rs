@@ -271,6 +271,18 @@ pub(crate) struct Vp8Fragment {
     pub temporal: Option<(u8, bool)>,
 }
 
+/// Original H.26x RTP boundaries shared by all subscribers of a frame.
+#[derive(Clone, Debug)]
+pub struct H26xFragments(pub(crate) std::sync::Arc<[H26xFragment]>);
+
+#[derive(Debug)]
+pub(crate) struct H26xFragment {
+    pub payload: std::sync::Arc<[u8]>,
+    pub received: Instant,
+    pub capture: Option<CaptureStamp>,
+    pub marker: bool,
+}
+
 /// Forward H.26x parameter sets with their source timestamp, without
 /// retaining them for a later frame or a different simulcast source.
 #[derive(Clone, Copy, Debug)]

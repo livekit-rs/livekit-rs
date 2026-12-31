@@ -562,6 +562,10 @@ fn check_mute_packets(
                             );
                             last_audio = Some(header.timestamp);
                             resumed |= reenabled;
+                            if output == 108 && fragment.is_none() {
+                                // Publisher sends one SPS/PPS STAP-A followed by one IDR.
+                                assert_eq!(payload[0] & 31, if header.marker { 5 } else { 24 });
+                            }
                             sent += usize::from(!video || header.marker);
                         }
                     }
@@ -716,7 +720,10 @@ fn check_mute_packets(
     if video && fragment.is_none() && expected_frames > 0 {
         // The 33 ms ticker sampled every 10 ms fires at 40/70/100/140/170.
         // Only the first gap catches up to the expected sender timestamp.
-        assert_eq!(gaps, [3299, 3001, 3001, 3001, 3001]);
+        // With STAP-A and IDR paced as two packets the H.264 clock
+        // is already ahead at close, so the minimum increment wins.
+        let first = if output == 108 { 3001 } else { 3299 };
+        assert_eq!(gaps, [first, 3001, 3001, 3001, 3001]);
     } else {
         assert_eq!(gaps, vec![step as u32 + 1; timestamps.len().saturating_sub(1)]);
     }

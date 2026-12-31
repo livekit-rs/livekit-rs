@@ -84,6 +84,14 @@ impl Payloader {
             ext_vals.user_values.remove::<crate::media::H26xForwarding>();
         }
 
+        // Keep source packet boundaries for retransmission. Fall back to
+        // packetizing the entire frame if any source packet exceeds the MTU.
+        let original = ext_vals.user_values.get::<crate::media::H26xFragments>()
+            .filter(|parts| h26x && parts.0.iter().all(|p| !p.payload.is_empty() && p.payload.len() <= mtu))
+            .cloned();
+        if h26x {
+            ext_vals.user_values.remove::<crate::media::H26xFragments>();
+        }
         let fragments = ext_vals.user_values.get::<crate::media::Vp8Fragments>();
         let mut sources = Vec::new();
         let mut forwarding_vp9 = false;
@@ -108,6 +116,11 @@ impl Payloader {
                 fragments,
                 &mut sources,
             )?
+        } else if let Some(parts) = &original {
+            parts.0.iter().enumerate().map(|(index, part)| {
+                sources.push((part.received, parts.0.len() - 1 - index));
+                part.payload.to_vec()
+            }).collect()
         } else if h26x {
             match &mut self.pack {
                 CodecPacketizer::H264(p) => p.packetize_units(mtu, data.as_ref(), true)?,
@@ -124,8 +137,12 @@ impl Payloader {
             let first = idx == 0;
 
             let previous_data = sink.last_packet();
-            let marker = self.pack.is_marker(data.as_slice(), previous_data, last)
-                || (self.pack.marks_talkspurt() && start_of_talk_spurt);
+            let marker = if let Some(parts) = &original {
+                parts.0[idx].marker
+            } else {
+                self.pack.is_marker(data.as_slice(), previous_data, last)
+                    || (self.pack.marks_talkspurt() && start_of_talk_spurt)
+            };
 
             let seq_no = sink.next_seq_no();
 
@@ -140,7 +157,9 @@ impl Payloader {
                 // A frame's merged capture time can belong to its last packet.
                 // Preserve each source extension on its first outgoing piece only.
                 if first || sources[idx - 1].1 != distance {
-                    let capture = if forwarding_vp9 {
+                    let capture = if let Some(parts) = &original {
+                        parts.0[idx].capture
+                    } else if forwarding_vp9 {
                         ext_vals.user_values.get::<crate::media::Vp9Fragments>()
                             .and_then(|layout| layout.0.iter().rev().nth(distance))
                             .and_then(|part| part.capture)

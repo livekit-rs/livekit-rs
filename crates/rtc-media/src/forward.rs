@@ -1592,6 +1592,9 @@ impl MediaEngine {
                 let mut w = writer;
                 if h26x {
                     w = w.user_extension_value(str0m::media::H26xForwarding);
+                    if let Some(parts) = data.ext_vals.user_values.get::<str0m::media::H26xFragments>() {
+                        w = w.user_extension_value(parts.clone());
+                    }
                 }
                 if keyframe {
                     w = w.user_extension_value(str0m::FecKeyFrame);

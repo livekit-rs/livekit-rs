@@ -732,6 +732,14 @@ impl DepacketizingBuffer {
         let mut vp8_head: Option<crate::media::Vp8Forwarding> = None;
         let mut fragments = (start != stop && matches!(self.depack, CodecDepacketizer::Vp8(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
+        // A single plain NAL already round-trips without retaining a copy.
+        let head = self.queue[start].remaining().first().copied().unwrap_or_default();
+        let preserve = match self.depack {
+            CodecDepacketizer::H264(_) => start != stop || head & 31 >= 24,
+            CodecDepacketizer::H265(_) => start != stop || (head >> 1) & 63 >= 48,
+            _ => false,
+        };
+        let mut h26x_parts = preserve.then(|| Vec::with_capacity(stop - start + 1));
         let mut vp9_parts = (start != stop && matches!(self.depack, CodecDepacketizer::Vp9(_)))
             .then(|| Vec::with_capacity(stop - start + 1));
         for entry in self.queue.range_mut(start..=stop) {
@@ -739,6 +747,18 @@ impl DepacketizingBuffer {
             self.depack
                 .depacketize(entry.remaining(), &mut data, &mut codec_extra)?;
             logical_rtp_bytes = logical_rtp_bytes.saturating_add(entry.logical_rtp_bytes);
+            if let Some(parts) = &mut h26x_parts {
+                parts.push(crate::media::H26xFragment {
+                    payload: if entry.offset == 0 {
+                        entry.data.clone()
+                    } else {
+                        entry.remaining().into()
+                    },
+                    received: entry.meta.received,
+                    capture: crate::media::CaptureStamp::read(&entry.meta.header.ext_vals),
+                    marker: entry.meta.header.marker,
+                });
+            }
             let mut packet_meta = entry.meta.clone();
             // Read the descriptor state just parsed for this packet, before
             // the next packet can replace it or the frame merges layers.
@@ -860,6 +880,9 @@ impl DepacketizingBuffer {
         }
         if let (Some(wire), Some(last)) = (wire_picture, meta.last_mut()) {
             last.header.ext_vals.user_values.set(wire);
+        }
+        if let (Some(parts), Some(last)) = (h26x_parts, meta.last_mut()) {
+            last.header.ext_vals.user_values.set(crate::media::H26xFragments(parts.into()));
         }
         if let (Some(parts), Some(last)) = (fragments, meta.last_mut()) {
             last.header.ext_vals.user_values.set(crate::media::Vp8Fragments(parts.into(), picture_bounds));
