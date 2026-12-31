@@ -495,3 +495,38 @@ fn the_filtered_count_reaches_a_joiner_on_the_next_publish_not_in_its_own_join()
          not, so the filter is what differentiates 1 from the 2 who are really present"
     );
 }
+
+#[test]
+fn permission_updates_preserve_signed_agent_membership() {
+    for signed in [false, true] {
+        let (mut r, now) = room();
+        let mut join = params("member", 17, true);
+        join.grants.video.agent = signed;
+        let joined = r.join(join, now).unwrap();
+        r.take_effects();
+        let mut requested = r.participants[&joined.sid].info.permission.clone();
+        requested.agent = !signed;
+        let update = |room: &mut Room, permission| {
+            room.api_update_participant(
+                &"member".into(),
+                "",
+                "",
+                &BTreeMap::new(),
+                Some(permission),
+                now,
+            )
+            .unwrap()
+        };
+        let unchanged = update(&mut r, requested.clone());
+        assert_eq!(unchanged.permission.agent, signed);
+        assert!(r.take_effects().is_empty());
+
+        requested.can_subscribe = false;
+        let updated = update(&mut r, requested);
+        assert!(!updated.permission.can_subscribe);
+        assert_eq!(updated.permission.agent, signed);
+        assert_eq!(r.participants[&joined.sid].grants.video.agent, signed);
+        assert_eq!(r.info().num_participants, u32::from(!signed));
+        assert_eq!(r.agent_dispatch_targets().len(), usize::from(!signed));
+    }
+}

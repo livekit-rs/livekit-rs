@@ -366,23 +366,10 @@ pub fn permission_from_grants(video: &VideoGrant, extra: &ExtraGrants) -> Partic
     p
 }
 
-/// `VideoGrant.UpdateFromPermission`: every permission becomes an explicit value.
+/// `VideoGrant.UpdateFromPermission`: materialize the mutable permission fields.
 pub fn video_grant_with_permission(video: &VideoGrant, p: &ParticipantPermission) -> VideoGrant {
     let mut v = video.clone();
-    v.can_publish = Some(p.can_publish);
-    v.can_publish_data = Some(p.can_publish_data);
-    v.can_publish_sources = p
-        .can_publish_sources
-        .iter()
-        .map(|s| rtc_core::permission::canonical_source(*s).into_owned())
-        .collect();
-    v.can_subscribe = Some(p.can_subscribe);
-    v.can_update_own_metadata = Some(p.can_update_metadata);
-    v.hidden = p.hidden;
-    v.recorder = p.recorder;
-    v.agent = p.agent;
-    v.can_subscribe_metrics = Some(p.can_subscribe_metrics);
-    v.can_receive_sensitive_data = p.sensitive_data_claim();
+    v.update_from_permission(p);
     v
 }
 

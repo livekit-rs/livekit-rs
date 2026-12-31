@@ -501,6 +501,17 @@ mod tests {
         assert_eq!(t.grants.video.can_update_own_metadata, Some(false));
         assert_eq!(t.extra.can_manage_agent_session, Some(false));
 
+        for signed in [false, true] {
+            g.video.agent = signed;
+            let mut requested = perm.clone();
+            requested.agent = !signed;
+            requested.can_manage_agent_session = true;
+            let jwt = m.refresh_token_with_permission(&g, &requested, 1_000).unwrap();
+            let refreshed = verify_token(&keys, &jwt, 1_000.0).unwrap();
+            assert_eq!(refreshed.grants.video.agent, signed);
+            assert_eq!(refreshed.extra.can_manage_agent_session, Some(true));
+        }
+        g.video.agent = false;
         g.expires_at = 1_000 + 7_200;
         let jwt = m.refresh_token_with_permission(&g, &perm, 1_000).unwrap();
         let t = verify_token(&keys, &jwt, 1_000.0).unwrap();

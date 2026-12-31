@@ -230,32 +230,20 @@ impl Room {
         let mut permission_applied = false;
         let mut publisher_next = None;
 
-        if let Some(new_perm) = permission {
+        if let Some(mut new_perm) = permission {
             let old_perm = self
                 .participants
                 .get(&sid)
                 .map(|p| p.info.permission.clone())
                 .ok_or(OpError::NotFound(PARTICIPANT_NOT_FOUND))?;
+            // VideoGrant.MatchesPermission ignores the signed agent bit.
+            new_perm.agent = old_perm.agent;
+            new_perm.can_receive_sensitive_data =
+                crate::permission::normalize_sensitivity_classes(new_perm.can_receive_sensitive_data);
             if old_perm != new_perm {
                 permission_applied = true;
                 if let Some(p) = self.participants.get_mut(&sid) {
-                    // Grants are stored explicitly once the server rewrote them.
-                    p.grants.video.can_publish = Some(new_perm.can_publish);
-                    p.grants.video.can_subscribe = Some(new_perm.can_subscribe);
-                    p.grants.video.can_publish_data = Some(new_perm.can_publish_data);
-                    p.grants.video.can_publish_sources = new_perm
-                        .can_publish_sources
-                        .iter()
-                        .map(|s| crate::permission::canonical_source(*s).into_owned())
-                        .collect();
-                    p.grants.video.can_update_own_metadata = Some(new_perm.can_update_metadata);
-                    p.grants.video.hidden = new_perm.hidden;
-                    p.grants.video.recorder = new_perm.recorder;
-                    p.grants.video.agent = new_perm.agent;
-                    p.grants.video.can_subscribe_metrics = Some(new_perm.can_subscribe_metrics);
-                    p.grants.video.can_manage_agent_session =
-                        Some(new_perm.can_manage_agent_session);
-                    p.grants.video.can_receive_sensitive_data = new_perm.sensitive_data_claim();
+                    p.grants.video.update_from_permission(&new_perm);
                     // Fixed Participant.ToProto reads the authoritative grant's
                     // projection. A newly materialized raw numeric source name
                     // is not an enum NAME and projects back to UNKNOWN here.

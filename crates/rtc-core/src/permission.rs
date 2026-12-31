@@ -125,6 +125,25 @@ pub struct VideoGrant {
 }
 
 impl VideoGrant {
+    /// Apply mutable participant permissions. Agent identity comes from
+    /// the signed join grant and survives both admin edits and token refresh.
+    pub fn update_from_permission(&mut self, p: &ParticipantPermission) {
+        self.can_publish = Some(p.can_publish);
+        self.can_subscribe = Some(p.can_subscribe);
+        self.can_publish_data = Some(p.can_publish_data);
+        self.can_publish_sources = p
+            .can_publish_sources
+            .iter()
+            .map(|s| canonical_source(*s).into_owned())
+            .collect();
+        self.can_update_own_metadata = Some(p.can_update_metadata);
+        self.hidden = p.hidden;
+        self.recorder = p.recorder;
+        self.can_subscribe_metrics = Some(p.can_subscribe_metrics);
+        self.can_manage_agent_session = Some(p.can_manage_agent_session);
+        self.can_receive_sensitive_data = p.sensitive_data_claim();
+    }
+
     /// Go VideoGrant.GetCanPublishSource: exact raw string vs canonical name.
     /// This is not the case-folded public ParticipantPermission projection.
     pub fn can_publish_source(&self, source: TrackSource) -> bool {

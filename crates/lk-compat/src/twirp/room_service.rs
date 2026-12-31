@@ -2228,11 +2228,9 @@ mod room_service_api_method_tests {
             serde_json::json!({"name": "api-up"}),
         )
         .await;
-        let session = state
-            .manager
-            .join(join_params("api-up", "alice"))
-            .await
-            .unwrap();
+        let mut join = join_params("api-up", "alice");
+        join.grants.video.agent = true;
+        let session = state.manager.join(join).await.unwrap();
 
         let (status, _) = invoke(
             &state,
@@ -2247,7 +2245,7 @@ mod room_service_api_method_tests {
             "a metadata-only update leaves older tokens usable"
         );
 
-        let (status, _) = invoke(
+        let (status, participant) = invoke(
             &state,
             &token,
             "UpdateParticipant",
@@ -2259,6 +2257,7 @@ mod room_service_api_method_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(participant["permission"]["agent"], true);
         assert!(
             store.contains("alice", "api-up"),
             "a permission change revokes the previous grants"
