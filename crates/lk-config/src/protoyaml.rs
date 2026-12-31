@@ -171,6 +171,30 @@ mod tests {
     use crate::official::{Config, decode_yaml};
 
     #[test]
+    fn recording_debug_hides_credentials_and_encoded_requests() {
+        let mut config = Config::default();
+        let yaml = "room:
+  room_configurations:
+    record:
+      egress:
+        tracks:
+          s3:
+            secret: upload-secret
+        room_egress:
+          room_name: preset-name";
+        decode_yaml(yaml, true, &mut config).unwrap();
+        let preset = config.room.room_configurations["record"].as_ref().unwrap();
+        let egress = preset.egress.as_ref().unwrap();
+        let upload = egress.tracks.as_ref().unwrap().s3.as_ref().unwrap();
+        let wire = &egress.room_egress.as_ref().unwrap().wire;
+        assert_eq!(upload.secret, "upload-secret");
+        assert!(!wire.is_empty());
+        let shown = format!("{preset:?}");
+        assert!(!shown.contains(&upload.secret));
+        assert!(!shown.contains(&format!("{wire:?}")));
+    }
+
+    #[test]
     fn ordinary_duplicate_policy_is_not_relaxed_by_protocol_projection() {
         let mut config = Config::default();
         assert!(decode_yaml("port: 1000\nport: 2000\n", true, &mut config).is_err());

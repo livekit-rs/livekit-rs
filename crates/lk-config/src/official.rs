@@ -114,7 +114,29 @@ macro_rules! go_ty {
     };
 }
 
+// Presets can be formatted before normalization. Keep credentials, destination
+// URLs and opaque protobuf bytes out of nested Debug output at the source.
+macro_rules! redact_recording_debug {
+    ($name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(<redacted>)"))
+            }
+        }
+    };
+}
+
 macro_rules! yaml_struct {
+    (@sensitive $name:ident $($rest:tt)*) => {
+        define_yaml_struct! { $name $($rest)* }
+        redact_recording_debug!($name);
+    };
+    ($($rest:tt)*) => {
+        define_yaml_struct! { #[derive(Debug)] $($rest)* }
+    };
+}
+
+macro_rules! define_yaml_struct {
     (
         $(#[$meta:meta])*
         $name:ident => $goname:literal $(, inline_until $stop:literal)? {
@@ -122,7 +144,7 @@ macro_rules! yaml_struct {
         }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, PartialEq)]
         pub struct $name {
             $( $(#[$fmeta])* pub $field: $ty, )*
         }
@@ -808,13 +830,13 @@ impl Walk for RoomAgentDispatches {
     fn walk(&mut self, _path: &str, _f: &mut dyn FnMut(&str, &mut dyn Leaf)) {}
 }
 
-yaml_struct! { RecordingProxy => "livekit.ProxyConfig" {url:String=String::new(),username:String=String::new(),password:String=String::new(),}}
-yaml_struct! { RecordingS3 => "livekit.S3Upload" {
+yaml_struct! { @sensitive RecordingProxy => "livekit.ProxyConfig" {url:String=String::new(),username:String=String::new(),password:String=String::new(),}}
+yaml_struct! { @sensitive RecordingS3 => "livekit.S3Upload" {
  access_key:String=String::new(),secret:String=String::new(),region:String=String::new(),endpoint:String=String::new(),bucket:String=String::new(),force_path_style:bool=false,metadata:BTreeMap<String,String> =BTreeMap::new(),tagging:String=String::new(),content_disposition:String=String::new(),proxy:Option<RecordingProxy> =None,session_token:String=String::new(),assume_role_arn:String=String::new(),assume_role_external_id:String=String::new(),
 }}
-yaml_struct! { RecordingGcp => "livekit.GCPUpload" {credentials:String=String::new(),bucket:String=String::new(),proxy:Option<RecordingProxy> =None,}}
-yaml_struct! { RecordingAzure => "livekit.AzureBlobUpload" {account_name:String=String::new(),account_key:String=String::new(),container_name:String=String::new(),}}
-yaml_struct! { RecordingAli => "livekit.AliOSSUpload" {access_key:String=String::new(),secret:String=String::new(),region:String=String::new(),endpoint:String=String::new(),bucket:String=String::new(),}}
+yaml_struct! { @sensitive RecordingGcp => "livekit.GCPUpload" {credentials:String=String::new(),bucket:String=String::new(),proxy:Option<RecordingProxy> =None,}}
+yaml_struct! { @sensitive RecordingAzure => "livekit.AzureBlobUpload" {account_name:String=String::new(),account_key:String=String::new(),container_name:String=String::new(),}}
+yaml_struct! { @sensitive RecordingAli => "livekit.AliOSSUpload" {access_key:String=String::new(),secret:String=String::new(),region:String=String::new(),endpoint:String=String::new(),bucket:String=String::new(),}}
 yaml_struct! { RecordingAdvanced => "livekit.EncodingOptions" {width:i32=0,height:i32=0,depth:i32=0,framerate:i32=0,audio_codec:i32=0,audio_bitrate:i32=0,audio_frequency:i32=0,video_codec:i32=0,video_bitrate:i32=0,key_frame_interval:f64=0.0,audio_quality:i32=0,video_quality:i32=0,}}
 // Fixed RoomConfiguration.UnmarshalYAML -> protoyaml uses descriptor fields,
 // including snake_case / flattened oneof names. Actual Go 24-row oracle corrected
@@ -827,15 +849,15 @@ yaml_struct! { RecordingSegments => "livekit.SegmentedFileOutput" {
  live_playlist_name:String=String::new(), segment_duration:u32=0, filename_suffix:i32=0,
  disable_manifest:bool=false, s3:Option<RecordingS3> = None,gcp:Option<RecordingGcp> = None,azure:Option<RecordingAzure> = None,#[allow(non_snake_case)] aliOSS:Option<RecordingAli> = None,
 }}
-yaml_struct! { RecordingStream => "livekit.StreamOutput" {protocol:i32=0, urls:Vec<String> =Vec::new(), destinations:Vec<Option<RecordingStreamDestination>> =Vec::new(),}}
-yaml_struct! { RecordingStreamDestination => "livekit.StreamDestination" {id:String=String::new(), url:String=String::new(),}}
+yaml_struct! { @sensitive RecordingStream => "livekit.StreamOutput" {protocol:i32=0, urls:Vec<String> =Vec::new(), destinations:Vec<Option<RecordingStreamDestination>> =Vec::new(),}}
+yaml_struct! { @sensitive RecordingStreamDestination => "livekit.StreamDestination" {id:String=String::new(), url:String=String::new(),}}
 yaml_struct! { RecordingImage => "livekit.ImageOutput" {
  capture_interval:u32=0,width:i32=0,height:i32=0,filename_prefix:String=String::new(),
  filename_suffix:i32=0,image_codec:i32=0,disable_manifest:bool=false,s3:Option<RecordingS3> = None,gcp:Option<RecordingGcp> = None,azure:Option<RecordingAzure> = None,#[allow(non_snake_case)] aliOSS:Option<RecordingAli> = None,
 }}
 yaml_struct! { RecordingFilter => "livekit.FilterParams" {include_events:Vec<String> =Vec::new(),exclude_events:Vec<String> =Vec::new(),}}
-yaml_struct! { RecordingWebhook => "livekit.WebhookConfig" {url:String=String::new(),signing_key:String=String::new(),filter_params:Option<RecordingFilter> =None,}}
-yaml_struct! { RecordingComposite => "livekit.RoomCompositeEgressRequest" {
+yaml_struct! { @sensitive RecordingWebhook => "livekit.WebhookConfig" {url:String=String::new(),signing_key:String=String::new(),filter_params:Option<RecordingFilter> =None,}}
+yaml_struct! { @sensitive RecordingComposite => "livekit.RoomCompositeEgressRequest" {
  room_name:String=String::new(),layout:String=String::new(),audio_only:bool=false,audio_mixing:i32=0,video_only:bool=false,
  custom_base_url:String=String::new(),file:Option<RecordingFile> = None,stream:Option<RecordingStream> = None,segments:Option<RecordingSegments> = None,preset:Option<i32> = None,advanced:Option<RecordingAdvanced> = None,
  file_outputs:Vec<Option<RecordingFile>> =Vec::new(),stream_outputs:Vec<Option<RecordingStream>> =Vec::new(),
@@ -862,10 +884,11 @@ yaml_struct! { RecordingTrackEgress => "livekit.TrackEgressConfig" {preset:Optio
 /// verbatim (`egress/auto.go:29-33`), so it is carried as its own wire encoding like `model::DataBlob`.
 /// `protoyaml::decode_room_configuration` fills `wire` from the validated descriptor projection after
 /// this accepts the mapping shape; presence, not emptiness, is what makes the arm launch.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RecordingStartEgress {
     pub wire: Vec<u8>,
 }
+redact_recording_debug!(RecordingStartEgress);
 
 impl GoType for RecordingStartEgress {
     fn go_type() -> String {
