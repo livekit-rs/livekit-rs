@@ -3,6 +3,7 @@
 use super::*;
 use crate::data::{DataSender, DataVerdict};
 use crate::media_api::{DataKind, MediaCommand};
+use bytes::Bytes;
 
 const CACHE_TTL: Duration = Duration::from_secs(10);
 const CACHE_BYTES: usize = 100_000;
@@ -16,7 +17,7 @@ struct CachedPacket {
     at: Instant,
     sender: ParticipantSid,
     sequence: u32,
-    payload: Vec<u8>,
+    payload: Bytes,
     identities: Vec<Identity>,
     sids: Vec<ParticipantSid>,
 }
@@ -67,7 +68,7 @@ impl ReliableCache {
 }
 
 impl Participant {
-    pub(super) fn hold_server_message(&mut self, payload: std::borrow::Cow<'_, [u8]>) -> bool {
+    pub(super) fn hold_server_message(&mut self, payload: Bytes) -> bool {
         // Count encoded bytes, including the envelope. Reject the whole
         // message on overflow and report drops once the replay finishes.
         if payload.len() > 100_000_usize.saturating_sub(self.joining_reliable_bytes) {
@@ -75,7 +76,7 @@ impl Participant {
             return false;
         }
         self.joining_reliable_bytes += payload.len();
-        self.joining_reliable.push_back(payload.into_owned());
+        self.joining_reliable.push_back(payload);
         true
     }
 }
@@ -198,6 +199,8 @@ impl Room {
             }
             p.last_reliable_seq = sequence;
         }
+        // Keep one immutable envelope for live delivery and all joining replays.
+        let payload = Bytes::from(payload);
         // Go Room.onDataMessage caches each accepted sequence before
         // BroadcastDataPacketForRoom deduplicates live fanout by nonce.
         if kind == DataKind::Reliable && sequence != 0 {
@@ -230,7 +233,7 @@ impl Room {
         &mut self,
         source: Option<ParticipantMessage<'_>>,
         kind: DataKind,
-        payload: Vec<u8>,
+        payload: Bytes,
         destination_identities: &[Identity],
         destination_sids: &[ParticipantSid],
         sequence: u32,
@@ -258,7 +261,6 @@ impl Room {
             })
             .map(|(s, _)| s.clone())
             .collect();
-        let payload = bytes::Bytes::from(payload);
         let mut raw_payload = None;
         let mut forwarded = Vec::new();
         for to in recipients {
@@ -287,7 +289,7 @@ impl Room {
                             to,
                             kind,
                             payload: raw_payload
-                                .get_or_insert_with(|| bytes::Bytes::copy_from_slice(bytes))
+                                .get_or_insert_with(|| Bytes::copy_from_slice(bytes))
                                 .clone(),
                             expected_transport: Some(p.primary),
                         });
@@ -303,7 +305,7 @@ impl Room {
                     if sender.is_some() {
                         continue;
                     }
-                    p.hold_server_message(payload.as_ref().into());
+                    p.hold_server_message(payload.clone());
                     continue;
                 }
                 if !p.is_active() {
@@ -378,7 +380,7 @@ impl Room {
                 raw: false,
                 to: sid.clone(),
                 kind: DataKind::Reliable,
-                payload: payload.into(),
+                payload,
                 expected_transport: Some(transport),
             })
             .collect();

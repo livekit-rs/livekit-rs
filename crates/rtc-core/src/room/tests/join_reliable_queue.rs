@@ -361,6 +361,11 @@ fn the_tracked_api_send_holds_across_the_fence_and_replays() {
         (1, 6),
         "the message the API send owns is held, exactly as Go leg B leaves it"
     );
+    assert_eq!(
+        room.participants[&sub].joining_reliable[0].as_ptr(),
+        writes[0].payload.as_ptr(),
+        "admission should retain the encoded envelope without copying"
+    );
     let effects = room.take_effects();
     assert!(
         matches!(
@@ -632,11 +637,24 @@ fn replay_keeps_sequenced_packets_deduplicated_during_live_fanout() {
     for seq in [1, 2, 2] {
         room.data_received_at(&publisher.sid, DataKind::Reliable, "_reliable", &[seq], now);
     }
-    assert_eq!(bodies_for(&room.take_effects(), &live.sid), vec![vec![1]]);
+    let live_effects = room.take_effects();
+    assert_eq!(bodies_for(&live_effects, &live.sid), vec![vec![1]]);
     room.primary_transport_established(&sub, primary);
+    let replay = room.take_effects();
+    assert_eq!(replay_bodies(&replay, &sub), vec![vec![1], vec![2]]);
+    let live_payload = live_effects.iter().find_map(|effect| match effect {
+        Effect::Media(MediaCommand::ForwardData { writes, .. }) => Some(&writes[0].payload),
+        _ => None,
+    });
+    let replay_payload = replay.iter().find_map(|effect| match effect {
+        Effect::Media(MediaCommand::ReplayJoiningReliable { writes, .. }) => {
+            Some(&writes[0].payload)
+        }
+        _ => None,
+    });
     assert_eq!(
-        replay_bodies(&room.take_effects(), &sub),
-        vec![vec![1], vec![2]]
+        live_payload.unwrap().as_ptr(),
+        replay_payload.unwrap().as_ptr()
     );
 }
 

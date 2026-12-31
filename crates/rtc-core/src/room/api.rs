@@ -439,7 +439,7 @@ impl Room {
         self.route_data(
             None,
             kind,
-            payload,
+            payload.into(),
             destination_identities,
             destination_sids,
             0,
@@ -504,7 +504,7 @@ impl Room {
             } else if kind != DataKind::Reliable {
                 p.is_active()
             } else if !p.can_write_reliable && !p.joining_replay_in_progress {
-                p.hold_server_message(payload.as_ref().into());
+                p.hold_server_message(payload);
                 false
             } else {
                 p.is_active()
