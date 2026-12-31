@@ -101,6 +101,7 @@ pub struct StreamRx {
     /// sequence number. Bounded by `RED_RECENT_PACKETS`.
     red_recent: VecDeque<(SeqNo, u64)>,
     highest_red_seq: Option<SeqNo>,
+    red_primary_highest: (u64, u64),
 
     /// Last observed media time in an RTP packet.
     last_time: Option<MediaTime>,
@@ -571,6 +572,7 @@ impl StreamRx {
         }
         self.red_recent.clear();
         self.highest_red_seq = None;
+        self.red_primary_highest = (0, 0);
         self.pending_request_keyframe = None;
         self.pending_request_remb = None;
     }
@@ -647,6 +649,7 @@ impl StreamRx {
             previous_repair: None,
             red_recent: VecDeque::new(),
             highest_red_seq: None,
+            red_primary_highest: (0, 0),
             last_time: None,
             pending_request_keyframe: None,
             pending_request_remb: None,
@@ -1008,6 +1011,17 @@ impl StreamRx {
         }
     }
 
+    /// Mirror RedPrimaryReceiver in arrival order, before jitter buffering.
+    /// An inverted copy must leave its slot open for a late original.
+    pub(crate) fn admit_red_primary(&mut self, seq: SeqNo, time: u64) -> bool {
+        let (high, latest) = self.red_primary_highest;
+        if latest != 0 && ((*seq > high && time < latest) || (*seq < high && time > latest)) {
+            return false;
+        }
+        self.red_primary_highest = (high.max(*seq), latest.max(time));
+        true
+    }
+
     /// LiveKit's RED depacketizer starts history at the first carrier and
     /// only considers the preceding eight sequence slots, even on reordering.
     pub(crate) fn livekit_red_depth(&mut self, carrier: SeqNo) -> usize {
@@ -1341,6 +1355,7 @@ impl StreamRx {
         self.reset_media_events();
         self.red_recent.clear();
         self.highest_red_seq = None;
+        self.red_primary_highest = (0, 0);
         self.pending_request_keyframe = None;
         self.pending_request_remb = None;
         self.last_report_arrival = None;
@@ -1801,6 +1816,7 @@ impl StreamRx {
         }
         self.red_recent.clear();
         self.highest_red_seq = None;
+        self.red_primary_highest = (0, 0);
         self.reset_roc = Some(roc);
     }
 

@@ -828,3 +828,27 @@ fn livekit_red_malformed_start_still_tracks_carrier_sequence() {
     let frames: Vec<_> = t.media().into_iter().map(|m| **m.seq_range.start()).collect();
     assert_eq!(frames, [101, 102, 103]);
 }
+
+#[test]
+fn livekit_red_late_original_replaces_inverted_copy_and_recovers_older_frames() {
+    let mut t = raw::connect(None);
+    t.r.rtc.set_livekit_red_recovery(true);
+    let pt = *t.opus_pt;
+    let red = pt | 0x80;
+    for (sn, body) in [
+        (100u32, vec![pt, 100]),
+        // Offset 4800 places the copy of 103 before 100.
+        (104, vec![red, 75, 0, 1, pt, 99, 104]),
+        (103, vec![red, 30, 0, 1, red, 15, 0, 1, pt, 101, 102, 103]),
+    ] {
+        let pkt = str0m::rtp::RtpWrite::new(t.red_pt, u64::from(sn).into(), sn * 960, t.l.start, body);
+        t.l.direct_api().stream_tx(&t.ssrc).unwrap().write_rtp(pkt);
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let settle = t.l.duration() + Duration::from_secs(1);
+    while t.l.duration() < settle {
+        progress(&mut t.l, &mut t.r).unwrap();
+    }
+    let frames: Vec<_> = t.media().into_iter().map(|m| m.data[0]).collect();
+    assert_eq!(frames, [100, 101, 102, 103, 104]);
+}

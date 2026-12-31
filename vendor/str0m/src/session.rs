@@ -1871,6 +1871,9 @@ impl Session {
                 // Mark it so the seq is neither NACKed nor recovered again from a later packet.
                 // It is not counted as received (it was lost on the wire), so reception reports
                 // still carry the real loss.
+                if self.livekit_red_recovery && !stream.admit_red_primary(rec_seq, numer) {
+                    continue;
+                }
                 stream.mark_red_recovered(rec_seq, numer);
 
                 let rec_time = MediaTime::new(numer, clock_rate);
@@ -1895,6 +1898,11 @@ impl Session {
                         .set(crate::media::RedRecovered);
                 }
                 red_recovered.push((rec_header, Arc::from(b.payload), rec_seq, rec_time));
+            }
+            if self.livekit_red_recovery {
+                // Keep the carrier for RED subscribers. The Opus leg filters
+                // inverted primaries separately in RedChains.
+                stream.admit_red_primary(seq_no, receipt_outer.time.numer());
             }
             (receipt_outer, un.primary)
         } else {
