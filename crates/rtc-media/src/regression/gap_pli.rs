@@ -363,3 +363,27 @@ fn dd_restart_without_structure_seeds_the_receiving_rid_until_a_keyframe() {
     up.set_expected_at(-1, now + Duration::from_secs(4));
     assert!(up.seed_deadline().is_none());
 }
+
+#[test]
+fn detected_restart_starts_a_new_descriptor_frame_clock() {
+    let now = Instant::now();
+    let (mut engine, _, di) = peer_stats_allocation_fixture(now);
+    let ui = engine.downs.get(di).unwrap().up;
+    let up = engine.ups.get_mut(ui).unwrap();
+    up.set_mime("video/av1", now);
+    for (delay, frame) in [(0, 65000u16), (1, 3)] {
+        let at = now + Duration::from_secs(delay);
+        if delay != 0 {
+            up.detected_source_restart(None, &engine.audio_params, at);
+        }
+        let [hi, lo] = frame.to_be_bytes();
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(crate::av1::RawDescriptor(
+            [0xc0, hi, lo, 0x80, 1, 0xba, 0x20].into(),
+        ));
+        let parsed = up.av1_packets.parse(&ext, frame.into(), at, true).unwrap();
+        assert_eq!(parsed.frame, u64::from(frame));
+        assert_eq!(parsed.keyframe, u64::from(frame));
+        assert_eq!(parsed.generation, 0);
+    }
+}

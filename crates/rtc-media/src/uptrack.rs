@@ -558,12 +558,9 @@ impl UpTrack {
         self.red_chain = Default::default();
         self.ingress_packets.retain(|window| window.rid != rid);
         self.reset_cost_measurements(now);
-        self.av1 = Default::default();
-        self.svc = false;
-        self.svc_base_rate = Default::default();
-        self.av1_packets.restart();
-        self.dd_source = Default::default();
-        self.av1_packet_t0_time = None;
+        // BufferBase recreates the DD parser on an RTP source restart.
+        // Only a descriptor timeout within one source retains its frame cycle.
+        self.reset_video_source();
         // The authenticated native source identity resets only its own encoding
         // lazily; a restart on RID q must not discard h/f measured rates.
         if self.audio_level.is_some() {
