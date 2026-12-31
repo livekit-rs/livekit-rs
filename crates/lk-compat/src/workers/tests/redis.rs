@@ -51,6 +51,13 @@ fn marker(raw: &mut Vec<u8>) {
 #[ignore = "requires coordinator-owned WORKERS_REDIS_URL isolated Redis"]
 async fn real_redis_store_retains_unknowns_generation_order_indexes_and_version_marker() {
     let (store, mut redis) = connection().await;
+    // Go accepts a standalone hyphen as the first prerelease component.
+    redis::cmd("SET")
+        .arg("livekit_version")
+        .arg("1.13.10-.rc")
+        .query_async::<()>(&mut redis)
+        .await
+        .unwrap();
     store.start("1.13.10").await.unwrap();
     assert_eq!(
         redis::cmd("GET")

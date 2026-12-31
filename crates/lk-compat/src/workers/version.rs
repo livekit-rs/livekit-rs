@@ -40,20 +40,13 @@ fn parse(text: &str) -> Option<Version> {
         segments.push(0);
     }
     let suffix = &body[end..];
-    let pre = if suffix.is_empty() {
-        ""
-    } else {
-        if suffix == "-" {
-            "-"
-        } else {
-            suffix.strip_prefix('-').unwrap_or(suffix)
-        }
+    // NewVersion's optional separator backtracks when '-' itself is
+    // the first prerelease component, e.g. "1.2.3-.rc".
+    let pre = match suffix.strip_prefix('-') {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('.') => rest,
+        _ => suffix,
     };
     if !suffix.is_empty() && !valid_parts(pre) {
-        return None;
-    }
-    // A prerelease starting with a number requires the separator, unlike letters.
-    if !suffix.is_empty() && !suffix.starts_with('-') && pre.as_bytes()[0].is_ascii_digit() {
         return None;
     }
     Some(Version {
@@ -61,6 +54,19 @@ fn parse(text: &str) -> Option<Version> {
         pre: pre.into(),
     })
 }
+// go-version compares the values returned by strconv.ParseInt even
+// after two failed parses. Syntax errors return zero, range errors
+// saturate. Parse the magnitude first, as Go checks uint64 overflow
+// before it checks whether the signed result fits.
+fn nonnumeric_value(part: &str) -> i64 {
+    let digits = part.strip_prefix('-').unwrap_or(part);
+    match digits.parse::<u64>() {
+        Err(e) if *e.kind() != std::num::IntErrorKind::PosOverflow => 0,
+        _ if part.starts_with('-') => i64::MIN,
+        _ => i64::MAX,
+    }
+}
+
 fn compare_part(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
@@ -84,7 +90,7 @@ fn compare_part(a: &str, b: &str) -> Ordering {
     match (ai, bi) {
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) if a > b => Ordering::Greater,
+        (Err(_), Err(_)) if a > b || nonnumeric_value(a) > nonnumeric_value(b) => Ordering::Greater,
         (Ok(a), Ok(b)) if a > b => Ordering::Greater,
         _ => Ordering::Less,
     }
@@ -147,9 +153,15 @@ mod tests {
             ("1.13.10.0-rc1", "1.13.10", false),
             ("1.13.11", "1.13.10", false),
             ("1.13", "1.13.0", false),
+            ("1.2.3-.rc", "1.2.3", true),
+            ("1.2.3-.2+build", "1.2.3--.3", true),
+            ("1.2.3-xyz", "1.2.3-9223372036854775808", true),
+            ("1.2.3--9223372036854775809", "1.2.3--.2", true),
         ] {
             assert_eq!(should_update(old, current), Ok(want), "{old} -> {current}");
         }
+        assert!(should_update("1.2.3-.", "1.2.3").is_err());
+        assert!(should_update("1.2.3-..2", "1.2.3").is_err());
         assert!(should_update("not a version", "1.13.10").is_err());
     }
 }
