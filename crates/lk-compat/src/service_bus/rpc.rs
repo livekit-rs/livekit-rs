@@ -662,9 +662,8 @@ impl RpcClient {
         } else {
             tokio::select! {
                 biased;
-                _=options.cancel.cancelled()=>Err(RpcError::canceled()),
                 _=self.close.cancelled()=>Err(RpcError::closed()),
-                _=setup_bound(deadline, publishing)=>Err(RpcError::timed_out()),
+                error=setup_bound(deadline, publishing, options.cancel.clone())=>Err(error),
                 result=call=>result,
             }
         };
@@ -779,7 +778,9 @@ impl RpcClient {
                 tokio::select! {
                     biased;
                     _=self.close.cancelled(),if self.bus.is_local()=>return Err(RpcError::closed()),
-                    _=options.cancel.cancelled(),if self.bus.is_local()=>break state.finish()?,
+                    // PSRPC selectServerUntil resolves held errors and bids on
+                    // caller cancellation just as it does on affinity expiry.
+                    _=options.cancel.cancelled()=>break state.finish()?,
                     _=tokio::time::sleep_until(state.until(until).into())=>break state.finish()?,
                     bytes=async{match local_claims.as_mut(){Some(receiver)=>receiver.recv().await.ok_or(TransportError::Disconnected),None=>subscriptions.claims.as_mut().expect("claim registered").recv().await}}=>{
                         let claim=self.bus.decode::<pb::ClaimRequest>(&bytes?).map_err(|_|RpcError::malformed_response("invalid claim envelope"))?.message;
@@ -809,6 +810,7 @@ impl RpcClient {
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(deadline.into()) => return Err(RpcError::timed_out()),
+                    _ = options.cancel.cancelled() => return Err(RpcError::canceled()),
                     granted = publish => granted,
                 }
             }
@@ -824,11 +826,11 @@ impl RpcClient {
                     bytes=local_responses.as_mut().expect("local response map").recv()=>bytes.ok_or(TransportError::Disconnected)?,
                 }
             } else {
-                // Cancellation and client close stay with the caller; only the method
-                // bound stamped after Publish lives here.
+                // Once selection is over, cancellation ends the response wait.
                 tokio::select! {
                     biased;
                     _=tokio::time::sleep_until(deadline.into())=>return Err(RpcError::timed_out()),
+                    _=options.cancel.cancelled()=>return Err(RpcError::canceled()),
                     bytes=subscriptions.responses.as_mut().expect("response registered").recv()=>bytes?,
                 }
             };
@@ -1868,12 +1870,17 @@ pub(crate) fn capture_expiry_ns(deadline: Instant) -> i64 {
 /// the caller's context, and the method timer is only created once Publish returns
 /// (pkg/client/rpc.go:136-141). When the publish signal arrives this stops resolving,
 /// leaving the later post-publish bound to own the response wait.
-async fn setup_bound(deadline: Instant, published: oneshot::Receiver<()>) {
+async fn setup_bound(
+    deadline: Instant,
+    published: oneshot::Receiver<()>,
+    cancel: Cancellation,
+) -> RpcError {
     tokio::pin!(published);
     tokio::select! {
         biased;
-        _=published=>std::future::pending::<()>().await,
-        _=tokio::time::sleep_until(deadline.into())=>{},
+        _=published=>std::future::pending::<RpcError>().await,
+        _=cancel.cancelled()=>RpcError::canceled(),
+        _=tokio::time::sleep_until(deadline.into())=>RpcError::timed_out(),
     }
 }
 

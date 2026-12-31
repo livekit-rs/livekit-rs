@@ -517,6 +517,7 @@ async fn pre_publish_bound_stands_down_once_publish_returns() {
     let bound = tokio::spawn(setup_bound(
         Instant::now() + Duration::from_millis(20),
         waiting,
+        Cancellation::default(),
     ));
     published.send(()).unwrap();
     assert!(
@@ -529,7 +530,9 @@ async fn pre_publish_bound_stands_down_once_publish_returns() {
 async fn pre_publish_bound_holds_a_call_that_never_reaches_publish() {
     let (published, waiting) = oneshot::channel::<()>();
     let started = Instant::now();
-    let bound = tokio::spawn(setup_bound(started + Duration::from_millis(20), waiting));
+    let bound = tokio::spawn(setup_bound(
+        started + Duration::from_millis(20), waiting, Cancellation::default(),
+    ));
     tokio::time::timeout(Duration::from_secs(2), bound)
         .await
         .expect("a stuck subscription cannot leave the caller unbounded")
@@ -631,4 +634,57 @@ fn selection_only_starts_positive_timers_on_eligible_bids() {
     state.claim(claim("better", 0.9), opts);
     assert_eq!(state.until(limit), first);
     assert_eq!(state.finish().unwrap().server, "better");
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated IO_RPC_TEST_REDIS_URL Redis broker"]
+async fn actual_redis_egress_selection_retains_worker_error_on_cancel() {
+    use super::super::redis_transport::TransportLimits;
+    let url = std::env::var("IO_RPC_TEST_REDIS_URL").expect("dedicated broker URL");
+    let limits = TransportLimits {
+        wire: wire::WireLimits {
+            encoded_bytes: 1024 * 1024,
+            decompressed_bytes: 1024 * 1024,
+        },
+        compression: wire::CompressionPolicy::default(),
+        inbox_messages: 64,
+        subscriptions: 32,
+        commands: 16,
+        io_timeout: Duration::from_secs(2),
+    };
+    let transport = RedisTransport::connect(&url, limits).await.unwrap();
+    let bus = RpcBus::from(transport.clone());
+    let spec = MethodSpec {
+        service: "EgressInternal".into(),
+        method: "StartEgress".into(),
+        topics: vec![rtc_core::ids::new_sid("run_")],
+        require_claim: true,
+        queue: false,
+    };
+    let mut observer = bus.subscribe::<pb::Request>(&spec.request_channel(), false).await.unwrap();
+    let client = RpcClient::new(transport, 2).unwrap();
+    let mut options = CallOptions::new(Duration::from_secs(5));
+    options.selection.maximum_affinity = 1.0;
+    let cancel = options.cancel.clone();
+    let worker = async {
+        let bytes = observer.recv().await.unwrap();
+        let req = bus.decode::<pb::Request>(&bytes).unwrap().message;
+        bus.publish(&channels::response(&spec.service, &req.client_id), &pb::Response {
+            request_id: req.request_id,
+            code: "invalid_argument".into(),
+            error: "invalid recording output".into(),
+            ..Default::default()
+        }).await.unwrap();
+        // Give the local broker time to deliver the held error before cancellation.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+    };
+    let body = String::new();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(client.unary::<String, String>(&spec, &body, options), worker)
+    }).await.unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "invalid_argument");
+    assert_eq!(error.message, "invalid recording output");
+    client.close_and_wait().await;
 }
