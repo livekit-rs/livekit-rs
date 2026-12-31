@@ -2640,6 +2640,21 @@ fn newly_authorized_request_can_reuse_a_cancelled_cid() {
         now,
     )
     .unwrap();
+    // The denied media arrival cancels the pending CID, not the grant change.
+    let media = RemoteMedia {
+        receiver_ssrc: None,
+        registration: crate::media_api::PublicationRegistration::Pending,
+        participant: alice.sid.clone(),
+        transport,
+        mid: "0".into(),
+        kind: TrackKind::Audio,
+        msid_track_id: "cid".into(),
+        rids: vec![],
+        mime_type: "audio/opus".into(),
+    };
+    room.media_arrives(media.clone(), now);
+    assert_eq!(room.published_track_count(), 0);
+    assert!(room.participants[&alice.sid].is_released_cid("cid"));
     room.api_update_participant(
         &Identity::from("alice"),
         "",
@@ -2654,20 +2669,7 @@ fn newly_authorized_request_can_reuse_a_cancelled_cid() {
         add_track("cid", TrackKind::Audio, TrackSource::Microphone),
         now,
     );
-    room.media_arrives(
-        RemoteMedia {
-            receiver_ssrc: None,
-            registration: crate::media_api::PublicationRegistration::Pending,
-            participant: alice.sid.clone(),
-            transport,
-            mid: "0".into(),
-            kind: TrackKind::Audio,
-            msid_track_id: "cid".into(),
-            rids: vec![],
-            mime_type: "audio/opus".into(),
-        },
-        now,
-    );
+    room.media_arrives(media, now);
     assert_eq!(room.published_track_count(), 1);
     let snapshots: Vec<_> = room.take_effects().into_iter().filter_map(|effect| match effect {
         Effect::Media(MediaCommand::SetReleasedTrackCids { transport: tid, cids })

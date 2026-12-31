@@ -55,7 +55,10 @@ impl Room {
             .participants
             .get(sid)
             .is_some_and(|p| p.grants.video.can_publish_source(req.source));
-        if !allowed {
+        // Only a new AddTrack needs admission. Go wakes an already accepted
+        // replacement when the old CID closes, then checks the current grant
+        // in onMediaTrack before the new receiver may bind.
+        if queued_info.is_none() && !allowed {
             return reject(self, RequestOutcome::NotAllowed, String::new());
         }
         if !matches!(req.kind, TrackKind::Audio | TrackKind::Video) {
@@ -1005,40 +1008,6 @@ impl Room {
             "publish", d.info.kind, false, now.saturating_duration_since(d.pending.created_at),
         );
         self.release_pending_track(sid, d.pending, now);
-    }
-
-    // Keep each revoked SID separate so reusing one alias cannot clear
-    // another replacement's late-media protection.
-    pub(super) fn retire_replacement_aliases(
-        &mut self,
-        sid: &ParticipantSid,
-        groups: impl Iterator<Item = Vec<String>>,
-    ) {
-        let Some(p) = self.participants.get_mut(sid) else {
-            return;
-        };
-        let mut changed = false;
-        for mut aliases in groups {
-            aliases.retain(|cid| {
-                !cid.is_empty()
-                    && !p.published_signal_cids.values().any(|id| id == cid)
-                    && !p.info.tracks.iter().any(|t| track_has_cid(t, cid))
-                    && !p.pending.iter().chain(p.queued.values().flatten()).any(|t| {
-                        t.request.cid == *cid || track_has_cid(&t.info, cid)
-                    })
-                    && !p.deferred_publications.iter().any(|d| {
-                        d.pending.request.cid == *cid || track_has_cid(&d.info, cid)
-                    })
-            });
-            if !aliases.is_empty() {
-                p.parked_media.retain(|m| !aliases.contains(&m.msid_track_id));
-                p.remember_released_cids(aliases);
-                changed = true;
-            }
-        }
-        if changed {
-            self.sync_released_track_cids(sid);
-        }
     }
 
     // Send the bounded room snapshot so alias removal and eviction also

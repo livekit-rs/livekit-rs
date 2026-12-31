@@ -291,42 +291,6 @@ impl Room {
                 for pending in revoked_deferred {
                     self.release_pending_track(&sid, pending, now);
                 }
-                // Release whole pending SID groups first so their queued codec
-                // aliases are remembered when late media arrives. Then prune
-                // denied replacements behind surviving or active publications.
-                if let Some(p) = self.participants.get_mut(&sid) {
-                    let mut retired = std::collections::BTreeMap::new();
-                    p.queued.retain(|cid, queued| {
-                        // Replacements behind a declaration without media belong to
-                        // the same pending group. Release it together if binding fails.
-                        if p.pending.iter().any(|t| t.request.cid == *cid) {
-                            return true;
-                        }
-                        queued.retain(|pending| {
-                            let (request, info) = (&pending.request, &pending.info);
-                            let allowed = new_perm.can_publish_source(request.source);
-                            if !allowed {
-                                let aliases = retired.entry(info.sid.clone()).or_insert_with(Vec::new);
-                                for codec in &info.codecs {
-                                    aliases.push(codec.cid.clone());
-                                    aliases.push(codec.sdp_cid.clone());
-                                }
-                            }
-                            if !allowed
-                                && let Some(watch) = self
-                                    .publication_monitors
-                                    .get_mut(&(sid.clone(), info.sid.clone()))
-                            {
-                                watch.cancel_queued();
-                            }
-                            allowed
-                        });
-                        !queued.is_empty()
-                    });
-                    if !retired.is_empty() {
-                        self.retire_replacement_aliases(&sid, retired.into_values());
-                    }
-                }
                 // Unpublish tracks whose source is no longer allowed.
                 let revoked: Vec<TrackSid> = self
                     .participants

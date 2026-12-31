@@ -1840,7 +1840,13 @@ fn sdp_receiver_retains_admin_mute_and_audio_updates_before_dtls() {
 }
 
 #[test]
-fn denied_replacement_cannot_bind_late_media_to_another_microphone() {
+fn queued_replacement_rechecks_permission_when_parked_media_is_retried() {
+    for restore in [false, true] {
+        check_queued_replacement(restore);
+    }
+}
+
+fn check_queued_replacement(restore: bool) {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     let (mut room, now, alice, transport) = setup();
     connected(&mut room, &alice.sid, transport, now);
@@ -1858,7 +1864,8 @@ fn denied_replacement_cannot_bind_late_media_to_another_microphone() {
     });
     room.add_track(&alice.sid, replacement, now);
     let p = &room.participants[&alice.sid];
-    assert_ne!(p.queued["cid"][0].info.sid, live);
+    let next = p.queued["cid"][0].info.sid.clone();
+    assert_ne!(next, live);
     let mut permission = p.info.permission.clone();
     permission.can_publish_sources = vec![TrackSource::Microphone];
     room.api_update_participant(
@@ -1880,11 +1887,39 @@ fn denied_replacement_cannot_bind_late_media_to_another_microphone() {
     late.msid_track_id = "screen-opus".into();
     room.handle_media_event(MediaEvent::RemoteMediaAdded(late), now);
     let p = &room.participants[&alice.sid];
-    assert!(p.queued.is_empty());
+    assert_eq!(p.queued["cid"][0].info.sid, next);
     assert_eq!(p.pending.len(), 1);
     assert!(p.published(&live).is_some());
-    assert!(!p.is_released_cid("cid"));
-    assert!(p.is_released_cid("screen-opus"));
+    assert!(!p.is_released_cid("screen-opus"));
+    if restore {
+        room.api_update_participant(
+            &Identity::from("alice"),
+            "",
+            "",
+            &BTreeMap::new(),
+            Some(Default::default()),
+            now,
+        )
+        .unwrap();
+    }
+    room.take_effects();
+    room.unpublish_track(&alice.sid, &live, false, TrackClose::Announce, now);
+    let effects = room.take_effects();
+    assert!(signals_to(&effects, &alice.sid).iter().any(|e| matches!(
+        e, SignalEvent::TrackPublished { track, .. } if track.sid == next
+    )));
+    assert_eq!(
+        effects.iter().any(|e| matches!(
+            e, Effect::Media(MediaCommand::BindTrack { track_sid, .. }) if track_sid == &next
+        )),
+        restore
+    );
+    let p = &room.participants[&alice.sid];
+    assert!(p.queued.is_empty());
+    assert_eq!(p.pending.len(), 1);
+    assert_eq!(p.pending[0].request.cid, "fresh");
+    assert_eq!(p.published(&next).is_some(), restore);
+    assert_eq!(p.is_released_cid("screen-opus"), !restore);
 }
 
 #[test]
