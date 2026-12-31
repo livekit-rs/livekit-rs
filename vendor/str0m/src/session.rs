@@ -133,6 +133,7 @@ pub(crate) struct Session {
     // Payload params for SSRC 0 BWE probes.
     // Lazy init when we see the PT.
     probe_payload_params: Option<PayloadParams>,
+    probe_codec_twcc: Option<bool>,
 
     pub(crate) receiver_report_rtt_enabled: bool,
     pub(crate) downtrack_dlrr: bool,
@@ -305,6 +306,7 @@ impl Session {
             codec_config: config.codec_config.clone(),
             answer_in_offer_order: config.answer_in_offer_order,
             probe_payload_params: None,
+            probe_codec_twcc: None,
 
             receiver_report_rtt_enabled: false,
             downtrack_dlrr: false,
@@ -1638,9 +1640,10 @@ impl Session {
         };
         if let Some(transport_cc) = transport_cc {
             if let Some(profile) = &mut self.livekit_publisher_twcc {
-                let video_twcc = if ssrc.is_probe() {
-                    // Pion binds SSRC 0 to an implicit video receiver. The
-                    // synthetic probe codec is only for SRTP and has no SDP.
+                let video_twcc = if ssrc.is_probe() && let Some(enabled) = self.probe_codec_twcc {
+                    enabled && self.exts.negotiated_video_id(Extension::TransportSequenceNumber).is_some()
+                } else if ssrc.is_probe() {
+                    // Direct API streams have no SDP codec table.
                     self.medias.iter().any(|media| {
                         !media.stopped()
                             && media.kind().is_video()
@@ -3056,6 +3059,17 @@ impl Session {
         }
     }
 
+    pub(crate) fn remember_probe_codec(&mut self) {
+        // Pion creates the implicit SSRC 0 receiver without a transceiver.
+        // Its StreamInfo uses the first negotiated video codec, independent
+        // of the probe payload type and later additions to the codec list.
+        if self.probe_codec_twcc.is_none() {
+            self.probe_codec_twcc = self.medias.iter()
+                .find_map(|m| m.video_feedback.first())
+                .map(|f| f.transport_cc);
+        }
+    }
+
     pub(crate) fn enable_livekit_publisher_twcc(&mut self) {
         self.twcc_rx_register.enable_publisher_history();
         self.livekit_publisher_twcc = Some(LiveKitPublisherTwcc {
@@ -4039,6 +4053,47 @@ mod tests {
         assert_eq!(report.base_seq, 110_001_u32 as u16);
         assert_eq!(report.status_count, 2);
         assert_eq!(*next, 110_003);
+    }
+
+    #[test]
+    fn probe_twcc_uses_first_video_codec_and_retained_receiver_extension() {
+        use crate::{Rtc, change::SdpOffer, media::MediaKind};
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let key = KeyingMaterial::new(&vec![0x61; profile.keying_material_len()]);
+        let mut client = Rtc::builder().build(now);
+        let mut change = client.sdp_api();
+        change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        let raw = offer.to_sdp_string();
+        let first = raw.lines().find(|l| l.starts_with("m=video")).unwrap()
+            .split_whitespace().nth(3).unwrap();
+        let fb = format!("a=rtcp-fb:{first} transport-cc");
+        assert!(raw.contains(&fb));
+        for (enabled, withdraw) in [(false, false), (true, true)] {
+            let mut server = Rtc::builder().build(now);
+            server.direct_api().enable_livekit_publisher_twcc();
+            for remove in [false, withdraw] {
+                let text: String = raw.split_inclusive('\n').filter(|line| {
+                    (enabled || !line.starts_with(&fb)) && (!remove || !line.contains("transport-wide"))
+                }).collect();
+                server.sdp_api().accept_offer(SdpOffer::from_sdp_string(&text).unwrap()).unwrap();
+            }
+            let session = &mut server.session;
+            let feedback = &session.medias[0].video_feedback;
+            assert_eq!(feedback[0].transport_cc, enabled);
+            assert!(feedback.iter().skip(1).any(|f| f.transport_cc));
+            let mut tx = SrtpContext::new(crypto, profile, &key, true);
+            session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+            let packet = [0xb0, *feedback[0].pt, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+                          0xbe, 0xde, 0, 1, 0x31, 0, 1, 0, 0, 0, 0, 4];
+            let header = RtpHeader::parse(&packet, &session.exts).unwrap();
+            let wire = tx.protect_rtp(&packet, &header, 1);
+            session.handle_rtp_receive(now, &wire);
+            assert_eq!(session.twcc_rx_register.max_seq().is_some(), enabled, "withdraw={withdraw}");
+        }
     }
 
     #[test]
