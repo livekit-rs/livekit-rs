@@ -260,6 +260,22 @@ impl UpTrack {
         seeder.rid = rid;
     }
 
+    pub(crate) fn update_video_seeding(
+        &mut self,
+        rid: Option<Rid>,
+        first_binding: bool,
+        dd_restart: bool,
+        now: Instant,
+    ) {
+        // Pending DD feedback may predate publication binding. Binding
+        // already starts the seeder and must also reset the old clock and PLI.
+        if first_binding {
+            self.bind_video_source(rid, now);
+        } else if dd_restart {
+            self.seed_after_dd_restart(rid, now);
+        }
+    }
+
     pub(crate) fn bind_video_source(&mut self, rid: Option<Rid>, now: Instant) {
         // A replacement SSRC gets a new Go buffer even on an unchanged RID.
         // Its first PLI must not inherit the previous buffer's throttle.

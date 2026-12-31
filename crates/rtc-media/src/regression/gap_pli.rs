@@ -311,7 +311,13 @@ fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
     let restart = now + Duration::from_millis(10);
     let high = Some(str0m::media::Rid::from("f"));
     let mut replacement = up.publisher_report(43).unwrap().0;
-    up.bind_video_source(high, restart);
+    // An existing buffer losing its DD structure keeps its PLI throttle.
+    up.update_video_seeding(high, false, true, restart);
+    assert_eq!(up.pli_allowed(1, &throttle, restart), None);
+    assert!(up.publisher_report(43).is_some());
+    // A late-bound receiver can already have a pending DD request when
+    // its first traffic snapshot is claimed by the publication.
+    up.update_video_seeding(high, true, true, restart);
     assert!(up.publisher_report(42).is_some());
     assert!(up.publisher_report(43).is_none());
     assert!(up.one_dd.get_report(0).is_some());

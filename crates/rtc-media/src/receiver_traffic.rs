@@ -114,7 +114,7 @@ impl MediaEngine {
                 });
             // MID can be reused while the old SRTP stream still receives delayed packets.
             // Retired snapshots can only flush their existing owner's final counters.
-            let mut seed = None;
+            let mut dd_restart = false;
             let mut rid = None;
             if !snapshot.retired {
                 let Some(transport) = self.transports.get_mut(&tid) else {
@@ -133,9 +133,7 @@ impl MediaEngine {
                     continue;
                 }
                 rid = stream.rid();
-                if owner.is_some() && stream.take_admission_keyframe_request() {
-                    seed = Some(rid);
-                }
+                dd_restart = owner.is_some() && stream.take_admission_keyframe_request();
             }
             let Some(ui) = owner else {
                 if !snapshot.retired {
@@ -196,9 +194,6 @@ impl MediaEngine {
             let Some(first) = snapshot.first_at else {
                 continue;
             };
-            if let Some(rid) = seed {
-                self.ups.get_mut(ui).unwrap().seed_after_dd_restart(rid, now);
-            }
             let Some(codec) = snapshot.codec else {
                 continue;
             };
@@ -223,8 +218,10 @@ impl MediaEngine {
                 .map(|source| &source.snapshot);
             // Bind starts Go's seeder before the first codec header is
             // validated. A rejected packet has stats but no media event.
-            if before.is_none() && !snapshot.retired && codec.is_video() && seed.is_none() {
-                self.ups.get_mut(ui).unwrap().bind_video_source(rid, now);
+            if !snapshot.retired && codec.is_video() && (before.is_none() || dd_restart) {
+                self.ups.get_mut(ui).unwrap().update_video_seeding(
+                    rid, before.is_none(), dd_restart, now,
+                );
             }
             let delta = SourceDelta {
                 bytes: snapshot
