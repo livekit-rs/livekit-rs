@@ -867,8 +867,10 @@ pub(crate) fn room_start_from_create(
     room_name: &str,
     id: String,
     extensions: Option<&crate::sip::wire::PreservedMessage>,
-) -> Option<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>> {
-    let mut start = room_start_wire(leg, room_name, id)?;
+) -> Result<crate::workers::preserved::WireValue<lk_protocol::rpc::StartEgressRequest>, &'static str> {
+    // A leg was selected. Decode failure cannot mean recording was disabled.
+    let mut start = room_start_wire(leg, room_name, id)
+        .ok_or("automatic recording request could not be decoded")?;
     let (source, destination) = match leg {
         core::RoomRecordingLeg::Composite(_) => ("room", "room_composite"),
         core::RoomRecordingLeg::StartEgress(_) => ("room_egress", "egress"),
@@ -876,7 +878,7 @@ pub(crate) fn room_start_from_create(
     if let Some(original) = extensions.and_then(|config| config.nested(source)) {
         start.wire.replace_nested(destination, Some(&original));
     }
-    Some(start)
+    Ok(start)
 }
 
 /// The create-only room launch for one resolved leg, as the internal frame the egress bus carries.
@@ -1838,6 +1840,17 @@ mod tests {
             room_egress_out(&corrupt).room_egress.is_none(),
             "unreadable carrier bytes read as no v2 leg rather than panicking"
         );
+    }
+
+    #[test]
+    fn selected_room_recording_cannot_silently_disappear_on_decode_failure() {
+        let result = room_start_from_create(
+            &core::RoomRecordingLeg::StartEgress(vec![0xff]),
+            "actual",
+            "EG_1".into(),
+            None,
+        );
+        assert_eq!(result.err(), Some("automatic recording request could not be decoded"));
     }
 
     /// One resolved leg becomes one bus frame: the composite keeps the deprecated arm 5, the carrier

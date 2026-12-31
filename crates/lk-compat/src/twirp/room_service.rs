@@ -459,24 +459,20 @@ async fn create_local_owner(
     // (`roomallocator.go:244-246` adopts the preset's egress only when the request named none, and the
     // whole message goes in as one), and `protocol@74479d5d egress/auto.go:29-38` then prefers
     // `room_egress` over the v1 composite by presence alone.
-    let auto_room = if lease.created() {
-        lease.room_leg().and_then(|leg| {
-            crate::workers::auto_egress_policy::room_start_from_create(
-                leg,
-                &req.name,
-                rtc_core::ids::new_sid("EG_"),
-                extensions.as_ref(),
-            )
-        })
-    } else {
-        None
-    };
-    if let Some(mut start) = auto_room {
-        let room = lease.snapshot();
+    if lease.created()
+        && let Some(leg) = lease.room_leg()
+    {
+        let mut start = crate::workers::auto_egress_policy::room_start_from_create(
+            leg,
+            &req.name,
+            rtc_core::ids::new_sid("EG_"),
+            extensions.as_ref(),
+        )
+        .map_err(TwirpError::internal)?;
         let services = workers
             .as_ref()
             .ok_or_else(|| TwirpError::internal("egress not connected (redis required)"))?;
-        start.message.room_id = room.sid.0.clone();
+        start.message.room_id = lease.room_sid().0;
         // Direct CreateRoom retains its accepted RPC attempt expiry. Global
         // automatic cancellation remains in force; background Track/Participant
         // launches elsewhere deliberately keep their independent lifetime.

@@ -96,6 +96,16 @@ impl RoomCreationLease {
     pub fn room_leg(&self) -> Option<&rtc_core::auto_egress::RoomRecordingLeg> {
         self.room_leg.as_ref()
     }
+    /// Read the held generation without copying metadata or TURN credentials.
+    pub fn room_sid(&self) -> RoomSid {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .info
+            .sid
+            .clone()
+    }
+
     pub fn snapshot(&self) -> RoomInfo {
         self.snapshot
             .lock()

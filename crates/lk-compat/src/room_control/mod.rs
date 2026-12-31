@@ -748,7 +748,7 @@ impl RoomControl {
             .await
         {
             drop(creating);
-            self.ensure_generation(&name, &lease.snapshot().sid).await?;
+            self.ensure_generation(&name, &lease.room_sid()).await?;
             return Ok(convert::room_info_to_proto(&lease.current_snapshot().await));
         }
         let create_wire = raw
@@ -808,28 +808,26 @@ impl RoomControl {
             .await
             .map_err(api)?;
         drop(creating);
-        self.ensure_generation(&shared.room.message.name, &lease.snapshot().sid)
+        let room_sid = lease.room_sid();
+        self.ensure_generation(&shared.room.message.name, &room_sid)
             .await?;
         // Go RoomManager launches a composite only when this allocation created
         // the catalog generation. Creating an actor for an existing RoomSID
         // after ownership handoff must not launch the create-only policy again.
-        let auto_room = if catalog_created && lease.created() {
-            lease.room_leg().and_then(|leg| {
-                crate::workers::auto_egress_policy::room_start_from_create(
-                    leg,
-                    &shared.room.message.name,
-                    rtc_core::ids::new_sid("EG_"),
-                    room_extensions.as_ref(),
-                )
-            })
-        } else {
-            None
-        };
-        if let Some(mut start) = auto_room {
+        if catalog_created && lease.created()
+            && let Some(leg) = lease.room_leg()
+        {
+            let mut start = crate::workers::auto_egress_policy::room_start_from_create(
+                leg,
+                &shared.room.message.name,
+                rtc_core::ids::new_sid("EG_"),
+                room_extensions.as_ref(),
+            )
+            .map_err(|reason| RpcError::new("internal", reason))?;
             let services = self.state.worker_services.as_ref().ok_or_else(|| {
                 RpcError::new("internal", "egress not connected (redis required)")
             })?;
-            start.message.room_id = lease.snapshot().sid.0.clone();
+            start.message.room_id = room_sid.0;
             let mut options = services.automatic_options();
             options.deadline = deadline;
             options.expiry_ns = expiry_ns;
