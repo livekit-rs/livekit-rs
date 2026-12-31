@@ -1107,28 +1107,36 @@ fn ensure_stream_tx(session: &mut Session) {
             stream.set_rtx_cache(size, DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP);
         }
     }
-    // Pion RTPSender.GetParameters shares video extension negotiation
-    // across senders. Do not start waiting for playout ACKs with no ID.
+    // Pion shares RTPSender parameters by media kind. An audio sender
+    // never inherits an ID negotiated exclusively on a video m-line.
+    let shared_id = |kind: MediaKind, ext: &Extension| {
+        let mut ids = session.medias.iter()
+            .filter(|m| m.kind() == kind && !m.disabled())
+            .filter_map(|m| m.remote_extmap().id_of(ext.clone()));
+        ids.next().filter(|id| ids.all(|other| other == *id))
+    };
+    let audio = [(
+        Extension::AbsoluteCaptureTime,
+        shared_id(MediaKind::Audio, &Extension::AbsoluteCaptureTime),
+    )];
     // Take DD from the configured map so sibling senders use the same
     // packet serializer. Other custom extensions stay local to their MID.
-    let shared: Vec<_> = session.exts.iter_video()
+    let video: Vec<_> = session.exts.iter_video()
         .filter(|(_, ext)| match ext {
             Extension::PlayoutDelay | Extension::TransportSequenceNumber
             | Extension::AbsoluteSendTime | Extension::AbsoluteCaptureTime => true,
             Extension::UnknownUri(uri, _) => uri == VIDEO_DD_URI,
             _ => false,
         })
-        .map(|(_, ext)| {
-            let mut ids = session.medias.iter()
-                .filter(|m| m.kind().is_video() && !m.disabled())
-                .filter_map(|m| m.remote_extmap().id_of(ext.clone()));
-            let id = ids.next().filter(|id| ids.all(|other| other == *id));
-            (ext.clone(), id)
-        })
+        .map(|(_, ext)| (ext.clone(), shared_id(MediaKind::Video, ext)))
         .collect();
     let mut enabled = std::collections::HashSet::new();
     for media in &mut session.medias {
-        media.share_video_extensions(&shared);
+        if media.kind().is_audio() {
+            media.share_sender_extensions(&audio);
+        } else {
+            media.share_sender_extensions(&video);
+        }
         if media.send_extmap().id_of(Extension::PlayoutDelay).is_some() {
             enabled.insert(media.mid());
         }
@@ -2108,6 +2116,49 @@ mod test {
     }
 
     #[test]
+    fn sender_capture_time_is_shared_only_within_the_negotiated_media_kind() {
+        crate::init_crypto_default();
+        for keep in 0..=3 {
+            let now = Instant::now();
+            let peer = || Rtc::builder().set_extension(7, Extension::AbsoluteCaptureTime).build(now);
+            let mut server = peer();
+            let mut client = peer();
+            let mut change = server.sdp_api();
+            for kind in [MediaKind::Audio, MediaKind::Audio, MediaKind::Video] {
+                change.add_media(kind, Direction::SendOnly, None, None, None);
+            }
+            let (offer, pending) = change.apply().unwrap();
+            let answer = client.sdp_api().accept_offer(offer).unwrap();
+            let mut section = 0;
+            let text: String = answer.to_sdp_string().split_inclusive('\n').filter(|line| {
+                if line.starts_with("m=") {
+                    section += 1;
+                }
+                section == keep || !line.contains("abs-capture-time")
+            }).collect();
+            let answer = SdpAnswer::from_sdp_string(&text).unwrap();
+            server.sdp_api().accept_answer(pending, answer).unwrap();
+
+            let mut header = crate::rtp_::RtpHeader::default();
+            header.ext_vals.abs_capture_time = Some(crate::rtp::AbsCaptureTime {
+                capture_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+                clock_offset: Some(-42),
+            });
+            assert_eq!(server.session.medias.len(), 3);
+            for (index, media) in server.session.medias.iter().enumerate() {
+                let mut wire = [0; 128];
+                let len = header.write_to(&mut wire, media.send_extmap());
+                let rx = crate::rtp_::RtpHeader::parse(&wire[..len], &server.session.exts).unwrap();
+                let enabled = if media.kind().is_audio() { matches!(keep, 1 | 2) } else { keep == 3 };
+                assert_eq!(rx.ext_vals.abs_capture_time,
+                    header.ext_vals.abs_capture_time.filter(|_| enabled), "keep={keep} index={index}");
+                assert_eq!(media.remote_extmap().id_of(Extension::AbsoluteCaptureTime).is_some(),
+                    index + 1 == keep);
+            }
+        }
+    }
+
+    #[test]
     fn video_sender_timing_matches_pion_across_sibling_mids() {
         use crate::rtp::{AbsCaptureTime, ExtensionSerializer, ExtensionValues};
         #[derive(Debug)]
@@ -2240,12 +2291,12 @@ mod test {
             }
             if count == 1 {
                 let media = &mut server.session.medias[1];
-                media.share_video_extensions(&[]);
+                media.share_sender_extensions(&[]);
                 assert!(media.send_extmap().id_of(Extension::PlayoutDelay).is_none());
                 let mut exts = crate::rtp_::ExtensionMap::empty();
                 exts.set(6, Extension::AbsoluteSendTime);
                 media.set_remote_extmap(exts);
-                media.share_video_extensions(&[(Extension::PlayoutDelay, Some(6))]);
+                media.share_sender_extensions(&[(Extension::PlayoutDelay, Some(6))]);
                 assert_eq!(media.send_extmap().lookup(6), Some(&Extension::AbsoluteSendTime));
                 assert!(media.send_extmap().id_of(Extension::PlayoutDelay).is_none());
             }

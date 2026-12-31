@@ -786,15 +786,15 @@ impl Media {
         self.send_exts = None;
     }
 
-    /// Outbound RTP extensions including timing IDs shared by bundled video senders.
+    /// Outbound RTP extensions including timing IDs shared by bundled senders of the same kind.
     pub fn send_extmap(&self) -> &ExtensionMap {
         self.send_exts.as_deref().unwrap_or(&self.remote_exts)
     }
 
     // Keep the SDP answer and incoming RTP interpretation specific to this MID.
-    pub(crate) fn share_video_extensions(&mut self, ids: &[(crate::rtp_::Extension, Option<u8>)]) {
+    pub(crate) fn share_sender_extensions(&mut self, ids: &[(crate::rtp_::Extension, Option<u8>)]) {
         self.send_exts = None;
-        if !self.kind().is_video() || self.disabled() || !self.direction().is_sending() {
+        if self.disabled() || !self.direction().is_sending() {
             return;
         }
         for (ext, id) in ids {
