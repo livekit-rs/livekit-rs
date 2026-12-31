@@ -177,9 +177,16 @@ pub struct Vp9Packetizer {
     forwarding_complete: Option<bool>,
     // Source pictures advance even when a missing reference prevents output.
     source_cursor: Option<(u16, u8, u64)>,
-    forwarding_history: VecDeque<(u64, u16)>,
+    forwarding_history: VecDeque<ForwardedPicture>,
     #[cfg(test)]
     initial_picture_id: u16,
+}
+
+#[derive(Clone)]
+struct ForwardedPicture {
+    source: u64,
+    output: u16,
+    layers: u8,
 }
 
 impl Vp9Packetizer {
@@ -296,7 +303,8 @@ impl Vp9Packetizer {
         let tl0picidx = self.tl0picidx.wrapping_add(u8::from(hint.temporal == 0));
         let mut result = Vec::new();
         let mut previous = 0usize;
-        for (spatial, end) in hint.ends.into_iter().enumerate() {
+        let mut layers = 0u8;
+        'component: for (spatial, end) in hint.ends.into_iter().enumerate() {
             let Some(end) = end else {
                 continue;
             };
@@ -305,6 +313,11 @@ impl Vp9Packetizer {
             }
             let body = &payload[previous..end];
             previous = end;
+            // D requires the previous spatial layer of this same picture.
+            // A missing temporal reference there must not poison independent layers.
+            if spatial > 0 && hint.dependent[spatial] && layers & (1 << (spatial - 1)) == 0 {
+                continue;
+            }
             let flexible = hint.picture_bits > 0 && hint.flexible[spatial];
             let predicted = if hint.picture_bits > 0 {
                 hint.predicted[spatial]
@@ -318,18 +331,19 @@ impl Vp9Packetizer {
                     .into_iter()
                     .filter(|d| *d != 0)
                 {
-                    let source = source_position.checked_sub(u64::from(diff))
-                        .ok_or(PacketError::ErrVP9CorruptedPacket)?;
-                    let mapped = self
-                        .forwarding_history
-                        .iter()
-                        .rev()
-                        .find(|(input, _)| *input == source)
-                        .map(|(_, output)| *output)
-                        .ok_or(PacketError::ErrVP9CorruptedPacket)?;
-                    let distance = self.picture_id.wrapping_sub(mapped) & 0x7fff;
+                    // P_DIFF refers to the same SID in an older picture.
+                    // Other SIDs sharing its picture ID cannot satisfy it.
+                    let Some(source) = source_position.checked_sub(u64::from(diff)) else {
+                        continue 'component;
+                    };
+                    let Some(mapped) = self.forwarding_history.iter().rev()
+                        .find(|picture| picture.source == source && picture.layers & (1 << spatial) != 0)
+                    else {
+                        continue 'component;
+                    };
+                    let distance = self.picture_id.wrapping_sub(mapped.output) & 0x7fff;
                     if distance == 0 || distance > 127 {
-                        return Err(PacketError::ErrVP9CorruptedPacket);
+                        continue 'component;
                     }
                     references[ref_count] = distance as u8;
                     ref_count += 1;
@@ -338,6 +352,7 @@ impl Vp9Packetizer {
                     return Err(PacketError::ErrVP9CorruptedPacket);
                 }
             }
+            layers |= 1 << spatial;
             // The translated descriptor is shared by every fragment of
             // this spatial layer except for the optional first-packet SS.
             // Flags, extended PID, layer byte, then TL0PICIDX or P_DIFFs.
@@ -413,6 +428,9 @@ impl Vp9Packetizer {
             }
         }
         if result.is_empty() {
+            if hint.ends.iter().any(Option::is_some) {
+                return Err(PacketError::ErrVP9CorruptedPacket);
+            }
             return Ok(result);
         }
         self.forwarding_complete = Some(hint.complete);
@@ -425,11 +443,14 @@ impl Vp9Packetizer {
             }
         }
         if hint.picture_bits > 0 {
-            self.forwarding_history
-                .push_back((source_position, self.picture_id));
+            self.forwarding_history.push_back(ForwardedPicture {
+                source: source_position,
+                output: self.picture_id,
+                layers,
+            });
             // Both P_DIFF fields are limited to seven bits.
             while self.forwarding_history.len() > 127
-                || self.forwarding_history.front().is_some_and(|(old, _)| source_position - old >= 127)
+                || self.forwarding_history.front().is_some_and(|old| source_position - old.source >= 127)
             {
                 self.forwarding_history.pop_front();
             }
@@ -2096,6 +2117,50 @@ mod original_reference_translation_tests {
         );
         assert_eq!(p.picture_id, before);
     }
+    #[test]
+    fn vp9_missing_upper_reference_keeps_base_until_spatial_refresh() {
+        let mut p = Vp9Packetizer::default();
+        p.packetize_forwarding(1200, &[0x80, 0], hint(10, true, [0; 3])).unwrap();
+        let mut frame = hint(11, false, [1, 0, 0]);
+        frame.ends = [Some(2), Some(4), Some(6)];
+        frame.target_spatial = 2;
+        frame.dependent = [false, true, true];
+        // SID 1 predicts from a picture sent only at SID 0. SID 2
+        // requires SID 1 even though it has no temporal reference.
+        frame.predicted[2] = false;
+        let body = [0x84, 0, 0x84, 1, 0x80, 2];
+        for id in [11, 12] {
+            frame.source_picture_id = id;
+            let packets = p.packetize_forwarding(1200, &body, frame).unwrap();
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets[0][3] & 14, 0);
+            assert_eq!(&packets[0][4..], &[2, 0x84, 0]);
+            assert!(p.is_marker(&packets[0], None, true));
+        }
+        frame.source_picture_id = 13;
+        frame.predicted[1] = false;
+        let refresh = p.packetize_forwarding(1200, &body, frame).unwrap();
+        assert_eq!(refresh.len(), 3);
+        frame.source_picture_id = 14;
+        frame.predicted = [true; 3];
+        let next = p.packetize_forwarding(1200, &body, frame).unwrap();
+        assert_eq!(next.len(), 3);
+        assert!(next.iter().all(|packet| packet[4] == 2));
+    }
+
+    #[test]
+    fn vp9_lost_base_reference_does_not_block_independent_upper_layer() {
+        let mut p = Vp9Packetizer::default();
+        let mut frame = hint(11, false, [1, 0, 0]);
+        frame.ends = [Some(2), None, Some(4)];
+        frame.target_spatial = 2;
+        frame.predicted[2] = false;
+        let packets = p.packetize_forwarding(1200, &[0x84, 0, 0x80, 2], frame).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0][3] & 14, 4);
+        assert_eq!(&packets[0][4..], &[0x80, 2]);
+    }
+
     #[test]
     fn vp9_filtered_cycle_cannot_supply_a_missing_wrapped_reference() {
         let mut p = Vp9Packetizer::default();
