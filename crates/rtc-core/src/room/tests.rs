@@ -3870,6 +3870,62 @@ fn subscription_missing_publication_still_expires_once_after_sixty_seconds() {
 }
 
 #[test]
+fn one_shot_downtrack_close_retires_only_synchronous_subscriptions() {
+    for (published, retried) in [(false, false), (true, false), (true, true)] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        let mut join = params("viewer", 17, true);
+        join.auto_subscribe = false;
+        join.capabilities.one_shot = true;
+        let sid = room.join(join, now).unwrap().sid;
+        room.update_track_settings(&sid, vec![track.clone()], TrackSettings::default(), now);
+        room.subscribe(&sid, &track, now);
+        let later = now + Duration::from_secs(3);
+        if retried {
+            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, now);
+            room.reconcile_missing_subscriptions(later);
+        }
+        room.handle_media_event(MediaEvent::SubscriptionPrepared {
+            subscriber: sid.clone(),
+            track_sid: track.clone(),
+        }, later);
+        room.subscription_bound(&sid, &track, later);
+        assert!(room.participants[&sid].subscriptions[&track].bound);
+        if published {
+            for can_subscribe in [false, true] {
+                room.api_update_participant(
+                    &Identity::from("viewer"), "", "", &BTreeMap::new(),
+                    Some(crate::permission::ParticipantPermission {
+                        can_subscribe,
+                        ..Default::default()
+                    }), later,
+                ).unwrap();
+            }
+        } else {
+            room.unpublish_track(&owner.sid, &track, true, TrackClose::Announce, later);
+        }
+        room.take_effects();
+        room.handle_media_event(MediaEvent::SubscriptionRemoved {
+            subscriber: sid.clone(),
+            track_sid: track.clone(),
+        }, later);
+        let viewer = &room.participants[&sid];
+        assert_eq!(viewer.subscriptions.contains_key(&track), retried);
+        assert_eq!(viewer.track_settings.contains_key(&track), retried);
+        assert!(!room.subscription_monitors.contains_key(&(sid.clone(), track.clone())));
+        assert!(!room.take_effects().iter().any(|e| matches!(
+            e, Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == sid
+        )));
+        room.reconcile_missing_subscriptions(later + Duration::from_secs(3));
+        assert_eq!(room.take_effects().iter().any(|e| matches!(
+            e, Effect::Media(MediaCommand::Subscribe(spec)) if spec.subscriber == sid
+        )), retried);
+    }
+}
+
+#[test]
 fn one_shot_receiver_retry_observes_unpublish() {
     let (mut room, now) = room();
     room.set_subscribe_pacer(crate::room::subscribe_pace::SubscribePacer::new(&[1.0]));

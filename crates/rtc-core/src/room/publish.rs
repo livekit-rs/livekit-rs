@@ -1291,6 +1291,13 @@ impl Room {
                 if sub.requested || sub.closing {
                     released.push(subscriber.clone());
                 }
+                // A synchronous downtrack has a close callback but no source
+                // observer. Hold its slot until the media layer finishes flushing.
+                if sub.synchronous_setup && (sub.prepared || sub.bound) {
+                    sub.closing = true;
+                    self.subscription_monitors
+                        .remove(&(subscriber.clone(), track_sid.clone()));
+                }
                 if sub.observing_source {
                     if sub.desired && !sub.event_reported {
                         self.lifecycle.track_subscribe_cancels += 1;

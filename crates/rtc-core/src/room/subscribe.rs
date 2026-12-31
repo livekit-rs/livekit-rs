@@ -584,19 +584,27 @@ impl Room {
             return;
         };
         p.pending_unsubscribes.remove(track_sid);
-        let desired = match p.subscriptions.get_mut(track_sid)
-        {
-            Some(sub) if sub.closing => {
-                sub.closing = false;
-                sub.desired
-            }
-            _ => return,
+        let Some(sub) = p.subscriptions.get_mut(track_sid).filter(|sub| sub.closing) else {
+            return;
         };
+        // Go addSubscriber deletes the entry in the synchronous OnClose
+        // callback. A one-shot peer may instead have an asynchronous downtrack
+        // after a receiver retry, in which case the periodic worker owns it.
+        let synchronous = sub.synchronous_setup;
+        let desired = sub.desired;
+        let one_shot = p.capabilities.one_shot;
+        sub.closing = false;
+        if synchronous {
+            p.subscriptions.remove(track_sid);
+            p.track_settings.remove(track_sid);
+        }
         self.unmark_route(sid, track_sid);
-        if desired {
-            self.resolve_subscription(sid, track_sid, now);
-        } else {
-            self.cleanup_subscription(sid, track_sid, now);
+        if !synchronous {
+            if !desired {
+                self.cleanup_subscription(sid, track_sid, now);
+            } else if !one_shot {
+                self.resolve_subscription(sid, track_sid, now);
+            }
         }
         if let Some(&kind) = self.track_kinds.get(track_sid) {
             self.retry_capacity_waiters(sid, kind, now);
