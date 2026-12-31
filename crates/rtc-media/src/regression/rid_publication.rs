@@ -553,6 +553,10 @@ fn run_rid_packet(duplicate: bool, marker: bool, late_bind: bool, padding: bool,
         1,
         "exactly one actual Room publication"
     );
+    if !late_bind {
+        let up = engine.ups.get(engine.up_by_mid[&(tid, mid)]).unwrap();
+        assert_eq!(up.highest_published_rid(), (!padding).then_some(0));
+    }
     let track = &observed.published[0];
     let mut expected = layers;
     for layer in &mut expected {

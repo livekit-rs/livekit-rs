@@ -1529,6 +1529,13 @@ impl MediaEngine {
                     if codec.is_video() && !up.mime.eq_ignore_ascii_case(mime) {
                         up.set_mime(mime, now);
                     }
+                    // Go registers the layer on the first media packet. A lost
+                    // final fragment must not hide the RID from the allocator
+                    // or make an incomplete frame count as a delivered frame.
+                    if !up.svc && data.rid.is_some() && codec.is_video() {
+                        let slot = up.tracker_spatial(data.rid) as usize;
+                        up.stats[slot].rid = data.rid;
+                    }
                     keyframe_packet = match codec {
                         str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),
                         str0m::format::Codec::H265 => crate::dd_fallback::h265_seed(&data.packet.payload),
