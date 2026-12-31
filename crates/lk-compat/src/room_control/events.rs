@@ -527,6 +527,16 @@ impl EventSink for RoutingEvents {
         self.downstream.max_subscribed_quality(event, mime);
     }
 
+    fn participant_resumed(
+        &self,
+        room: &rtc_core::model::RoomInfo,
+        participant: &rtc_core::model::ParticipantInfo,
+        node: &str,
+        reason: i32,
+    ) {
+        self.downstream.participant_resumed(room, participant, node, reason);
+    }
+
     fn subscription_event(&self, event: rtc_core::events::SubscriptionEvent) {
         self.downstream.subscription_event(event);
     }

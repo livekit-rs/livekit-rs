@@ -272,6 +272,41 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_analytics_match_go_snapshots() {
+        use crate::webhook::analytics::{lifecycle_event, resumed};
+        let start = lifecycle_event(&EngineEvent::RoomStarted { room: room() }).unwrap();
+        assert_eq!(start.r#type, 0);
+        assert!(start.room_id.is_empty());
+        assert_eq!(start.timestamp.unwrap().seconds, room().creation_time_s);
+        let end = lifecycle_event(&EngineEvent::RoomFinished {
+            room: room(),
+            reason: RoomEndReason::IdleTimeout,
+        }).unwrap();
+        assert_eq!(end.r#type, 1);
+        assert_eq!(end.room_end_reason, pb::RoomEndReason::RoomEndIdleTimeout as i32);
+        let left = lifecycle_event(&EngineEvent::ParticipantLeft {
+            room: room(),
+            participant: participant(),
+            reason: DisconnectReason::ConnectionTimeout,
+        }).unwrap();
+        let aborted = lifecycle_event(&EngineEvent::ParticipantConnectionAborted {
+            room: room(),
+            participant: participant(),
+            reason: DisconnectReason::ConnectionTimeout,
+        }).unwrap();
+        let resume = resumed(&room(), &participant(), "ND_test", 3);
+        assert_eq!((left.r#type, aborted.r#type, resume.r#type), (3, 45, 22));
+        for event in [&left, &aborted, &resume] {
+            assert_eq!(event.room_id, "RM_a");
+            assert_eq!(event.participant_id, "PA_a");
+            assert_eq!(event.participant.as_ref().unwrap().name, "Alice");
+        }
+        let meta = resume.client_meta.unwrap();
+        assert_eq!(meta.node, "ND_test");
+        assert_eq!(meta.reconnect_reason, 3);
+    }
+
+    #[test]
     fn room_finished_reason_and_key() {
         let w = to_webhook_event(
             &EngineEvent::RoomFinished {

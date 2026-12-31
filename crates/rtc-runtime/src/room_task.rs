@@ -320,6 +320,7 @@ struct DrainingDispatch {
 }
 
 pub(crate) struct RoomTask {
+    node_id: String,
     owner_lifecycle: Option<OwnerLifecycle>,
     deferred_joins: Vec<(
         oneshot::Sender<Result<SessionHandle, JoinError>>,
@@ -415,6 +416,7 @@ impl RoomTask {
             .with_allocator_estimate_clock(|| tokio::time::Instant::now().into_std());
         let (packet_tx, packets) = mpsc::channel(ROOM_PACKET_QUEUE);
         Ok(RoomTask {
+            node_id: cfg.node_id.clone(),
             owner_lifecycle: None,
             deferred_joins: Vec::new(),
             room,
@@ -867,6 +869,7 @@ impl RoomTask {
                 reply,
             } => {
                 let identity = params.identity.clone();
+                let reconnect_reason = params.reconnect_reason;
                 match self
                     .room
                     .join_with_session_start(*params, now, session_started_at)
@@ -913,7 +916,12 @@ impl RoomTask {
                                     self.agent_admissions.send_replace(());
                                 }
                             }
-                            if !resumed {
+                            if resumed {
+                                self.events.participant_resumed(
+                                    &self.room.published_room(), &participant,
+                                    &self.node_id, reconnect_reason,
+                                );
+                            } else {
                                 self.launch_agent_targets(None, Some(participant), 2);
                             }
                         }
@@ -5268,6 +5276,41 @@ mod automatic_recording_owner_tests {
         executor.drain().await;
         net.shutdown();
     }
+    #[tokio::test]
+    async fn resume_analytics_only_after_successful_resume() {
+        struct Resumes(std::sync::Mutex<Vec<(String, String, String, i32)>>);
+        impl rtc_core::events::EventSink for Resumes {
+            fn emit(&self, _: rtc_core::events::EngineEvent) {}
+            fn participant_resumed(
+                &self,
+                room: &rtc_core::model::RoomInfo,
+                p: &rtc_core::model::ParticipantInfo,
+                node: &str,
+                reason: i32,
+            ) {
+                self.0.lock().unwrap().push((
+                    room.sid.0.clone(), p.sid.0.clone(), node.into(), reason,
+                ));
+            }
+        }
+        let (mut task, executor, _received, net) = video_owner().await;
+        let sink = std::sync::Arc::new(Resumes(Default::default()));
+        task.events = sink.clone();
+        let joined = owner_join(&mut task, params("resume-owner", 17, true)).await;
+        assert!(sink.0.lock().unwrap().is_empty());
+        let mut request = params("resume-owner", 17, true);
+        request.reconnect = true;
+        request.reconnect_reason = 3;
+        request.participant_sid = Some(joined.participant_sid.clone());
+        let resumed = owner_join(&mut task, request).await;
+        assert_eq!(*sink.0.lock().unwrap(), vec![(
+            task.room.sid().0.clone(), resumed.participant_sid.0.clone(), "ND_test".into(), 3,
+        )]);
+        task.shutdown().await;
+        executor.drain().await;
+        net.shutdown();
+    }
+
     #[tokio::test]
     async fn same_sid_resume_retains_participant_attempt_but_new_video_has_its_own_track_attempt() {
         let (mut task, executor, mut received, net) = video_owner().await;

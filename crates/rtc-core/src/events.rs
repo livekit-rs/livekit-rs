@@ -130,6 +130,10 @@ pub trait EventSink: Send + Sync + 'static {
     /// Dynacast demand is independent of the layers currently arriving.
     fn max_subscribed_quality(&self, _event: MaxLayerEvent, _mime: String) {}
     fn max_layer_changed(&self, _event: MaxLayerEvent) {}
+    /// Successful resume is analytics-only and keeps the existing participant SID.
+    fn participant_resumed(
+        &self, _room: &RoomInfo, _participant: &ParticipantInfo, _node: &str, _reason: i32,
+    ) {}
     fn subscription_event(&self, _event: SubscriptionEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())

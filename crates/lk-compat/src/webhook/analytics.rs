@@ -201,11 +201,72 @@ pub(super) fn publish_request(event: rtc_core::events::TrackPublishRequestEvent)
     )
 }
 
-pub(super) fn publication_event(event: &rtc_core::events::EngineEvent) -> Option<AnalyticsEvent> {
+fn room_event(kind: AnalyticsEventType, room: &rtc_core::model::RoomInfo) -> AnalyticsEvent {
+    AnalyticsEvent {
+        r#type: kind as i32,
+        timestamp: Some(to_timestamp(SystemTime::now())),
+        room_id: room.sid.0.clone(),
+        room: Some(crate::convert::room_info_to_proto(room)),
+        ..Default::default()
+    }
+}
+
+fn participant_event(
+    kind: AnalyticsEventType,
+    room: &rtc_core::model::RoomInfo,
+    participant: &rtc_core::model::ParticipantInfo,
+) -> AnalyticsEvent {
+    AnalyticsEvent {
+        participant_id: participant.sid.0.clone(),
+        participant: Some(crate::convert::participant_info_to_proto(participant)),
+        ..room_event(kind, room)
+    }
+}
+
+pub(super) fn resumed(
+    room: &rtc_core::model::RoomInfo,
+    participant: &rtc_core::model::ParticipantInfo,
+    node: &str,
+    reason: i32,
+) -> AnalyticsEvent {
+    AnalyticsEvent {
+        client_meta: Some(lk_protocol::livekit::AnalyticsClientMeta {
+            node: node.into(),
+            reconnect_reason: reason,
+            ..Default::default()
+        }),
+        ..participant_event(AnalyticsEventType::ParticipantResumed, room, participant)
+    }
+}
+
+pub(super) fn lifecycle_event(event: &rtc_core::events::EngineEvent) -> Option<AnalyticsEvent> {
     use rtc_core::events::EngineEvent;
     // Go augments TRACK_PUBLISHED with the publisher identity. TRACK_UNPUBLISHED
     // uses newTrackEvent unchanged, even though its webhook includes identity.
     let (kind, room, participant, identity, track) = match event {
+        EngineEvent::RoomStarted { room } => {
+            // Go uses the creation second and omits the top-level room ID.
+            return Some(AnalyticsEvent {
+                r#type: AnalyticsEventType::RoomCreated as i32,
+                timestamp: Some(Timestamp { seconds: room.creation_time_s, nanos: 0 }),
+                room: Some(crate::convert::room_info_to_proto(room)),
+                ..Default::default()
+            });
+        }
+        EngineEvent::RoomFinished { room, reason } => {
+            return Some(AnalyticsEvent {
+                room_end_reason: crate::convert::room_end_reason_to_proto(*reason),
+                ..room_event(AnalyticsEventType::RoomEnded, room)
+            });
+        }
+        EngineEvent::ParticipantLeft { room, participant, .. } => {
+            return Some(participant_event(AnalyticsEventType::ParticipantLeft, room, participant));
+        }
+        EngineEvent::ParticipantConnectionAborted { room, participant, .. } => {
+            return Some(participant_event(
+                AnalyticsEventType::ParticipantConnectionAborted, room, participant,
+            ));
+        }
         EngineEvent::TrackPublished {
             room,
             participant,

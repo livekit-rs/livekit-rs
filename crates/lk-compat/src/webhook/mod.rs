@@ -752,6 +752,18 @@ impl EventSink for WebhookNotifier {
         }
     }
 
+    fn participant_resumed(
+        &self,
+        room: &rtc_core::model::RoomInfo,
+        participant: &rtc_core::model::ParticipantInfo,
+        node: &str,
+        reason: i32,
+    ) {
+        if !self.inner.analytics.detached() {
+            self.inner.analytics.emit(analytics::resumed(room, participant, node, reason));
+        }
+    }
+
     fn subscription_event(&self, event: rtc_core::events::SubscriptionEvent) {
         if !self.inner.analytics.detached() {
             self.inner.analytics.emit(analytics::subscription_event(event));
@@ -773,7 +785,7 @@ impl EventSink for WebhookNotifier {
     fn emit(&self, event: EngineEvent) {
         self.notify_webhook(events::to_webhook_event(&event, self.inner.full_room));
         if !self.inner.analytics.detached()
-            && let Some(record) = analytics::publication_event(&event)
+            && let Some(record) = analytics::lifecycle_event(&event)
         {
             self.inner.analytics.emit(record);
         }
