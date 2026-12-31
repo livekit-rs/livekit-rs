@@ -554,7 +554,7 @@ fn next_layer_in_ladder(
     None
 }
 
-/// GetNextHigherTransition and the infinite-capacity media boost try
+/// GetNextHigherTransition and the media boost try
 /// simulcast overshoot only after exhausting the subscribed ladder.
 /// Ordinary catch-up and SVC selectors never use this fallback.
 pub(crate) fn probe_layer(track: &AllocTrack, from: LayerGrant, padding: bool) -> Option<LayerGrant> {
@@ -563,7 +563,7 @@ pub(crate) fn probe_layer(track: &AllocTrack, from: LayerGrant, padding: bool) -
         return None;
     }
     let current = track.cost(from);
-    next_layer_in_ladder(&track.bitrates, from, cap, current, padding).or_else(|| {
+    let next = next_layer_in_ladder(&track.bitrates, from, cap, current, padding).or_else(|| {
         if !track.recovery.is_some_and(|target| target.simulcast) {
             return None;
         }
@@ -577,7 +577,17 @@ pub(crate) fn probe_layer(track: &AllocTrack, from: LayerGrant, padding: bool) -
             }
         }
         None
-    })
+    })?;
+    // Go's maybeProbeWithMedia passes cChannelCapacityInfinity to
+    // AllocateNextHigher. SVC selectors enforce this finite delta and
+    // stop at the first unaffordable step, even if a later one is cheaper.
+    const MEDIA_PROBE_HEADROOM_BPS: u64 = 100_000_000;
+    if !padding && track.recovery.is_some_and(|target| target.svc)
+        && track.cost(next).saturating_sub(current) > MEDIA_PROBE_HEADROOM_BPS
+    {
+        return None;
+    }
+    Some(next)
 }
 
 /// One reachable upgrade of a track from its granted layer, with its cost.
@@ -586,8 +596,8 @@ fn next_higher_cell(track: &AllocTrack, grant: LayerGrant) -> Option<(LayerGrant
     Some((next, track.cost(next)))
 }
 
-/// The layer `maybeProbeWithMedia` boosts to: `AllocateNextHigher` at infinite
-/// capacity (`streamallocator.go:1342`), so only an unmeasured cell is refused.
+/// First measured step for ordinary catch-up or resumption. The caller
+/// prices it against the available capacity.
 pub(crate) fn next_boost_layer(
     bitrates: &CostMatrix,
     from: LayerGrant,
@@ -605,6 +615,7 @@ pub(crate) struct RecoveryTarget {
     width: Option<i32>,
     measured: [[bool; 4]; 3],
     pub(crate) simulcast: bool,
+    pub(crate) svc: bool,
     pub(crate) highest_published: Option<usize>,
 }
 
@@ -650,6 +661,7 @@ pub(crate) fn recovery_target(
         available,
         width,
         simulcast: false,
+        svc: false,
         highest_published: measured.max(active),
         measured: rates.map(|row| row.map(|bps| bps != 0)),
     })
@@ -2198,6 +2210,26 @@ mod tests {
         camera.recovery = recovery_target(camera.cap(), Some(0), &rates, [false, false, true]);
         assert_eq!(demand(&camera), 880);
         assert!(is_deficient(&camera, base));
+    }
+
+    #[test]
+    fn svc_media_probe_limits_the_increment_without_skipping_the_next_layer() {
+        let base = LayerGrant { spatial: 0, temporal: 0 };
+        let next = LayerGrant { spatial: 0, temporal: 1 };
+        let mut track = ladder(1, 1, [
+            [2_000_000, 102_000_001, 0, 0],
+            [50_000_000, 0, 0, 0],
+            [0; 4],
+        ]);
+        track.recovery = recovery_target(track.cap(), Some(1), &track.bitrates, [true; 3]);
+        track.recovery.as_mut().unwrap().svc = true;
+        assert_eq!(probe_layer(&track, base, false), None);
+        assert_eq!(probe_layer(&track, base, true), Some(next));
+        track.bitrates[0][1] -= 1;
+        assert_eq!(probe_layer(&track, base, false), Some(next));
+        track.bitrates[0][1] += 1;
+        track.recovery.as_mut().unwrap().svc = false;
+        assert_eq!(probe_layer(&track, base, false), Some(next));
     }
 
     #[test]

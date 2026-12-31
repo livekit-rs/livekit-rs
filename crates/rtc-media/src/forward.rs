@@ -3239,6 +3239,7 @@ impl MediaEngine {
                             || (!constrained && u.is_simulcast())
                     }).map(|mut target| {
                         target.simulcast = u.is_simulcast();
+                        target.svc = u.svc;
                         if target.simulcast {
                             target.highest_published = target.highest_published.max(u.highest_published_rid());
                         } else if u.svc {
