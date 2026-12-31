@@ -961,8 +961,7 @@ async fn update_job_state_machine_and_termination_pairing() {
             tx,
         )
         .unwrap();
-    // Update for an unknown job surfaces NotFound and, over the transport, ends
-    // the session (worker.go:589 via websocket dispatch arm).
+    // The registry reports NotFound. The worker transport ignores late updates.
     assert!(matches!(
         registry.update_job(
             "AW_uj",
@@ -1036,9 +1035,10 @@ async fn update_job_state_machine_and_termination_pairing() {
     // The pending NAK channel makes the pre-ACK window deterministic, so the
     // call runs as a task while this test drains and ACKs its frame.
     let success_registry = registry.clone();
+    let (clock, written_at) = tokio::sync::watch::channel(250);
     let terminate = tokio::spawn(async move {
         success_registry
-            .terminate("AW_uj", "AJ_uj", false, 300)
+            .terminate_with_clock("AW_uj", "AJ_uj", false, || *written_at.borrow())
             .await
     });
     let term_frame = rx.recv().await.unwrap();
@@ -1049,11 +1049,24 @@ async fn update_job_state_machine_and_termination_pairing() {
     assert_eq!(t.job_id, "AJ_uj");
     let state = registry.job_state("AW_uj", "AJ_uj").unwrap();
     assert_eq!(state.status, 1);
+    // Another termination has reached the writer while the job is live.
+    // Its failed write races the first request removing the job.
+    let other = registry.clone();
+    let raced = tokio::spawn(async move {
+        other.terminate("AW_uj", "AJ_uj", false, 400).await
+    });
+    let second = rx.recv().await.unwrap();
+    clock.send(300).unwrap();
     term_frame.written.send(Ok(())).unwrap();
     let final_state = terminate.await.unwrap().unwrap();
+    second.written.send(Err(WorkerError::Closed)).unwrap();
+    assert_eq!(
+        raced.await.unwrap().unwrap_err().to_string(),
+        "worker closed; received job update for unknown job"
+    );
     assert_eq!(final_state.status, 2, "JS_SUCCESS");
     assert_eq!(final_state.error, "");
-    assert_eq!(final_state.ended_at, 300);
+    assert_eq!((final_state.updated_at, final_state.ended_at), (300, 300));
     assert_eq!(
         registry.oracle_snapshot("AW_uj").3,
         0,

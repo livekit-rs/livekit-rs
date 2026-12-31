@@ -648,7 +648,7 @@ async fn cleanup_job(
         }
     } else {
         registry
-            .terminate(&owned.worker, &id, agent_left, now_ns())
+            .terminate_with_clock(&owned.worker, &id, agent_left, now_ns)
             .await
     };
     let state = match terminated {

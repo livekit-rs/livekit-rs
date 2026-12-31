@@ -95,6 +95,10 @@ fn now_ns() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 fn worker_error(error: WorkerError) -> RpcError {
+    // psrpc extracts the typed update failure from Go's combined error.
+    if let WorkerError::Termination { update, .. } = error {
+        return worker_error(*update);
+    }
     let code = match error {
         WorkerError::NoWorkers | WorkerError::NoCapacity => "resource_exhausted",
         WorkerError::Unavailable | WorkerError::Closed => "unavailable",
@@ -429,7 +433,7 @@ impl Cluster {
                                 .worker_for_job(&request.job_id)
                                 .ok_or_else(|| RpcError::new("not_found", "no worker for jobID"))?;
                             let state = registry
-                                .terminate(&worker, &request.job_id, request.reason == 1, now_ns())
+                                .terminate_with_clock(&worker, &request.job_id, request.reason == 1, now_ns)
                                 .await
                                 .map_err(worker_error)?;
                             Ok(rpc::JobTerminateResponse { state: Some(state) })

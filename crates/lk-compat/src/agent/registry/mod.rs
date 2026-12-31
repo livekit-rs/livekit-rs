@@ -61,6 +61,11 @@ pub enum WorkerError {
     JobNotFound,
     #[error("received job update for unknown job")]
     UpdateNotFound,
+    #[error("{write}; {update}")]
+    Termination {
+        write: Box<WorkerError>,
+        update: Box<WorkerError>,
+    },
     #[error("worker registry capacity exceeded")]
     Capacity,
     #[error("{0}")]
@@ -771,6 +776,16 @@ impl Registry {
         agent_left: bool,
         now_ns: i64,
     ) -> Result<pb::JobState, WorkerError> {
+        self.terminate_with_clock(id, job, agent_left, || now_ns).await
+    }
+
+    pub(super) async fn terminate_with_clock(
+        &self,
+        id: &str,
+        job: &str,
+        agent_left: bool,
+        now_ns: impl FnOnce() -> i64,
+    ) -> Result<pb::JobState, WorkerError> {
         let outbound = {
             let state = self.inner.lock().unwrap();
             let w = state.workers.get(id).ok_or(WorkerError::Closed)?;
@@ -800,10 +815,18 @@ impl Registry {
                 },
                 join_timing: None,
             },
-            now_ns,
-        )?;
-        write?;
-        Ok(state)
+            // Go samples the end time in UpdateJobStatus after the writer
+            // returns, including when a backpressured write fails.
+            now_ns(),
+        );
+        match (write, state) {
+            (Err(write), Err(update)) => Err(WorkerError::Termination {
+                write: Box::new(write),
+                update: Box::new(update),
+            }),
+            (Err(error), _) => Err(error),
+            (Ok(()), result) => result,
+        }
     }
 }
 
