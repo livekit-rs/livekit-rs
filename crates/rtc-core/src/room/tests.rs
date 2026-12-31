@@ -1710,6 +1710,51 @@ fn packet_trailer_policy_is_per_publication_and_subscriber() {
 }
 
 #[test]
+fn track_subscribed_waits_for_the_receiving_transport_after_early_bind() {
+    for (single, revoke) in [(true, false), (false, false), (false, true)] {
+        let (mut room, now) = room();
+        let owner = room.join(params("owner", 17, true), now).unwrap();
+        let transport = room.participants[&owner.sid].primary;
+        let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+        let viewer = room.join(params("viewer", 17, single), now).unwrap();
+        let sid = &viewer.sid;
+        room.subscribe(sid, &track, now);
+        let notices = |room: &mut Room| {
+            signals_to(&room.take_effects(), &owner.sid)
+                .iter()
+                .filter(|s| matches!(s, SignalEvent::TrackSubscribed { track_sid } if track_sid == &track))
+                .count()
+        };
+        room.subscription_bound(sid, &track, now);
+        assert!(room.participants[sid].subscriptions[&track].bound);
+        assert_eq!(notices(&mut room), 0);
+        let connect = |room: &mut Room, role| {
+            let transport = room.participants[sid].transport(role).unwrap();
+            room.handle_media_event(
+                MediaEvent::TransportConnected { participant: sid.clone(), transport },
+                now,
+            );
+        };
+        if !single {
+            connect(&mut room, PcRole::Publisher);
+            assert_eq!(notices(&mut room), 0);
+        }
+        if revoke {
+            room.set_subscription_permission(
+                &owner.sid,
+                SubscriptionPermission { all_participants: false, track_permissions: vec![] },
+                now,
+            );
+        }
+        let role = if single { PcRole::Single } else { PcRole::Subscriber };
+        connect(&mut room, role);
+        assert_eq!(notices(&mut room), usize::from(!revoke));
+        connect(&mut room, role);
+        assert_eq!(notices(&mut room), 0);
+    }
+}
+
+#[test]
 fn first_subscription_reports_allowed_and_track_subscribed_once() {
     let (mut room, now) = room();
     let alice = room.join(params("alice", 16, true), now).unwrap();

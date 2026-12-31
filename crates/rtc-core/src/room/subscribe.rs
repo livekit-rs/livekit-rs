@@ -801,7 +801,7 @@ impl Room {
     /// Media bound the down track: TrackSubscribed to the publisher once.
     pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         let publisher = self.track_owner.get(track_sid).cloned();
-        let (hidden, mark_on_bind) = match self.participants.get_mut(subscriber) {
+        let (notify_on_bind, mark_on_bind) = match self.participants.get_mut(subscriber) {
             Some(p) => {
                 let Some(s) = p.subscriptions.get_mut(track_sid) else {
                     return;
@@ -830,8 +830,9 @@ impl Room {
                 // A bind may arrive before preparation. Only asynchronous
                 // AddSubscriber joins the publisher notification set.
                 let mark = !s.synchronous_setup && !s.prepared && !s.bound;
+                let first_bind = !s.bound;
                 s.bound = true;
-                (p.is_hidden(), mark)
+                (first_bind && p.downtracks_connected && !p.is_hidden(), mark)
             }
             None => return,
         };
@@ -841,10 +842,45 @@ impl Room {
         if mark_on_bind {
             self.mark_route(subscriber, &publisher, track_sid);
         }
-        if hidden {
+        if notify_on_bind {
+            self.notify_track_subscribed(&publisher, track_sid);
+        }
+    }
+
+    /// Go DownTrack.OnBindAndConnected can run in either event order.
+    /// Inspect live bindings so a revoked or closed track cannot notify later.
+    pub(super) fn downtracks_connected(&mut self, sid: &ParticipantSid, transport: TransportId) {
+        use crate::media_api::PcRole;
+
+        let Some(p) = self.participants.get_mut(sid) else { return };
+        if p.downtracks_connected {
             return;
         }
-        let notify = match self.participants.get_mut(&publisher) {
+        let receiving = if p.capabilities.one_shot {
+            p.publish_transport()
+        } else {
+            p.transport(PcRole::Subscriber).unwrap_or(p.primary)
+        };
+        if transport != receiving {
+            return;
+        }
+        p.downtracks_connected = true;
+        if p.is_hidden() || !p.info.permission.can_subscribe {
+            return;
+        }
+        let bound: Vec<_> = p.subscriptions.iter()
+            .filter(|(_, s)| s.bound && s.requested && !s.closing)
+            .map(|(track, _)| track.clone())
+            .collect();
+        for track in bound {
+            if let Some(owner) = self.track_owner.get(&track).cloned() {
+                self.notify_track_subscribed(&owner, &track);
+            }
+        }
+    }
+
+    fn notify_track_subscribed(&mut self, publisher: &ParticipantSid, track_sid: &TrackSid) {
+        let notify = match self.participants.get_mut(publisher) {
             Some(pp) => {
                 pp.capabilities.request_response
                     && pp.track_subscribed_sent.insert(track_sid.clone())
@@ -853,7 +889,7 @@ impl Room {
         };
         if notify {
             self.signal(
-                &publisher,
+                publisher,
                 SignalEvent::TrackSubscribed {
                     track_sid: track_sid.clone(),
                 },

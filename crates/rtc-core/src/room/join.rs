@@ -209,6 +209,7 @@ impl Room {
             can_write_reliable: false,
             joining_replay_in_progress: false,
             ever_active: false,
+            downtracks_connected: false,
             active_at: None,
             rtc_warp: self.policy.enable_warp && !params.capabilities.one_shot,
             session_started_at,

@@ -686,6 +686,7 @@ impl Room {
                 p.set_state(ParticipantState::Active)
             }
         };
+        self.downtracks_connected(sid, transport);
         if !became_active {
             self.release_deferred_publications(sid, None, now);
             return;

@@ -258,6 +258,8 @@ pub(crate) struct Participant {
     pub joining_replay_in_progress: bool,
     /// Primary transport has connected at least once (participant reached ACTIVE).
     pub ever_active: bool,
+    /// The PC carrying downtracks has connected at least once, even if secondary.
+    pub downtracks_connected: bool,
     pub active_at: Option<Instant>,
     /// Effective WARP bit resolved once at join from the server policy and this
     /// session's one-shot mode, mirroring upstream
