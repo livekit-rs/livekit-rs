@@ -184,8 +184,8 @@ impl Default for H265Packetizer {
 }
 
 impl H265Packetizer {
-    pub(super) fn uses_donl(&self) -> bool {
-        self.donl.is_some()
+    pub(super) fn donl_cursor(&mut self) -> &mut Option<u16> {
+        &mut self.donl
     }
 
     /// with_donl enables or disables DONL (Decoding Order Number) fields in RTP packets.

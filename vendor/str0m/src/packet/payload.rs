@@ -153,6 +153,51 @@ fn split_h265_donl(payload: &[u8], mtu: usize, out: &mut Vec<Vec<u8>>) -> Option
     split_h26x(&tail, true, mtu, out)
 }
 
+// Convert only the decoding-order fields when the two peers negotiated
+// different H.265 layouts. Keep AP boundaries and FU start/end flags.
+fn convert_h265_order(payload: &[u8], next: &mut Option<u16>) -> Option<Vec<u8>> {
+    let [first, _, rest @ ..] = payload else { return None };
+    let kind = (first >> 1) & 63;
+    let prefix = match kind {
+        0..=48 => 2,
+        49 if *rest.first()? & 0x80 == 0 => return Some(payload.to_vec()),
+        49 => 3,
+        _ => return None,
+    };
+    let mut packet = Vec::with_capacity(payload.len() + 2);
+    packet.extend_from_slice(&payload[..prefix]);
+    let mut body = &payload[prefix..];
+    if let Some(number) = next {
+        packet.extend_from_slice(&number.to_be_bytes());
+        *number = number.wrapping_add(1);
+    } else {
+        body = body.get(2..)?;
+    }
+    if kind != 48 {
+        packet.extend_from_slice(body);
+        return Some(packet);
+    }
+    // Without DONL, input units are in decoding order, so every DOND is zero.
+    loop {
+        let [hi, lo, ..] = body else { return None };
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+        if len < 2 {
+            return None;
+        }
+        packet.extend_from_slice(body.get(..2 + len)?);
+        body = &body[2 + len..];
+        if body.is_empty() {
+            return Some(packet);
+        }
+        if let Some(number) = next {
+            packet.push(0);
+            *number = number.wrapping_add(1);
+        } else {
+            body = body.get(1..)?;
+        }
+    }
+}
+
 impl Payloader {
     pub(crate) fn new(spec: CodecSpec, vp9_mode: Vp9PacketizerMode) -> Self {
         let mut pack = CodecPacketizer::new(spec.codec, vp9_mode);
@@ -198,18 +243,30 @@ impl Payloader {
         let preserved = original.as_ref().and_then(|parts| {
             let mut packets = Vec::with_capacity(parts.packets.len());
             let hevc = matches!(self.pack, CodecPacketizer::H265(_));
-            let donl = matches!(&self.pack, CodecPacketizer::H265(p) if p.uses_donl());
-            // Different negotiated layouts require conversion from Annex B.
-            if parts.donl != donl {
-                return None;
-            }
+            let cursor = match &mut self.pack {
+                CodecPacketizer::H265(p) => Some(p.donl_cursor()),
+                _ => None,
+            };
+            let mut next = cursor.as_deref().copied().flatten();
             for (index, part) in parts.packets.iter().enumerate() {
-                if donl {
-                    split_h265_donl(&part.payload, mtu, &mut packets)?;
+                let converted;
+                let payload = if hevc && parts.donl != next.is_some() {
+                    converted = convert_h265_order(&part.payload, &mut next)?;
+                    converted.as_slice()
                 } else {
-                    split_h26x(&part.payload, hevc, mtu, &mut packets)?;
+                    part.payload.as_ref()
+                };
+                if next.is_some() {
+                    split_h265_donl(payload, mtu, &mut packets)?;
+                } else {
+                    split_h26x(payload, hevc, mtu, &mut packets)?;
                 }
                 sources.resize(packets.len(), (part.received, parts.packets.len() - 1 - index));
+            }
+            // A failed split falls back to the frame packetizer. It must
+            // start at the original DON, without consuming any numbers twice.
+            if let Some(cursor) = cursor {
+                *cursor = next;
             }
             Some(packets)
         });
@@ -510,6 +567,68 @@ mod frame_custom_tests {
         plain.push_sample(sample(), 1200, &mut sink).unwrap();
         assert_eq!(sink.0.len(), 1);
         assert_eq!(sink.0[0].payload, [38, 1, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn h26x_donl_conversion_preserves_ap_fu_boundaries_and_source_times() {
+        let plain: &[&[u8]] = &[
+            &[96, 1, 0, 3, 66, 1, 9, 0, 3, 68, 1, 8],
+            &[98, 1, 0x93, 1, 2],
+            &[98, 1, 0x53, 3, 4],
+            &[2, 1, 5],
+        ];
+        let ordered: &[&[u8]] = &[
+            &[96, 1, 0, 0, 0, 3, 66, 1, 9, 0, 0, 3, 68, 1, 8],
+            &[98, 1, 0x93, 0, 2, 1, 2],
+            &[98, 1, 0x53, 3, 4],
+            &[2, 1, 0, 3, 5],
+        ];
+        for (input, expected, donl) in [(plain, ordered, true), (ordered, plain, false)] {
+            let spec = CodecSpec {
+                codec: Codec::H265,
+                clock_rate: Frequency::NINETY_KHZ,
+                channels: None,
+                format: FormatParams {
+                    sprop_max_don_diff: donl.then_some(32),
+                    ..Default::default()
+                },
+            };
+            let mut payloader = Payloader::new(spec, Vp9PacketizerMode::default());
+            let mut sink = Sink::default();
+            let now = Instant::now();
+            let arrival = |i| now + std::time::Duration::from_millis(i as u64);
+            let parts = input.iter().enumerate().map(|(i, &payload)| crate::media::H26xFragment {
+                payload: payload.into(),
+                received: arrival(i),
+                capture: None,
+                marker: i == 3,
+                key_frame: i == 0,
+            }).collect::<Vec<_>>();
+            let mut values = ExtensionValues::default();
+            values.user_values.set(crate::media::H26xForwarding);
+            values.user_values.set(crate::FecKeyFrame);
+            values.user_values.set(crate::media::H26xFragments { packets: parts.into(), donl: !donl });
+            payloader.push_sample(ToPayload {
+                pt: Pt::new_with_value(96),
+                rid: None,
+                wallclock: now,
+                rtp_time: MediaTime::from_millis(10),
+                not_before: None,
+                start_of_talk_spurt: false,
+                source_sequence: None,
+                sequence_gap: 0,
+                dropped_slot: None,
+                data: vec![0,0,0,1,66,1,9, 0,0,0,1,68,1,8, 0,0,0,1,38,1,1,2,3,4, 0,0,0,1,2,1,5].into(),
+                ext_vals: values,
+            }, 1200, &mut sink).unwrap();
+            assert_eq!(sink.0.len(), expected.len());
+            for (i, packet) in sink.0.iter().enumerate() {
+                assert_eq!(packet.payload, expected[i]);
+                assert_eq!(packet.source_at, arrival(i));
+                assert_eq!(packet.marker, i == 3);
+                assert_eq!(packet.ext_vals.user_values.get::<crate::FecKeyFrame>().is_some(), i == 0);
+            }
+        }
     }
 
     #[test]
