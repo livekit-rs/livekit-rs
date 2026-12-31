@@ -18,6 +18,7 @@ use std::{
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Incoming};
 use hyper::http::{HeaderMap, Method, Request, Uri, header};
 use hyper_rustls::MaybeHttpsStream;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
@@ -412,6 +413,17 @@ impl tower_service::Service<Uri> for Verified {
     }
 }
 
+async fn drain_response(mut body: Incoming, mut remaining: usize) {
+    while remaining > 0 {
+        let Some(Ok(frame)) = body.frame().await else {
+            break;
+        };
+        if let Some(data) = frame.data_ref() {
+            remaining = remaining.saturating_sub(data.len());
+        }
+    }
+}
+
 impl HttpsClient {
     pub fn new(connect_timeout: Duration, timeout: Duration) -> Result<Self, super::TlsError> {
         Ok(Self::with_limits(
@@ -704,6 +716,15 @@ impl HttpsClient {
                 if !self.follow_redirects {
                     return Ok(response);
                 }
+                // net/http drains small or unknown-length redirect bodies
+                // before following Location, within the same exchange deadline.
+                const REDIRECT_LIMIT: usize = 2 << 10;
+                let body_len = response.body().size_hint().exact();
+                if body_len.is_none_or(|len| len <= REDIRECT_LIMIT as u64) {
+                    drain_response(response.into_body(), REDIRECT_LIMIT).await;
+                } else {
+                    drop(response);
+                }
                 if hop == 9 {
                     return Err(HttpsError::Request("stopped after 10 redirects".into()));
                 }
@@ -752,23 +773,13 @@ impl HttpsClient {
                 .map_err(|_| HttpsError::Timeout)??,
             None => exchange.await?,
         };
-        let (parts, mut body) = response.into_parts();
+        let (parts, body) = response.into_parts();
         let status = parts.status.as_u16();
         if status == 429 || (status >= 500 && status != 501) {
             // go-retryablehttp drains small error responses before backoff
             // so a retry can reuse the connection. A slow or broken body
             // must not replace the status or discard Retry-After.
-            let drain = async {
-                let mut remaining = 4096usize;
-                while remaining > 0 {
-                    let Some(Ok(frame)) = body.frame().await else {
-                        break;
-                    };
-                    if let Some(data) = frame.data_ref() {
-                        remaining = remaining.saturating_sub(data.len());
-                    }
-                }
-            };
+            let drain = drain_response(body, 4096);
             if let Some(end) = deadline {
                 let _ = tokio::time::timeout_at(end, drain).await;
             } else {
@@ -836,6 +847,50 @@ mod tests {
             server.await.unwrap();
             assert_eq!(result.is_ok(), size <= 65536, "response head size {size}");
         }
+    }
+
+    #[tokio::test]
+    async fn webhook_redirect_reuses_connection_after_small_or_chunked_body() {
+        let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for path in ["/start", "/middle", "/end"] {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(format!("POST {path} HTTP/1.1").as_bytes()));
+                let mut payload = [0; 12];
+                stream.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"egress_ended");
+                let (headers, body) = match path {
+                    "/start" => (
+                        "307 Redirect\r\nLocation: /middle\r\nContent-Length: 4",
+                        "next",
+                    ),
+                    "/middle" => (
+                        "308 Redirect\r\nLocation: /end\r\nTransfer-Encoding: chunked",
+                        "4\r\nnext\r\n0\r\n\r\n",
+                    ),
+                    _ => ("200 OK\r\nContent-Length: 0", ""),
+                };
+                stream
+                    .write_all(format!("HTTP/1.1 {headers}\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                if !body.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let result = client
+            .post(&url, HeaderMap::new(), Bytes::from_static(b"egress_ended"))
+            .await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap().0, 200);
     }
 
     #[tokio::test]
