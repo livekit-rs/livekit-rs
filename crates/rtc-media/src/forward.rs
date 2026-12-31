@@ -430,8 +430,12 @@ impl MediaEngine {
     }
 
     pub(crate) fn remove_down(&mut self, di: usize, now: Instant) {
+        self.remove_down_inner(di, now, false);
+    }
+
+    fn remove_down_inner(&mut self, di: usize, now: Instant, resume: bool) {
         self.retire_receiver_report_source(di);
-        self.detach_down(di, now);
+        self.detach_sender(di, now, resume);
         let Some(d) = self.downs.remove(di) else {
             return;
         };
@@ -492,7 +496,7 @@ impl MediaEngine {
                     // payload type suffices to finish the sender independently.
                     self.downs.get_mut(di).unwrap().up = DownTrack::DETACHED;
                 } else {
-                    self.remove_down(di, now);
+                    self.remove_down_inner(di, now, !flush);
                 }
             }
             if let Some(up) = self.ups.remove(ui) {

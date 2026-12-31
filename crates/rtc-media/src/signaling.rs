@@ -2537,6 +2537,43 @@ impl MediaEngine {
     // down track placement on subscriber transports
     // ------------------------------------------------------------------
 
+    // Equivalent to replacing a cached sender on the same subscriber PC.
+    fn try_resume_sender(&mut self, tid: TransportId, di: usize, now: Instant) -> bool {
+        let Some(t) = self.transports.get_mut(&tid) else { return false };
+        let Some(d) = self.downs.get_mut(di) else { return false };
+        let Some(sender) = t.cached_senders.remove(&d.spec.track_sid) else { return false };
+        let mid = sender.mid;
+        if self.down_by_mid.contains_key(&(tid, mid)) || t.retired.contains(&mid)
+            || t.pending_stops.contains(&mid)
+        {
+            return false;
+        }
+        if sender.kind != d.kind
+            || !t.rtc.media(mid).is_some_and(|m| !m.disabled() && m.direction().is_sending())
+            || !self.ups.get(d.up).is_some_and(|up| sender_can_bind(t, mid, up))
+        {
+            match t.role() {
+                PcRole::Subscriber => {
+                    t.pending_stops.push(mid);
+                    t.offered.retain(|m| *m != mid);
+                }
+                PcRole::Single => { t.retired.insert(mid); }
+                PcRole::Publisher => {}
+            }
+            return false;
+        }
+        d.mid = Some(mid);
+        d.negotiated = true;
+        d.seed_sender(sender);
+        if t.role() == PcRole::Single {
+            t.assigned.push((mid, di));
+        }
+        self.down_by_mid.insert((tid, mid), di);
+        self.emit_bound(di, now);
+        self.on_downtracks_bound(tid, &[di], now);
+        true
+    }
+
     /// Put a down track on its subscriber's sending transport (if one exists).
     pub(crate) fn attach_down(&mut self, di: usize, now: Instant) {
         let Some(d) = self.downs.get(di) else { return };
@@ -2546,6 +2583,9 @@ impl MediaEngine {
         };
         if let Some(d) = self.downs.get_mut(di) {
             d.transport = Some(tid);
+        }
+        if self.try_resume_sender(tid, di, now) {
+            return;
         }
         let disable_opus_nack = self.downs.get(di).is_some_and(|down| {
             !down.is_video()
@@ -2595,6 +2635,10 @@ impl MediaEngine {
 
     /// Remove a down track from its transport (stop / retire the m-line).
     pub(crate) fn detach_down(&mut self, di: usize, now: Instant) {
+        self.detach_sender(di, now, false);
+    }
+
+    pub(crate) fn detach_sender(&mut self, di: usize, now: Instant, resume: bool) {
         let Some(d) = self.downs.get(di) else { return };
         let (tid, mid) = (d.transport, d.mid);
         let Some(tid) = tid else { return };
@@ -2611,6 +2655,11 @@ impl MediaEngine {
         }
         t.pending_adds.retain(|x| *x != di);
         t.pending_single.retain(|x| *x != di);
+        if resume && let Some(sender) = d.cache_sender() {
+            t.assigned.retain(|(_, index)| *index != di);
+            t.cached_senders.insert(d.spec.track_sid.clone(), sender);
+            return;
+        }
         match (t.role(), mid) {
             (PcRole::Subscriber, Some(mid)) => {
                 t.pending_stops.push(mid);

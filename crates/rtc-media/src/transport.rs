@@ -301,6 +301,7 @@ pub(crate) struct Transport {
     pub pending_adds: Vec<usize>,
     /// Mids to stop in the next offer.
     pub pending_stops: Vec<Mid>,
+    pub cached_senders: HashMap<rtc_core::ids::TrackSid, crate::downtrack::CachedSender>,
     /// Mids added by the outstanding offer.
     pub offered: Vec<Mid>,
     pub channels_created: bool,
@@ -593,6 +594,7 @@ impl Transport {
             pending_restart_ufrag: None,
             pending_adds: Vec::new(),
             pending_stops: Vec::new(),
+            cached_senders: HashMap::new(),
             offered: Vec::new(),
             channels_created: false,
             channels: Vec::new(),

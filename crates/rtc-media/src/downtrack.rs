@@ -343,7 +343,45 @@ pub(crate) struct DownTrack {
     pub debug_last_pli_unix_ns: i64,
 }
 
+/// Only sender continuity survives the old receiver and subscription.
+pub(crate) struct CachedSender {
+    pub mid: Mid,
+    pub kind: TrackKind,
+    last_out: Option<OutClock>,
+    sender_origin: Option<OutClock>,
+    startup_origin: Option<OutClock>,
+    sender_pt: Option<Pt>,
+    vp8_ids: Vp8Counters,
+}
+
 impl DownTrack {
+    pub(crate) fn cache_sender(&self) -> Option<CachedSender> {
+        if !self.negotiated || !self.bound_emitted || self.codec_failed || self.close_deadline.is_some() {
+            return None;
+        }
+        Some(CachedSender {
+            mid: self.mid?,
+            kind: self.kind,
+            last_out: self.last_out,
+            sender_origin: self.sender_origin,
+            startup_origin: self.startup_origin,
+            sender_pt: self.sender_pt,
+            vp8_ids: self.vp8_ids,
+        })
+    }
+
+    pub(crate) fn seed_sender(&mut self, cached: CachedSender) {
+        self.last_out = cached.last_out;
+        self.sender_origin = cached.sender_origin;
+        self.startup_origin = cached.startup_origin;
+        self.sender_pt = cached.sender_pt;
+        self.vp8_ids = cached.vp8_ids;
+        self.resync = true;
+        if self.sender_pt.is_some() {
+            self.startup_left = Some(0);
+        }
+    }
+
     /// No source remains while the final decoder flush is in flight.
     pub(crate) const DETACHED: usize = usize::MAX;
 

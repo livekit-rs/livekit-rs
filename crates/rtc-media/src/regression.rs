@@ -15589,3 +15589,34 @@ mod flexfec_receive;
 mod flexfec_send;
 
 mod publisher_codec_order;
+
+#[test]
+fn simulated_resume_reuses_negotiated_sender_and_continues_clock() {
+    use str0m::media::{Frequency, MediaTime};
+    let now = Instant::now();
+    let (mut engine, tid, first, _peer, _) = peer_stats_connected_fixture(now);
+    let down = engine.downs.get_mut(first).unwrap();
+    let spec = down.spec.clone();
+    let mid = down.mid.unwrap();
+    let source = engine.ups.get(down.up).unwrap().mid;
+    let last = down.out_time(MediaTime::new(90_000, Frequency::NINETY_KHZ), now);
+    down.media_sent(96.into(), 96.into());
+    engine.handle_command(
+        rtc_core::media_api::MediaCommand::UnpublishTrackForResume {
+            track_sid: spec.track_sid.clone(),
+        },
+        now,
+    );
+    assert!(!engine.down_by_mid.contains_key(&(tid, mid)));
+    let at = now + Duration::from_millis(100);
+    engine.bind_track(tid, &source.to_string(), spec.track_sid.clone(), at);
+    engine.subscribe(spec.clone(), at);
+    let next = engine.down_by_key[&(spec.subscriber, spec.track_sid)];
+    let down = engine.downs.get_mut(next).unwrap();
+    assert_eq!(down.mid, Some(mid));
+    assert!(down.negotiated && down.bound_emitted);
+    assert_eq!(engine.down_by_mid[&(tid, mid)], next);
+    let resumed = down.out_time(MediaTime::new(100, Frequency::NINETY_KHZ), at);
+    assert!(resumed.numer() > last.numer());
+    assert!(engine.transports[&tid].pending_single.is_empty());
+}
