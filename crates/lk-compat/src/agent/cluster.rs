@@ -608,7 +608,7 @@ impl Cluster {
             }
         }
     }
-    pub async fn request(&self, job: &pb::Job) -> Result<pb::JobState, WorkerError> {
+    pub async fn request(&self, job: &pb::Job) -> Result<Option<pb::JobState>, WorkerError> {
         // Generated AgentInternal is constructed with no ClientParams retry
         // interceptor in the fixed Go graph; use the actual psrpc defaults.
         let mut options = CallOptions::new(Duration::from_secs(3));
@@ -622,9 +622,8 @@ impl Cluster {
                 options,
             )
             .await
-            .map_err(|e| WorkerError::Cluster(e.to_string()))?
-            .state
-            .ok_or_else(|| WorkerError::Cluster("agent job response has no state".into()))
+            .map(|response| response.state)
+            .map_err(|e| WorkerError::Cluster(e.to_string()))
     }
     pub async fn terminate(&self, id: &str, agent_left: bool) -> Result<pb::JobState, WorkerError> {
         let mut options = CallOptions::new(Duration::from_secs(3));

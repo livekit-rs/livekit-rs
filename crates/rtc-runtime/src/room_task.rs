@@ -1345,10 +1345,11 @@ impl RoomTask {
                 .get(&record.id)
                 .is_none_or(HashSet::is_empty)
             && record.jobs.iter().all(|job| {
-                let identity = &job.state.participant_identity;
+                let Some(state) = &job.state else { return false };
+                let identity = &state.participant_identity;
                 job.job_type == 0
                     && if identity.is_empty() {
-                        matches!(job.state.status, 2 | 3)
+                        matches!(state.status, 2 | 3)
                     } else {
                         self.agent_jobs_by_identity.get(identity) != Some(&job.id)
                     }
@@ -1380,8 +1381,10 @@ impl RoomTask {
         if let Some(position) = dispatch.jobs.iter().position(|old| old.id == job.id) {
             return Some(position);
         }
-        if !job.state.participant_identity.is_empty() {
-            self.agent_jobs_by_identity.insert(job.state.participant_identity.clone(), job.id.clone());
+        if let Some(state) = &job.state
+            && !state.participant_identity.is_empty()
+        {
+            self.agent_jobs_by_identity.insert(state.participant_identity.clone(), job.id.clone());
         }
         let position = dispatch.jobs.len();
         dispatch.jobs.push(job);
@@ -2546,7 +2549,7 @@ mod tests {
             enable_redaction: false,
             thread_id: String::new(),
             thread_session_channel: 0,
-            state: crate::api::AgentJobState {
+            state: Some(crate::api::AgentJobState {
                 status: 2, // JS_SUCCESS
                 error: String::new(),
                 started_at_ns: 1,
@@ -2557,7 +2560,7 @@ mod tests {
                 participant_identity: String::new(),
                 worker_id: "AW_fixture".into(),
                 ..Default::default()
-            },
+            }),
         };
         manager
             .commit_agent_job(&key, room.sid.clone(), job)
@@ -2727,7 +2730,7 @@ mod tests {
             enable_redaction: false,
             thread_id: String::new(),
             thread_session_channel: 0,
-            state: crate::api::AgentJobState {
+            state: Some(crate::api::AgentJobState {
                 status: 1, // JS_RUNNING
                 error: String::new(),
                 started_at_ns: 1,
@@ -2738,7 +2741,7 @@ mod tests {
                 participant_identity: String::new(),
                 worker_id: "AW_fixture".into(),
                 ..Default::default()
-            },
+            }),
         };
         manager
             .commit_agent_job(&key, room.sid.clone(), job.clone())
@@ -2768,7 +2771,7 @@ mod tests {
         assert!(
             after_reject
                 .iter()
-                .any(|d| d.id == "AD_second" && d.jobs.iter().any(|j| j.state.status == 1)),
+                .any(|d| d.id == "AD_second" && d.jobs.iter().any(|j| j.state.as_ref().is_some_and(|s| s.status == 1))),
             "the live job survives the rejected create"
         );
         // Removing the live-job dispatch frees its slot because it is gone, not evicted.
@@ -2947,7 +2950,7 @@ mod tests {
             enable_redaction: false,
             thread_id: String::new(),
             thread_session_channel: 0,
-            state: crate::api::AgentJobState {
+            state: Some(crate::api::AgentJobState {
                 status: 2,
                 error: String::new(),
                 started_at_ns: 1,
@@ -2958,7 +2961,7 @@ mod tests {
                 participant_identity: String::new(),
                 worker_id: "AW_fixture".into(),
                 ..Default::default()
-            },
+            }),
         }
     }
 
@@ -3283,6 +3286,15 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_agent_identity_holds_even_a_successful_room_job() {
+        assert_dispatch_held(true).await;
+    }
+
+    #[tokio::test]
+    async fn job_without_state_cannot_be_evicted_as_finished() {
+        assert_dispatch_held(false).await;
+    }
+
+    async fn assert_dispatch_held(with_identity: bool) {
         let (manager, net) = dispatch_manager_with_limit(1).await;
         let (events, mut receiver) = mpsc::channel(ROOM_INBOX);
         manager.attach_agent_events(events).unwrap();
@@ -3297,7 +3309,11 @@ mod tests {
             .await
             .unwrap();
         let mut job = ended_room_job(&dispatch_id, room.clone());
-        job.state.participant_identity = "agent-x".into();
+        if with_identity {
+            job.state.as_mut().unwrap().participant_identity = "agent-x".into();
+        } else {
+            job.state = None;
+        }
         manager
             .commit_agent_job(&key, room.sid.clone(), job)
             .await
@@ -3339,8 +3355,8 @@ mod tests {
         params.grants.video.agent = true;
         let _session = manager.join(params).await.unwrap();
         let mut job = ended_room_job(&dispatch_id, room.clone());
-        job.state.participant_identity = "agent-gone".into();
-        job.state.status = 1;
+        job.state.as_mut().unwrap().participant_identity = "agent-gone".into();
+        job.state.as_mut().unwrap().status = 1;
         let mut prior = job.clone();
         prior.id = "AJ_prior".into();
         manager
@@ -3380,7 +3396,7 @@ mod tests {
         // must protect it when commit rechecks the limit.
         let mut accepted = ended_room_job(&dispatch_id, room.clone());
         accepted.id = "AJ_new".into();
-        accepted.state.participant_identity = "agent-new".into();
+        accepted.state.as_mut().unwrap().participant_identity = "agent-new".into();
         manager
             .commit_agent_job(&key, room.sid.clone(), accepted)
             .await
@@ -3547,7 +3563,7 @@ mod room_playout_consumer_tests {
             enable_redaction: false,
             thread_id: String::new(),
             thread_session_channel: 0,
-            state: crate::api::AgentJobState {
+            state: Some(crate::api::AgentJobState {
                 status: 1,
                 error: String::new(),
                 started_at_ns: 1,
@@ -3558,7 +3574,7 @@ mod room_playout_consumer_tests {
                 participant_identity: "agent".into(),
                 worker_id: "AW_fixture".into(),
                 ..Default::default()
-            },
+            }),
         };
         manager
             .commit_agent_job(&key, original.sid.clone(), job.clone())

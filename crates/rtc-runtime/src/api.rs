@@ -121,7 +121,8 @@ pub struct AgentJobRecord {
     /// Thread fields the dispatch carried onto this assignment.
     pub thread_id: String,
     pub thread_session_channel: i32,
-    pub state: AgentJobState,
+    /// A successful JobRequest may omit state. The job still belongs to the dispatch.
+    pub state: Option<AgentJobState>,
 }
 /// A bounded adapter bridge consumes effects. No launch effect is a successful job.
 #[derive(Clone, Debug)]

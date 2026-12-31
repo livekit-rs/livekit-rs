@@ -955,8 +955,8 @@ async fn server_message_assignment_is_written_only_after_the_job_is_in_running_j
             .iter()
             .map(|j| (
                 j.id.as_str(),
-                j.state.status,
-                j.state.participant_identity.as_str()
+                j.state.as_ref().unwrap().status,
+                j.state.as_ref().unwrap().participant_identity.as_str()
             ))
             .collect::<Vec<_>>(),
         vec![(job.id.as_str(), 1, "c86b-assigned-agent")],
@@ -1137,7 +1137,7 @@ async fn worker_message_update_job_drives_the_production_room_job_state_machine(
         .flat_map(|d| {
             d.jobs
                 .iter()
-                .map(|j| (j.id.clone(), j.state.status, j.state.ended_at_ns))
+                .map(|j| (j.id.clone(), j.state.as_ref().unwrap().status, j.state.as_ref().unwrap().ended_at_ns))
         })
         .collect::<Vec<_>>();
     assert!(
@@ -1173,7 +1173,7 @@ async fn worker_message_update_job_drives_the_production_room_job_state_machine(
         .find(|j| j.id == second)
         .expect("the dispatch keeps its job entry even when the worker fails it");
     assert_eq!(
-        (recorded.state.status, recorded.state.error.as_str()),
+        (recorded.state.as_ref().unwrap().status, recorded.state.as_ref().unwrap().error.as_str()),
         (1, ""),
         "a worker JS_FAILED stays out of the room dispatch record, for the same reason \
          as the JS_SUCCESS above (agenthandler.go:387)"
@@ -1368,7 +1368,7 @@ async fn server_message_termination_precedes_the_job_state_flip_over_real_websoc
     let states = removed
         .jobs
         .iter()
-        .map(|j| (j.id.clone(), j.state.status, j.state.error.clone()))
+        .map(|j| (j.id.clone(), j.state.as_ref().unwrap().status, j.state.as_ref().unwrap().error.clone()))
         .collect::<Vec<_>>();
     assert!(
         states

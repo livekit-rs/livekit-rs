@@ -1142,7 +1142,7 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
         enable_redaction: false,
         thread_id: String::new(),
         thread_session_channel: 0,
-        state: rtc_runtime::api::AgentJobState {
+        state: Some(rtc_runtime::api::AgentJobState {
             status: 2,
             error: String::new(),
             started_at_ns: 1,
@@ -1153,7 +1153,7 @@ async fn delete_during_in_flight_launch_terminates_late_job_and_drains() {
             participant_identity: "inflight-agent".into(),
             worker_id: "AW_fixture".into(),
             ..Default::default()
-        },
+        }),
     };
     manager
         .commit_agent_job(&key, room.sid.clone(), late())

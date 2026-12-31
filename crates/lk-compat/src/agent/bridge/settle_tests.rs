@@ -232,7 +232,13 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     assert!(!bridge.cancelled(&bridge.queue[0]));
 
     let sibling = old.clone();
-    bridge.committed(assigned(old, "AJ_late"), Some(1));
+    bridge.committed(assigned(old.clone(), "AJ_late"), Some(1));
+    // A successful RPC with no JobState still adds a job to the old dispatch.
+    let mut unreported = assigned(old, "AJ_no_state");
+    unreported.job.state = None;
+    unreported.worker.clear();
+    assert_eq!(to_proto(&to_record(&unreported.job)).state, None);
+    bridge.committed(unreported, Some(2));
     bridge.reap_tombstones();
     assert!(bridge.cleanup_queue.is_empty(), "wait for the old launch's other worker");
     drop(sibling);
@@ -240,7 +246,7 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     let (jobs, left) = bridge.cleanup_queue.pop_front()
         .expect("the new dispatch cannot hold up deletion of the old one");
     assert!(!left);
-    assert_eq!(jobs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["AJ_first", "AJ_late"]);
+    assert_eq!(jobs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["AJ_first", "AJ_late", "AJ_no_state"]);
 
     let new = bridge.queue.pop_front().unwrap();
     assert!(!bridge.cancelled(&new));

@@ -229,7 +229,8 @@ async fn run_multi_affinity(bus: RpcBus, prefix: &str) {
     let state = caller
         .request(&job(&job_id, &agent, &namespace, &deployment))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("worker assignment state");
     assert_eq!(state.worker_id, low_id);
     assert_eq!(state.status, 1);
     assert!(
@@ -328,7 +329,7 @@ async fn run_public_dispatch(bus: RpcBus, prefix: &str) {
                 .unwrap();
             if jobs[0].jobs.len() == 1 {
                 assert_eq!(jobs[0].jobs[0].id, job.id);
-                assert_eq!(jobs[0].jobs[0].state.worker_id, worker_id);
+                assert_eq!(jobs[0].jobs[0].state.as_ref().unwrap().worker_id, worker_id);
                 break;
             }
             tokio::task::yield_now().await;
@@ -574,6 +575,7 @@ async fn actual_redis_restart_recovers_existing_agent_claims_cache_and_terminati
             .request(&job(&initial_id, &agent, "one", ""))
             .await
             .unwrap()
+            .expect("worker assignment state")
             .worker_id,
         worker_id
     );
@@ -613,7 +615,8 @@ async fn actual_redis_restart_recovers_existing_agent_claims_cache_and_terminati
     let assigned = caller
         .request(&job(&after_id, &agent, "one", ""))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("worker assignment state");
     assert_eq!(assigned.worker_id, worker_id);
     for _ in 0..2 {
         events.recv().await.unwrap();

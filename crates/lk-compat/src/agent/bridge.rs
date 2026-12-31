@@ -473,8 +473,10 @@ impl Bridge {
     }
     fn committed(&mut self, assigned: Assigned, stored: Option<usize>) {
         let left = self.left_during_commit.remove(&assigned.job.id);
-        let state = assigned.job.state.as_ref().expect("genuine assign state");
-        let running = state.status == 1
+        // Go retains a successful remote job without state. DeleteDispatch
+        // still terminates it by job ID, with no implied participant.
+        let state = assigned.job.state.as_ref();
+        let running = state.map_or(assigned.via_rpc, |s| s.status == 1)
             && !self.ended_before_assignment.contains(&assigned.job.id)
             && (assigned.via_rpc
                 || self
@@ -495,7 +497,7 @@ impl Bridge {
             dispatch: assigned.job.dispatch_id.clone(),
             worker: assigned.worker,
             via_rpc: assigned.via_rpc,
-            identity: state.participant_identity.clone(),
+            identity: state.map(|s| s.participant_identity.clone()).unwrap_or_default(),
         };
         if left {
             self.cleanup_queue
@@ -677,9 +679,9 @@ async fn assign(
 ) -> Result<Assigned, WorkerError> {
     if let Some(cluster) = registry.cluster() {
         let state = cluster.request(&context.job).await?;
-        let worker = state.worker_id.clone();
+        let worker = state.as_ref().map(|s| s.worker_id.clone()).unwrap_or_default();
         let mut job = context.job.clone();
-        job.state = Some(state);
+        job.state = state;
         return Ok(Assigned {
             context,
             worker,
@@ -742,30 +744,29 @@ pub(crate) fn to_proto(job: &AgentJobRecord) -> pb::Job {
         enable_redaction: job.enable_redaction,
         thread_id: job.thread_id.clone(),
         thread_session_channel: job.thread_session_channel,
-        state: Some(pb::JobState {
-            status: job.state.status,
-            error: job.state.error.clone(),
-            started_at: job.state.started_at_ns,
-            accepted_at: job.state.accepted_at_ns,
-            assigned_at: job.state.assigned_at_ns,
-            ended_at: job.state.ended_at_ns,
-            updated_at: job.state.updated_at_ns,
-            participant_identity: job.state.participant_identity.clone(),
-            worker_id: job.state.worker_id.clone(),
-            agent_id: job.state.agent_id.clone(),
-            reason: job.state.reason,
-            attempts: job.state.attempts,
-            first_started_at: job.state.first_started_at_ns,
-            agent_failed_attempts_ns: job.state.agent_failed_attempts_ns,
-            workers_asked: job.state.workers_asked,
-            join_reported_at: job.state.join_reported_at_ns,
-            join_abandoned_at: job.state.join_abandoned_at_ns,
+        state: job.state.as_ref().map(|state| pb::JobState {
+            status: state.status,
+            error: state.error.clone(),
+            started_at: state.started_at_ns,
+            accepted_at: state.accepted_at_ns,
+            assigned_at: state.assigned_at_ns,
+            ended_at: state.ended_at_ns,
+            updated_at: state.updated_at_ns,
+            participant_identity: state.participant_identity.clone(),
+            worker_id: state.worker_id.clone(),
+            agent_id: state.agent_id.clone(),
+            reason: state.reason,
+            attempts: state.attempts,
+            first_started_at: state.first_started_at_ns,
+            agent_failed_attempts_ns: state.agent_failed_attempts_ns,
+            workers_asked: state.workers_asked,
+            join_reported_at: state.join_reported_at_ns,
+            join_abandoned_at: state.join_abandoned_at_ns,
         }),
         created_at: 0,
     }
 }
 fn to_record(job: &pb::Job) -> AgentJobRecord {
-    let state = job.state.as_ref().expect("assignment state");
     AgentJobRecord {
         id: job.id.clone(),
         dispatch_id: job.dispatch_id.clone(),
@@ -784,7 +785,7 @@ fn to_record(job: &pb::Job) -> AgentJobRecord {
         enable_redaction: job.enable_redaction,
         thread_id: job.thread_id.clone(),
         thread_session_channel: job.thread_session_channel,
-        state: AgentJobState {
+        state: job.state.as_ref().map(|state| AgentJobState {
             status: state.status,
             error: state.error.clone(),
             started_at_ns: state.started_at,
@@ -802,7 +803,7 @@ fn to_record(job: &pb::Job) -> AgentJobRecord {
             workers_asked: state.workers_asked,
             join_reported_at_ns: state.join_reported_at,
             join_abandoned_at_ns: state.join_abandoned_at,
-        },
+        }),
     }
 }
 
