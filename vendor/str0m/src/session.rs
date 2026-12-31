@@ -1238,9 +1238,6 @@ impl Session {
             return false;
         }
         let candidate = stream.extend_seq(&header, false, |_| None);
-        if !stream.is_new_packet(None, candidate) {
-            return false;
-        }
         // FlexFEC reconstructs the original PT. Unlike RTX, an in-order
         // reconstruction can be the first packet of a new codec. The
         // pre-start guard above and repair loss accounting below still apply.
@@ -1261,7 +1258,13 @@ impl Session {
         let Some(flow) = admission.flow() else {
             return false;
         };
-        if admission.duplicated() {
+        // Go BufferBase accounts for reconstructed RTP before the packet
+        // bucket rejects duplicates. RTX may have filled this hole already.
+        // Keep the delivery guard separate from source statistics, and
+        // never consult the old register for a detected source restart.
+        if admission.duplicated()
+            || (!admission.restarted() && !stream.is_new_packet(None, candidate))
+        {
             return false;
         }
         if admission.restarted() {
@@ -4490,10 +4493,10 @@ mod tests {
         }
         assert_eq!(sequences, [105, 103, 104]);
         let recovered = session.streams.take_receive_traffic().pop().expect("recovery updates the media source");
-        assert_eq!(recovered.bytes, before.bytes + 2 * wire.len() as u64);
-        assert_eq!(recovered.packets, before.packets + 2);
+        assert_eq!(recovered.bytes, before.bytes + 4 * wire.len() as u64);
+        assert_eq!(recovered.packets, before.packets + 4);
         assert_eq!(recovered.expected_packets, before.expected_packets);
-        assert_eq!(recovered.duplicates, before.duplicates);
+        assert_eq!(recovered.duplicates, before.duplicates + 2);
 
         // The real 104 arrives after FEC. Count a wire duplicate but never forward it twice.
         let header = RtpHeader::parse(&wire, &ExtensionMap::empty()).unwrap();
@@ -4863,6 +4866,18 @@ mod tests {
                 assert_eq!(*packet.packet.seq_no, 17);
             }
         }
+        // RTX delivered OSN 17 first. The FEC decoder can still reconstruct
+        // it because retransmissions cannot serve as protected media.
+        let before = session.streams.take_receive_traffic().pop().unwrap();
+        let network = session.node_traffic;
+        let recovered = [0x80, *vp9 | 0x80, 0, 17, 0, 0, 0, 17, 0, 0, 0, 101, 0x1c, 1, 2, 3];
+        assert!(!session.inject_fec_recovered(now + Duration::from_secs(1), &recovered));
+        assert!(session.pending_media_packets.is_empty());
+        assert_eq!(session.node_traffic, network);
+        let after = session.streams.take_receive_traffic().pop().unwrap();
+        assert_eq!(after.duplicates, before.duplicates + 1);
+        assert_eq!(after.bytes, before.bytes + recovered.len() as u64);
+        assert_eq!(after.expected_packets, before.expected_packets);
     }
 
     #[test]
