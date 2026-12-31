@@ -619,6 +619,49 @@ mod receiver_domain_tests {
         assert_eq!(receivers.rates(0), measured, "padding cannot turn DD off");
     }
     #[test]
+    fn declared_layout_selects_the_receiver_buffer_for_fps_samples() {
+        use rtc_core::model::{TrackCodec, VideoLayerMode};
+        let now = std::time::Instant::now();
+        let mut up = crate::uptrack::svc_tests::track(now);
+        up.spec.codecs.push(TrackCodec {
+            mime_type: up.mime.clone(),
+            layer_mode: VideoLayerMode::from_i32(99),
+            ..Default::default()
+        });
+        up.sdp_rids = vec!["q".into(), "h".into(), "f".into()];
+        up.rebuild_layers(now);
+        for frame in 0..64u16 {
+            for (rid, step) in [("q", 18000), ("h", 6000), ("f", 3000)] {
+                let rid = Some(rid.into());
+                let slot = up.spatial_for_rid(rid) as usize;
+                let per_encoding = up.rate_is_per_encoding(rid);
+                up.source_rates.observe(
+                    100 + slot as u64,
+                    slot,
+                    per_encoding,
+                    Codec::Vp9,
+                    obs(
+                        u64::from(frame),
+                        u32::from(frame) * step,
+                        &payload(frame as u8),
+                        &Default::default(),
+                    ),
+                );
+            }
+        }
+        assert_eq!([0, 1, 2].map(|s| up.temporal_rates(s)[0]), [5.0, 15.0, 30.0]);
+        assert_eq!(up.svc_temporal_cap_for_spatial(1, 15), 0);
+        for mime in ["video/VP9", "video/AV1", "video/VP8", "video/H265"] {
+            up.mime = mime.into();
+            up.spec.codecs[0].mime_type = up.mime.clone();
+            up.spec.codecs[0].layer_mode = VideoLayerMode::MultipleSpatialLayersPerStream;
+            assert!(!up.rate_is_per_encoding(Some("f".into())));
+            up.spec.codecs[0].layer_mode = VideoLayerMode::OneSpatialLayerPerStream;
+            assert!(up.rate_is_per_encoding(Some("f".into())));
+        }
+    }
+
+    #[test]
     fn three_independent_rid_domains_keep_rates_when_a_precreated_receiver_replaces_one_slot() {
         let mut receivers = Receivers::default();
         for frame in 0..64u16 {

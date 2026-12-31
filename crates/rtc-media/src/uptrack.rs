@@ -1154,23 +1154,17 @@ impl UpTrack {
         }
     }
 
+    // ReceiverBase.GetTemporalLayerFpsForSpatial shares buffer zero only
+    // for MULTIPLE. A declared layout takes precedence over codec defaults.
     pub(crate) fn rate_is_per_encoding(&self, rid: Option<Rid>) -> bool {
-        if self.mime.eq_ignore_ascii_case("video/vp8") || self.mime.eq_ignore_ascii_case("video/h265") {
-            return true;
+        if let Some(mode) = self.declared_layer_mode(&self.mime) {
+            return mode != rtc_core::model::VideoLayerMode::MultipleSpatialLayersPerStream;
         }
-        if let Some(codec) = self
-            .spec
-            .codecs
-            .iter()
-            .find(|codec| codec.mime_type.eq_ignore_ascii_case(&self.mime))
-        {
-            return matches!(
-                codec.layer_mode,
-                rtc_core::model::VideoLayerMode::OneSpatialLayerPerStream
-                    | rtc_core::model::VideoLayerMode::OneSpatialLayerPerStreamIncompleteRtcpSr
-            );
-        }
-        rid.is_some() || !self.sdp_rids.is_empty() || self.source_rates.per_encoding()
+        self.mime.eq_ignore_ascii_case("video/vp8")
+            || self.mime.eq_ignore_ascii_case("video/h265")
+            || rid.is_some()
+            || !self.sdp_rids.is_empty()
+            || self.source_rates.per_encoding()
     }
     pub(crate) fn temporal_rates(&self, spatial: usize) -> [f32; 4] {
         self.source_rates.rates(spatial)
@@ -1354,7 +1348,14 @@ impl UpTrack {
             return None;
         }
         if data.params.spec().codec == str0m::format::Codec::Vp9 {
-            let per_encoding = self.rate_is_per_encoding(data.rid);
+            // VP9 packet activity follows payload SID outside the two ONE
+            // modes, independently of the receiver buffer used for FPS.
+            use rtc_core::model::VideoLayerMode as Mode;
+            let per_encoding = match self.declared_layer_mode(&self.mime) {
+                Some(Mode::OneSpatialLayerPerStream | Mode::OneSpatialLayerPerStreamIncompleteRtcpSr) => true,
+                Some(_) => false,
+                None => self.rate_is_per_encoding(data.rid),
+            };
             // A negotiated DD stream can carry encrypted frame data. Only
             // require a VP9 payload descriptor for payload-based tracking.
             if !per_encoding
@@ -2103,7 +2104,7 @@ impl UpTrack {
 mod active_dd_tests;
 
 #[cfg(test)]
-mod svc_tests {
+pub(crate) mod svc_tests {
     use super::*;
     use str0m::media::Frequency;
     #[test]
@@ -2177,7 +2178,7 @@ mod svc_tests {
         assert!(up.update_ingress_quality(start + Duration::from_secs(70)) > score);
     }
 
-    pub(super) fn track(now: Instant) -> UpTrack {
+    pub(crate) fn track(now: Instant) -> UpTrack {
         UpTrack::new(
             PublishedTrackSpec {
                 dimensions: (0, 0),
