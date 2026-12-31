@@ -183,6 +183,11 @@ impl RemoteFeedbackMeter {
         self.sent_at_position(seq, seq, bytes, primary, padding, now);
     }
 
+    pub(crate) fn observe_primary_slot(&mut self, wire_seq: u64, padding: bool) {
+        self.primary.observe(wire_seq, padding);
+        self.stats.packets_seen = self.primary.seen_minus_padding();
+    }
+
     pub fn sent_at_position(
         &mut self,
         wire_seq: u64,
@@ -193,8 +198,7 @@ impl RemoteFeedbackMeter {
         now: Instant,
     ) {
         if primary {
-            self.primary.observe(wire_seq, padding);
-            self.stats.packets_seen = self.primary.seen_minus_padding();
+            self.observe_primary_slot(wire_seq, padding);
         }
         self.stats.last_output_at = Some(now);
         if padding {

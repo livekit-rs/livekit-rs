@@ -2875,8 +2875,13 @@ impl Session {
         if let Some(observer) = &mut self.send_side_observer {
             observer.push(crate::SendSideFeedback::Sent(sent));
         }
-        // Dropped slots count as wire traffic but carry no probe cluster ID.
-        if self.remote_feedback_enabled && !retired && !sent.is_dropped_slot() {
+        // Go writeDroppedSlotPadding updates RTPStatsSender but carries no
+        // probe cluster ID. Reserve the sequence without advancing probe time.
+        if self.remote_feedback_enabled && !retired && sent.is_dropped_slot() {
+            if primary {
+                stream.observe_dropped_slot(*seq_no);
+            }
+        } else if self.remote_feedback_enabled && !retired {
             stream.observe_remote_output(
                 *seq_no,
                 sent.pacer_bytes(),

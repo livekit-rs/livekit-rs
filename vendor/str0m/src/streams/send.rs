@@ -626,6 +626,10 @@ impl StreamTx {
         meter
     }
 
+    pub(crate) fn observe_dropped_slot(&mut self, seq: u64) {
+        self.output_meter().observe_primary_slot(seq, true);
+    }
+
     pub(crate) fn observe_remote_fec(&mut self, bytes: usize, now: Instant) {
         // The repair SSRC has an independent sequence space. Never insert
         // its packets into the media sender's NACK history.
@@ -2943,6 +2947,23 @@ mod test {
         let repairs: Vec<_> = stream.resends.iter().map(|r| *r.seq_no).collect();
         assert_eq!(repairs, [65535, 65536]);
         assert_eq!(*stream.rtx_cache.last_cached_seq_no().unwrap(), 65536);
+    }
+
+    #[test]
+    fn dropped_slot_reserves_nack_history_without_probe_credit() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("vid"), None), false, 1200);
+        for seq in [100, 102] {
+            stream.observe_remote_output(seq, 120, true, false, now);
+        }
+        stream.observe_dropped_slot(101);
+        let stats = stream.remote_feedback_stats().unwrap();
+        assert_eq!((stats.packets_seen, stats.packets_padding, stats.bytes_padding), (2, 0, 0));
+        assert_eq!(stats.last_padding_at, None);
+        for seq in [101, 103] {
+            stream.observe_remote_output(seq, 120, true, false, now);
+        }
+        assert_eq!(stream.remote_feedback_stats().unwrap().packets_seen, 3);
     }
 
     #[test]
