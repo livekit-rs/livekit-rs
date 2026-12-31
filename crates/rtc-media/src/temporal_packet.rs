@@ -267,12 +267,12 @@ impl Receivers {
                 encoding.vpx[0].observe(picture, temporal, timestamp, clock);
             }
             encoding.calculated = encoding.vpx[0].completed();
-        } else if codec == Codec::Vp9
-            && sample
-            && let Some((picture, spatial, temporal)) = vp9_header(payload)
-        {
-            if let Some(rate) = encoding.vpx.get_mut(spatial) {
-                rate.observe(picture, temporal, timestamp, clock)
+        } else if codec == Codec::Vp9 && sample {
+            // After restart, completed calculators need no new picture ID to report rates.
+            if let Some((picture, spatial, temporal)) = vp9_header(payload)
+                && let Some(rate) = encoding.vpx.get_mut(spatial)
+            {
+                rate.observe(picture, temporal, timestamp, clock);
             }
             encoding.calculated = encoding.vpx.iter().all(Vpx::completed);
         }
@@ -655,6 +655,33 @@ mod receiver_domain_tests {
         assert_eq!(receivers.rates(1), [15.0, 0.0, 0.0, 0.0]);
         assert_eq!(receivers.rates(2), [30.0, 0.0, 0.0, 0.0]);
     }
+    #[test]
+    fn vp9_restart_reannounces_completed_rates_without_a_picture_id() {
+        let values = Default::default();
+        for layers in [2u8, 3] {
+            let mut rx = Receivers::default();
+            for frame in 0..24u8 {
+                for spatial in 0..layers {
+                    let data = [0xac, frame, spatial << 1, frame, 0x80];
+                    let seq = 1000 + u64::from(frame * layers + spatial);
+                    let ts = 3000 + u32::from(frame) * 6000;
+                    rx.observe(10, 0, false, Codec::Vp9, obs(seq, ts, &data, &values));
+                }
+            }
+            assert_eq!(rx.encodings[0].calculated, layers == 3);
+            rx.restart_source(10, 11, false);
+            assert!(!rx.encodings[0].calculated);
+            let data = [0x0c, 0x80];
+            for paused in [true, false] {
+                let mut packet = obs(1, 3000, &data, &values);
+                packet.paused = paused;
+                rx.observe(11, 0, false, Codec::Vp9, packet);
+                assert_eq!(rx.encodings[0].calculated, !paused && layers == 3);
+                assert_eq!(rx.rates(0)[0], 15.0);
+            }
+        }
+    }
+
     #[test]
     fn payload_rate_restart_uses_negotiation_even_after_dd_fallback() {
         let values = Default::default();
