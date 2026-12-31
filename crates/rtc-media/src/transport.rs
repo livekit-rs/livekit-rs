@@ -508,6 +508,7 @@ impl Transport {
     ) -> Self {
         rtc.set_receiver_report_rtt_enabled(true);
         rtc.set_require_fir_media_ssrc(true);
+        rtc.set_pion_nack_framing(true);
         rtc.set_downtrack_dlrr(true);
         // Match ParticipantImpl.subscriberRTCPWorker even on bidirectional transports.
         rtc.set_sender_report_interval(Duration::from_secs(3));

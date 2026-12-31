@@ -100,13 +100,14 @@ pub enum Rtcp {
 
 impl Rtcp {
     pub(crate) fn read_packet(buf: &[u8], feedback: &mut VecDeque<Rtcp>) {
-        Self::read_packet_with_xr(buf, feedback, false, |_, _| {});
+        Self::read_packet_with_xr(buf, feedback, false, false, |_, _| {});
     }
 
     pub(crate) fn read_packet_with_xr(
         buf: &[u8],
         feedback: &mut VecDeque<Rtcp>,
         require_fir_media_ssrc: bool,
+        pion_nack_framing: bool,
         mut on_xr: impl FnMut(Ssrc, &[u8]),
     ) {
         let mut buf = buf;
@@ -125,7 +126,11 @@ impl Rtcp {
                 break;
             }
 
-            let unpadded_length = if has_padding {
+            // Pion TransportLayerNack.Unmarshal reads every 32-bit pair
+            // through Header.Length, including a final padding word. Keep
+            // normal padding removal for other feedback and native users.
+            let pion_nack = pion_nack_framing && buf[1] == 205 && buf[0] & 31 == 1;
+            let body_end = if has_padding && !pion_nack {
                 let pad = buf[full_length - 1] as usize;
                 if full_length < pad {
                     debug!("buf.len() is less than padding: {} < {}", full_length, pad);
@@ -136,34 +141,34 @@ impl Rtcp {
                 full_length
             };
 
-            match (&buf[..unpadded_length]).try_into() {
+            match (&buf[..body_end]).try_into() {
                 Ok(v) => {
                     if let Rtcp::ExtendedReport(xr) = &v {
-                        on_xr(xr.ssrc, &buf[8..unpadded_length]);
+                        on_xr(xr.ssrc, &buf[8..body_end]);
                     }
                     // Feedback FMT is not a report count. Keep all FCI entries
                     // in wire order even when they exceed one inline ReportList.
                     const NACK_END: usize = 12 + 31 * 4;
                     const FIR_END: usize = 12 + 31 * 8;
                     match v {
-                        Rtcp::Nack(first) if unpadded_length > NACK_END => {
+                        Rtcp::Nack(first) if body_end > NACK_END => {
                             let sender_ssrc = first.sender_ssrc;
                             let ssrc = first.ssrc;
                             feedback.push_back(Rtcp::Nack(first));
-                            for chunk in buf[NACK_END..unpadded_length].chunks(31 * 4) {
+                            for chunk in buf[NACK_END..body_end].chunks(31 * 4) {
                                 let reports = Nack::parse_entries(chunk);
                                 if !reports.is_empty() {
                                     feedback.push_back(Rtcp::Nack(Nack { sender_ssrc, ssrc, reports }));
                                 }
                             }
                         }
-                        Rtcp::Fir(first) if unpadded_length > FIR_END => {
+                        Rtcp::Fir(first) if body_end > FIR_END => {
                             let sender_ssrc = first.sender_ssrc;
                             let media_ssrc = first.media_ssrc;
                             // Strict DownTrack dispatch accepts the common target
                             // at most once per FIR, even across chunk boundaries.
                             let lists = std::iter::once(first.reports).chain(
-                                buf[FIR_END..unpadded_length].chunks(31 * 8).map(Fir::parse_entries),
+                                buf[FIR_END..body_end].chunks(31 * 8).map(Fir::parse_entries),
                             );
                             for reports in lists {
                                 if reports.is_empty() || (require_fir_media_ssrc
@@ -704,7 +709,7 @@ mod test {
             wire.extend_from_slice(&[seq, 0, 0, 0]);
         }
         let mut parsed = VecDeque::new();
-        Rtcp::read_packet_with_xr(&wire, &mut parsed, true, |_, _| {});
+        Rtcp::read_packet_with_xr(&wire, &mut parsed, true, false, |_, _| {});
         assert_eq!(RtcpFb::from_rtcp(parsed.drain(..), true).count(), 1);
         Rtcp::read_packet(&wire, &mut parsed);
         assert_eq!(RtcpFb::from_rtcp(parsed, false).count(), 32);

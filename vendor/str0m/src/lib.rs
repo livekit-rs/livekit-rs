@@ -1541,6 +1541,12 @@ impl Rtc {
         self.session.streams.start_subscriber_reports(now);
     }
 
+    /// Match Pion generic NACK parsing, which uses the full RTCP length
+    /// even when the padding bit is set. Disabled by default.
+    pub fn set_pion_nack_framing(&mut self, enabled: bool) {
+        self.session.pion_nack_framing = enabled;
+    }
+
     /// Require the FIR's common media SSRC to match a target in its FCI.
     ///
     /// Disabled by default. Enable this for applications that use LiveKit's

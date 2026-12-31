@@ -161,6 +161,7 @@ pub(crate) struct Session {
     pub(crate) receiver_report_rtt_enabled: bool,
     pub(crate) downtrack_dlrr: bool,
     pub(crate) require_fir_media_ssrc: bool,
+    pub(crate) pion_nack_framing: bool,
     pub(crate) receiver_report_loss: VecDeque<crate::ReceiverReportLoss>,
     pub(crate) receiver_report_rtt: VecDeque<crate::ReceiverReportRtt>,
     /// Reception report counters of senders the engine declared a repair flow for, collected
@@ -339,6 +340,7 @@ impl Session {
             receiver_report_rtt_enabled: false,
             downtrack_dlrr: false,
             require_fir_media_ssrc: false,
+            pion_nack_framing: false,
             receiver_report_loss: VecDeque::new(),
             receiver_report_rtt: VecDeque::new(),
             receiver_report_counters: VecDeque::new(),
@@ -2132,7 +2134,7 @@ impl Session {
             observer.report(now, &unprotected);
         }
         if self.downtrack_dlrr {
-            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, self.require_fir_media_ssrc, |ssrc, blocks| {
+            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, self.require_fir_media_ssrc, self.pion_nack_framing, |ssrc, blocks| {
                 let Some(last_rr_time) = first_rrtr_stamp(blocks) else { return };
                 if self.streams.stream_tx(&ssrc).is_none()
                     || self.feedback_tx.len() >= MAX_PENDING_RRTRS
@@ -2146,8 +2148,14 @@ impl Session {
                     })],
                 }));
             });
-        } else if self.require_fir_media_ssrc {
-            Rtcp::read_packet_with_xr(&unprotected, &mut self.feedback_rx, true, |_, _| {});
+        } else if self.require_fir_media_ssrc || self.pion_nack_framing {
+            Rtcp::read_packet_with_xr(
+                &unprotected,
+                &mut self.feedback_rx,
+                self.require_fir_media_ssrc,
+                self.pion_nack_framing,
+                |_, _| {},
+            );
         } else {
             Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
         }
@@ -7000,6 +7008,31 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(targets, [vec![103], vec![102]]);
+    }
+
+    #[test]
+    fn actual_srtcp_padded_nack_uses_pion_length_only_when_enabled() {
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let material = vec![0x42; profile.keying_material_len()];
+        let key = KeyingMaterial::new(&material);
+        let mut peer = SrtpContext::new(crypto, profile, &key, true);
+        let mut session = Session::new(&RtcConfig::default());
+        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+        session.remote_feedback_enabled = true;
+        session.require_fir_media_ssrc = true;
+        session.streams.declare_stream_tx(101.into(), None, MidRid("a".into(), None));
+
+        let wire = [
+            0xa1, 205, 0, 4, 0, 0, 0, 1, 0, 0, 0, 101, 0, 42, 0, 1, 0, 0, 0, 4,
+        ];
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&wire));
+        assert_eq!(session.node_traffic.nacks_received, 2);
+        session.pion_nack_framing = true;
+        session.handle_rtcp_receive(now, &peer.protect_rtcp(&wire));
+        // Pion reads both pairs: [42, 43] and [0, 3].
+        assert_eq!(session.node_traffic.nacks_received, 2 + 4);
     }
 
     #[test]
