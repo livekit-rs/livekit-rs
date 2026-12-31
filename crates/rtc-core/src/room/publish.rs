@@ -1426,6 +1426,12 @@ impl Room {
             // Go dirties the next participant snapshot even on a miss or
             // repeated mute. The publication's own version stays unchanged.
             p.mark_dirty();
+            // ExpectTrack already cached the head, and BindTrack may have
+            // installed a receiver waiting for DTLS or RTP. A queued sibling
+            // alone has no media state of its own.
+            let head_changed = p.pending.iter().map(|t| &t.info)
+                .chain(p.deferred_publications.iter().map(|d| &d.info))
+                .any(|info| &info.sid == track_sid && info.muted != muted);
             let mut pending = None;
             for (req, info) in p.pending_declarations_mut() {
                 if &info.sid == track_sid {
@@ -1439,7 +1445,7 @@ impl Room {
                 track.muted = muted;
                 (true, changed, track.clone())
             } else {
-                (false, false, pending?)
+                (false, head_changed, pending?)
             }
         };
         if let Some(watch) = self
@@ -1449,7 +1455,7 @@ impl Room {
             watch.muted(muted, now);
         }
         // Unmuting forces a dynacast refresh even when already unmuted.
-        if published && (changed || !muted) {
+        if changed || (published && !muted) {
             self.media(MediaCommand::SetPublisherMuted {
                 track_sid: track_sid.clone(),
                 muted,

@@ -1740,6 +1740,33 @@ fn resume_during_deferred_publication_preserves_the_track_until_first_rtp() {
 }
 
 #[test]
+fn unmute_before_dtls_reaches_the_already_bound_receiver() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport) = setup();
+    let track = room.participants[&alice.sid].pending[0].info.sid.clone();
+    room.set_track_muted(&alice.sid, &track, true, now).unwrap();
+    room.take_effects();
+    room.handle_media_event(
+        MediaEvent::RemoteMediaAdded(audio(&alice.sid, transport, SdpReceiver, vec![])),
+        now,
+    );
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::UpdatePublishedTrack { track: spec })
+            if spec.sid == track && spec.muted
+    )));
+    room.set_track_muted(&alice.sid, &track, false, now).unwrap();
+    assert!(matches!(
+        room.take_effects().as_slice(),
+        [Effect::Media(MediaCommand::SetPublisherMuted { track_sid, muted: false })]
+            if track_sid == &track
+    ));
+    assert_eq!(room.published_track_count(), 0);
+    connected(&mut room, &alice.sid, transport, now);
+    assert!(!room.participants[&alice.sid].published(&track).unwrap().muted);
+}
+
+#[test]
 fn sdp_receiver_retains_admin_mute_and_audio_updates_before_dtls() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     use crate::model::AudioFeature;
