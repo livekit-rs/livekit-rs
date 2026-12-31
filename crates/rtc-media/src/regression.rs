@@ -469,7 +469,15 @@ fn check_mute_packets(
             let writer = client.writer(tx_mid).unwrap();
             let pt = writer.payload_params().find(|p| output != 108 || *p.pt() == 108).unwrap().pt();
             let payload = if output == 108 {
-                vec![0x65, 0x88, 0x84, 0x0a, 0xf2, 17]
+                // Publish SPS, PPS and IDR so the receiver can lock onto this layer.
+                let stap = crate::blank::H264_STAP_A;
+                let mut frame = Vec::new();
+                for unit in [&stap[3..27], &stap[29..35], &stap[37..]] {
+                    frame.extend_from_slice(&[0, 0, 0, 1]);
+                    frame.extend_from_slice(unit);
+                    frame.push(17);
+                }
+                frame
             } else if video {
                 let mut frame = crate::blank::VP8.to_vec();
                 frame.push(17);
@@ -554,7 +562,7 @@ fn check_mute_packets(
                             );
                             last_audio = Some(header.timestamp);
                             resumed |= reenabled;
-                            sent += 1;
+                            sent += usize::from(!video || header.marker);
                         }
                     }
                 }
@@ -13835,7 +13843,8 @@ fn run_quality_and_padding(
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Event, Input, Output};
     let codec_name = &crate::codecs::dynacast_codec_name(crate::codecs::mime_of(codec));
-    let rid_frame = |layer: usize, delta: bool| {
+    let h26x = matches!(codec, str0m::format::Codec::H264 | str0m::format::Codec::H265);
+    let rid_frame = |layer: usize, delta: bool, tick: u64| {
         use str0m::format::Codec;
         let mut frame = vec![0x55; 64];
         match codec {
@@ -13857,6 +13866,11 @@ fn run_quality_and_padding(
             Codec::H264 => frame[0] = if delta { 0x41 } else { 0x65 },
             Codec::H265 => frame[..3].copy_from_slice(&[if delta { 2 } else { 38 }, 1, 0x80]),
             _ => unreachable!(),
+        }
+        // Start with bare IDRs. Then alternate standalone SPS and IDR so
+        // the receiver must acquire on a parameter set after each switch.
+        if h26x && !delta && tick >= 600 && tick.is_multiple_of(60) {
+            frame[0] = if codec == Codec::H264 { 0x67 } else { 0x42 };
         }
         frame[63] = layer as u8;
         frame
@@ -14086,6 +14100,9 @@ fn run_quality_and_padding(
         let now = negotiated + Duration::from_millis(tick);
         publisher.handle_input(Input::Timeout(now)).unwrap();
         subscriber.handle_input(Input::Timeout(now)).unwrap();
+        if h26x && tick == 599 {
+            assert_eq!(engine.downs.get(di).unwrap().current, -1, "bare IDR acquired a layer");
+        }
         if let Some(quality) = match tick {
             2000 => Some(VideoQuality::from_i32(77)),
             3000 => Some(VideoQuality::Low),
@@ -14339,12 +14356,17 @@ fn run_quality_and_padding(
                     continue;
                 }
                 let writer = publisher.writer(tx_mid).unwrap().rid((*rid).into());
+                let writer = if h26x {
+                    writer.user_extension_value(str0m::media::H26xForwarding)
+                } else {
+                    writer
+                };
                 let pt = writer
                     .payload_params()
                     .find(|p| p.spec().codec == codec)
                     .unwrap()
                     .pt();
-                let mut frame = rid_frame(index, index == 2 && (4000..4350).contains(&tick));
+                let mut frame = rid_frame(index, index == 2 && (4000..4350).contains(&tick), tick);
                 if codec == str0m::format::Codec::H265
                     && index == 2
                     && (1500..=1560).contains(&tick)
@@ -14794,7 +14816,7 @@ fn run_quality_and_padding(
                                 if codec == str0m::format::Codec::Vp8 {
                                     vec![0x10, 0, 0, 0x9d, 1, 0x2a]
                                 } else {
-                                    rid_frame(0, false)
+                                    rid_frame(0, false, tick)
                                 },
                             )
                             .marker(true),
@@ -14811,12 +14833,17 @@ fn run_quality_and_padding(
                 if tick.is_multiple_of(30) && !(7000..8300).contains(&tick) {
                     for (index, rid) in ["q", "h", "f"].iter().enumerate() {
                         let writer = publisher.writer(tx_mid).unwrap().rid((*rid).into());
+                        let writer = if h26x {
+                            writer.user_extension_value(str0m::media::H26xForwarding)
+                        } else {
+                            writer
+                        };
                         let pt = writer
                             .payload_params()
                             .find(|p| p.spec().codec == codec)
                             .unwrap()
                             .pt();
-                        let frame = rid_frame(index, false);
+                        let frame = rid_frame(index, false, tick);
                         writer
                             .write(
                                 pt,

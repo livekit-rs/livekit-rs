@@ -1232,24 +1232,18 @@ impl MediaEngine {
                 // the depacketizer must not renew stale speech.
                 up.on_audio_level(data.ext_vals.audio_level, data.time, data.network_time);
             }
-            let keyframe = is_video
-                && av1
-                    .as_ref()
-                    .map_or_else(|| data.is_keyframe(), |picture| picture.keyframe);
-            // Only a forwarded parameter set ends Go DownTrack's H.26x
-            // retransmission throttle.
-            let recovery_key = if h26x {
+            // Go's Simulcast.Select and DownTrack both consume ExtPacket.IsKeyFrame.
+            // For H.26x the parameter sets acquire the layer. A bare IDR/IRAP
+            // may follow on a locked layer, but cannot switch the decoder.
+            let keyframe = is_video && if h26x {
                 h26x_recovery_key(&data.ext_vals)
             } else {
-                keyframe
+                av1.as_ref().map_or_else(|| data.is_keyframe(), |picture| picture.keyframe)
             };
-            // A standalone parameter set must acquire the layer before the
-            // following IDR. Otherwise a new subscriber misses its decoder config.
-            let switch_point = keyframe || recovery_key;
             // H.26x packet events already checked for parameter sets. An
             // assembled IDR alone must not cancel pending seed requests.
             if is_video && !(h26x && packet_cost_owned) {
-                up.observe_seed_frame(data.rid, recovery_key, now);
+                up.observe_seed_frame(data.rid, keyframe, now);
             }
             if up.muted || up.subscribers.is_empty() {
                 limits.apply(self, ui, now, false);
@@ -1343,7 +1337,7 @@ impl MediaEngine {
                     vp9_output = Some((mask, complete));
                     verdict
                 } else if !is_video || configured_layers[spatial.clamp(0, 2) as usize] {
-                    let clock = if switch_point
+                    let clock = if keyframe
                         && data.rid.is_some()
                         && (h26x || matches!(data.codec_extra, str0m::format::CodecExtra::Vp8(_)))
                     {
@@ -1371,7 +1365,7 @@ impl MediaEngine {
                                     now,
                                 )
                             } else {
-                                d.on_frame(spatial, switch_point, now)
+                                d.on_frame(spatial, keyframe, now)
                             };
                             if let Some(offset) = offset
                                 && matches!(decision, Forward::Send { .. })
@@ -1599,7 +1593,7 @@ impl MediaEngine {
                 if h26x {
                     w = w.user_extension_value(str0m::media::H26xForwarding);
                 }
-                if recovery_key {
+                if keyframe {
                     w = w.user_extension_value(str0m::FecKeyFrame);
                 }
                 if d.spec.strip_packet_trailer {
@@ -1760,7 +1754,7 @@ impl MediaEngine {
                     if let Some(reference) = reference {
                         d.observe_reference_layer(reference);
                     }
-                    if recovery_key
+                    if keyframe
                         && let Some(stream) = t.rtc.direct_api().stream_tx_by_mid(mid, None)
                         && stream.nack_throttled()
                     {
