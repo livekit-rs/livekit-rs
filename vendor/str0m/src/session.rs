@@ -6173,6 +6173,36 @@ mod tests {
     }
 
     #[test]
+    fn probe_cannot_absorb_a_publisher_keyframe_request() {
+        let now = Instant::now();
+        let mut rtc = crate::Rtc::new(now);
+        let mid = Mid::from("v");
+        rtc.session.add_media(Media::from_direct_api(
+            mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty(),
+        ));
+        rtc.session.bind_receive_source(0.into(), None, MidRid(mid, None), false);
+        assert!(matches!(
+            crate::media::Writer::new(&mut rtc.session, mid)
+                .request_keyframe(None, KeyframeRequestKind::Pli),
+            Err(crate::RtcError::NoReceiverSource(None))
+        ));
+
+        rtc.session.bind_receive_source(101.into(), None, MidRid(mid, None), false);
+        for sources in [&[][..], &[0, 101]] {
+            rtc.direct_api().set_depayload_sources(mid, sources);
+            assert_eq!(*rtc.direct_api().stream_rx_by_mid(mid, None).unwrap().ssrc(), 101);
+            crate::media::Writer::new(&mut rtc.session, mid)
+                .request_keyframe(None, KeyframeRequestKind::Pli).unwrap();
+            rtc.session.handle_timeout(now).unwrap();
+            let targets: Vec<_> = rtc.session.feedback_tx.drain(..).filter_map(|fb| match fb {
+                Rtcp::Pli(pli) => Some(*pli.ssrc),
+                _ => None,
+            }).collect();
+            assert_eq!(targets, [101]);
+        }
+    }
+
+    #[test]
     fn negotiated_primary_order_drives_registration_and_keyframe_target() {
         let now = Instant::now();
         let mut rtc = crate::Rtc::new(now);
