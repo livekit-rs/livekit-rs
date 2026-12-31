@@ -97,6 +97,22 @@ const MAX_RECEIVER_REPORT_COUNTERS: usize = 300;
 /// Maximum number of DLRR items to include in a single ExtendedReport.
 const MAX_DLRR_PER_REPORT: usize = 50;
 
+#[derive(Default)]
+struct CaptureReceivers {
+    audio: bool,
+    video: bool,
+}
+
+impl CaptureReceivers {
+    fn filter(&self, header: &mut RtpHeader, audio: bool) {
+        let negotiated = if audio { self.audio } else { self.video };
+        if !negotiated {
+            header.ext_vals.abs_capture_time = None;
+            header.ext_vals.abs_capture_ntp = None;
+        }
+    }
+}
+
 pub(crate) struct Session {
     id: SessionId,
 
@@ -134,6 +150,7 @@ pub(crate) struct Session {
     // Lazy init when we see the PT.
     probe_payload_params: Option<PayloadParams>,
     probe_codec_twcc: Option<bool>,
+    capture_receivers: Option<CaptureReceivers>,
 
     pub(crate) receiver_report_rtt_enabled: bool,
     pub(crate) downtrack_dlrr: bool,
@@ -307,6 +324,7 @@ impl Session {
             answer_in_offer_order: config.answer_in_offer_order,
             probe_payload_params: None,
             probe_codec_twcc: None,
+            capture_receivers: None,
 
             receiver_report_rtt_enabled: false,
             downtrack_dlrr: false,
@@ -1203,6 +1221,10 @@ impl Session {
             return false;
         }
 
+        if let Some(capture) = &self.capture_receivers {
+            capture.filter(&mut header, params.spec().codec.is_audio());
+        }
+
         // BufferBase feeds accepted FEC recoveries through the same source
         // accounting as RTX. A later original is a duplicate, but recovery
         // itself does not count as a new wire arrival.
@@ -1623,6 +1645,12 @@ impl Session {
         let admitted_flow = media_admission.flow();
         if let Some(raw_packets) = &mut self.raw_packets {
             raw_packets.push_back(Box::new(RawPacket::RtpRx(header.clone(), data.to_vec())));
+        }
+
+        // Retain the raw wire observation above. Only negotiated capture
+        // metadata can reach the media, RTX and RED forwarding paths.
+        if let Some(capture) = &self.capture_receivers {
+            capture.filter(&mut header, packet_params.spec().codec.is_audio());
         }
 
         // Record authenticated wire RTP before logical media de-duplication.
@@ -3059,7 +3087,20 @@ impl Session {
         }
     }
 
-    pub(crate) fn remember_probe_codec(&mut self) {
+    pub(crate) fn remember_receiver_parameters(&mut self) {
+        // Pion retains receiver extensions by kind across offers. Direct API
+        // sessions without SDP continue to use their configured RTP map.
+        let capture = self.capture_receivers.get_or_insert_with(Default::default);
+        for media in &self.medias {
+            if !media.disabled() && media.remote_extmap().id_of(Extension::AbsoluteCaptureTime).is_some() {
+                if media.kind().is_audio() {
+                    capture.audio = true;
+                } else {
+                    capture.video = true;
+                }
+            }
+        }
+
         // Pion creates the implicit SSRC 0 receiver without a transceiver.
         // Its StreamInfo uses the first negotiated video codec, independent
         // of the probe payload type and later additions to the codec list.
@@ -4053,6 +4094,55 @@ mod tests {
         assert_eq!(report.base_seq, 110_001_u32 as u16);
         assert_eq!(report.status_count, 2);
         assert_eq!(*next, 110_003);
+    }
+
+    #[test]
+    fn receiver_capture_time_rejects_unnegotiated_and_cross_kind_stamps() {
+        use crate::{Rtc, change::SdpOffer, media::MediaKind};
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AES128_CM_SHA1_80;
+        let key = KeyingMaterial::new(&vec![0x61; profile.keying_material_len()]);
+        for keep in 0..=3 {
+            let peer = || Rtc::builder().set_rtp_mode(true)
+                .set_extension(7, Extension::AbsoluteCaptureTime).build(now);
+            let mut client = peer();
+            let mut server = peer();
+            let mut change = client.sdp_api();
+            for kind in [MediaKind::Audio, MediaKind::Audio, MediaKind::Video] {
+                change.add_media(kind, Direction::SendOnly, None, None, None);
+            }
+            let (offer, _) = change.apply().unwrap();
+            let mut section = 0;
+            let text: String = offer.to_sdp_string().split_inclusive('\n').filter(|line| {
+                if line.starts_with("m=") {
+                    section += 1;
+                }
+                section == keep || !line.contains("abs-capture-time")
+            }).collect();
+            server.sdp_api().accept_offer(SdpOffer::from_sdp_string(&text).unwrap()).unwrap();
+            let session = &mut server.session;
+            let mut tx = SrtpContext::new(crypto, profile, &key, true);
+            session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
+            for index in 0..3 {
+                let media = &session.medias[index];
+                let enabled = if media.kind().is_audio() { matches!(keep, 1 | 2) } else { keep == 3 };
+                let ssrc = *session.streams.streams_rx_by_mid(media.mid()).next().unwrap().ssrc();
+                let mut bytes = vec![0x90, *media.remote_pts()[0], 0, 1, 0, 0, 0, 1];
+                bytes.extend_from_slice(&ssrc.to_be_bytes());
+                bytes.extend_from_slice(&[0xbe, 0xde, 0, 3, 0x77]);
+                let ntp = (3_908_988_800u64 << 32) | 3;
+                bytes.extend_from_slice(&ntp.to_be_bytes());
+                bytes.extend_from_slice(&[0, 0, 0, 0x10, 0, 1]);
+                let header = RtpHeader::parse(&bytes, &session.exts).unwrap();
+                let wire = tx.protect_rtp(&bytes, &header, 1);
+                session.handle_rtp_receive(now, &wire);
+                let values = session.pending_packet.take().unwrap().header.ext_vals;
+                assert_eq!(values.abs_capture_ntp, enabled.then_some(ntp), "keep={keep} index={index}");
+                assert_eq!(values.abs_capture_time.is_some(), enabled);
+            }
+        }
     }
 
     #[test]

@@ -1016,7 +1016,7 @@ fn apply_offer(session: &mut Session, offer: &SdpOffer) -> Result<(), RtcError> 
 
     add_new_lines(session, &new_lines, true, bundle_mids).map_err(RtcError::RemoteSdp)?;
 
-    session.remember_probe_codec();
+    session.remember_receiver_parameters();
     ensure_stream_tx(session);
 
     Ok(())
@@ -1042,7 +1042,7 @@ fn apply_answer(
     // Add all pending changes (since we pre-allocated SSRC communicated in the Offer).
     add_pending_changes(session, pending);
 
-    session.remember_probe_codec();
+    session.remember_receiver_parameters();
     ensure_stream_tx(session);
 
     Ok(())
