@@ -460,7 +460,7 @@ fn plan_with_unmanaged_policy(
 ) -> AllocationPlan {
     plan_with_current_layers(
         capacity, &mut tracks.to_vec(), audio_count, allow_pause,
-        disable_estimation_unmanaged_tracks, |_| INVALID_SPATIAL,
+        disable_estimation_unmanaged_tracks, |_| INVALID_SPATIAL, |i| tracks[i].cap(),
     )
 }
 
@@ -473,6 +473,7 @@ pub(crate) fn plan_with_current_layers(
     allow_pause: bool,
     disable_estimation_unmanaged_tracks: bool,
     current: impl Fn(usize) -> i32,
+    subscribed: impl Fn(usize) -> LayerGrant,
 ) -> AllocationPlan {
     // `getAvailableChannelCapacity` (streamallocator.go:1257-1277) hands the
     // allocator the committed capacity itself, and `getExpectedBandwidthUsage`
@@ -488,6 +489,7 @@ pub(crate) fn plan_with_current_layers(
         allow_pause,
         disable_estimation_unmanaged_tracks,
         current,
+        subscribed,
     );
     plan_for_grants(video_budget, tracks, audio_count, &grants)
 }
@@ -1019,7 +1021,10 @@ pub(crate) fn allocate(
     tracks: &[AllocTrack],
     allow_pause: bool,
 ) -> Vec<LayerGrant> {
-    allocate_with_unmanaged_policy(capacity, &mut tracks.to_vec(), allow_pause, false, |_| INVALID_SPATIAL)
+    allocate_with_unmanaged_policy(
+        capacity, &mut tracks.to_vec(), allow_pause, false, |_| INVALID_SPATIAL,
+        |i| tracks[i].cap(),
+    )
 }
 
 /// `StreamAllocator.allocateAllTracks` (streamallocator.go:1204-1226): the
@@ -1032,6 +1037,7 @@ fn allocate_with_unmanaged_policy(
     allow_pause: bool,
     disable_estimation_unmanaged_tracks: bool,
     current: impl Fn(usize) -> i32,
+    subscribed: impl Fn(usize) -> LayerGrant,
 ) -> Vec<LayerGrant> {
     // The desired layer charges what Go charges for it: `getOptimalBandwidthNeeded`
     // (forwarder.go:2524-2545) walks the ladder down from the subscribed layer, so a
@@ -1085,14 +1091,11 @@ fn allocate_with_unmanaged_policy(
     let mut managed: Vec<usize> = (0..tracks.len())
         .filter(|&i| !tracks[i].exempt && tracks[i].cap().valid())
         .collect();
-    // `TrackSorter` (streamallocator/track.go:217-230): priority, then the subscribed
-    // spatial, then the subscribed temporal.
-    managed.sort_by(|&a, &b| {
-        tracks[b]
-            .priority
-            .cmp(&tracks[a].priority)
-            .then(tracks[b].max_spatial.cmp(&tracks[a].max_spatial))
-            .then(tracks[b].max_temporal.cmp(&tracks[a].max_temporal))
+    // Go TrackSorter compares the subscription before codec and source
+    // limits are applied to the cells eligible for forwarding.
+    managed.sort_by_key(|&i| {
+        let layer = subscribed(i);
+        std::cmp::Reverse((tracks[i].priority, layer.spatial, layer.temporal))
     });
 
     let mut granted: Vec<Option<LayerGrant>> = vec![None; tracks.len()];
@@ -1273,7 +1276,7 @@ mod tests {
             Some(200_000), &mut tracks, 0, true, false, |index| {
                 assert_eq!(index, 0);
                 0
-            },
+            }, |_| LayerGrant { spatial: 0, temporal: 3 },
         );
         assert_eq!(plan.grant(0), LayerGrant { spatial: 0, temporal: 1 });
         assert_eq!(plan.caps[1], 0);

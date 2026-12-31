@@ -3457,6 +3457,12 @@ impl MediaEngine {
                 t.spec.allow_pause,
                 disable_unmanaged_estimation,
                 |index| downs.get(video[index]).map_or(INVALID_SPATIAL, |d| d.current),
+                |index| downs.get(video[index]).map_or(allocator::LayerGrant::PAUSED, |d| {
+                    allocator::LayerGrant {
+                        spatial: d.max_spatial,
+                        temporal: i32::from(d.subscriber_temporal_limit),
+                    }
+                }),
             )
         };
         if !retain_grants

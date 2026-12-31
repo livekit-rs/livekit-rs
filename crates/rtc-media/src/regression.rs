@@ -5766,6 +5766,33 @@ fn cooperative_resume_and_downgrade_follow_the_same_order_as_separate_events() {
 }
 
 #[test]
+fn mixed_codec_allocation_orders_by_subscription_before_clamping_h264() {
+    let now = Instant::now();
+    let (mut e, tid, vp8, mut peer, _) = peer_stats_connected_fixture(now);
+    let h264 = add_managed_track(&mut e, &mut peer, tid, now, "TR_h264".into(), 400_000);
+    let at = now + Duration::from_secs(1);
+    for di in [vp8, h264] {
+        let d = e.downs.get_mut(di).unwrap();
+        d.max_spatial = 0;
+        d.subscriber_temporal_limit = if di == vp8 { 1 } else { 3 };
+        let up = e.ups.get_mut(d.up).unwrap();
+        up.mime = if di == vp8 { "video/VP8" } else { "video/H264" }.into();
+        up.configure_bitrate_reports(Default::default());
+        up.record_bitrate_bytes(0, 0, 50_000, now);
+        up.advance_bitrate_reports(at);
+    }
+    let t = e.transports.get_mut(&tid).unwrap();
+    t.spec.allow_pause = true;
+    t.allocator_deficient = true;
+    t.committed_channel_capacity_bps = 600_000;
+    e.allocate_transport(tid, at);
+    // Only one 400 kbps base layer fits. The H264 subscriber requested T3,
+    // even though the actual forwarder target must stay at T0.
+    assert_eq!(e.downs.get(h264).unwrap().last_grant.temporal, 0);
+    assert!(e.downs.get(vp8).unwrap().bw_paused);
+}
+
+#[test]
 fn cooperative_resume_respects_notification_order_across_slab_slots() {
     for batch in [false, true] {
         let now = Instant::now();
