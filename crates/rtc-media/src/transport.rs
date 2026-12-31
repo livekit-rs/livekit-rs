@@ -70,7 +70,10 @@ pub(crate) struct ChannelEntry {
 pub(crate) struct RemoteInfo {
     pub opus_fec: crate::sdp_munge::OpusFec,
     pub msid_track_id: String,
+    /// Individual negotiated encodings accepted by the RTP receiver.
     pub rids: Vec<String>,
+    /// Spatial slots used in TrackInfo and subscriber layer selection.
+    pub layer_rids: Vec<String>,
     /// Negotiated codec preference shared by the answer and published track.
     pub preferred_mime: Option<&'static str>,
     /// Current non-RID receiver's declared primary sources. Native receive

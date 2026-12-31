@@ -128,6 +128,21 @@ pub(crate) fn section_msid(section: &str) -> Option<(String, String)> {
     })
 }
 
+/// LiveKit GetSimulcastRids counts semicolon slots. Comma alternatives
+/// share a slot, and an empty slot still affects the next spatial index.
+pub(crate) fn simulcast_layer_rids(section: &str) -> Vec<String> {
+    let Some(list) = attr(section, "simulcast").and_then(|v| v.strip_prefix("send ")) else {
+        return Vec::new();
+    };
+    if list.contains(' ') {
+        return Vec::new();
+    }
+    list.split(';')
+        .take(3)
+        .map(|slot| slot.strip_prefix('~').unwrap_or(slot).to_owned())
+        .collect()
+}
+
 /// Rids of the `send` direction of `a=simulcast` (offer order, `~` stripped, every
 /// alternative of a group kept in order).
 pub(crate) fn simulcast_send_rids(section: &str) -> Vec<String> {
@@ -905,6 +920,16 @@ a=ssrc-group:FID 1234 5678\r\n";
         assert!(!m.contains("msid"));
         assert!(!m.contains("a=ssrc"));
         assert!(m.contains("a=rtpmap:96 VP8/90000\r\n"));
+    }
+
+    #[test]
+    fn simulcast_spatial_slots_are_distinct_from_transport_rids() {
+        let s = "a=simulcast:send q,alt;~h;f\r\n";
+        assert_eq!(simulcast_layer_rids(s), ["q,alt", "h", "f"]);
+        assert_eq!(simulcast_send_rids(s), ["q", "alt", "h", "f"]);
+        assert_eq!(simulcast_layer_rids("a=simulcast:send h;;f"), ["h", "", "f"]);
+        assert!(simulcast_layer_rids("a=simulcast:recv a;b send c").is_empty());
+        assert!(simulcast_layer_rids("a=simulcast:send  q;h").is_empty());
     }
 
     #[test]

@@ -715,6 +715,44 @@ fn check_mute_packets(
 }
 
 #[test]
+fn simulcast_alternatives_share_one_publication_slot() {
+    use str0m::media::{Simulcast, SimulcastLayer};
+    let now = Instant::now();
+    let mut engine = engine(now);
+    engine.cfg.enabled_codecs.push(CodecSpec {
+        mime: "video/vp8".into(),
+        fmtp_line: String::new(),
+    });
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    let mut peer = client(now);
+    let events = offer_with_sdp(
+        &mut engine,
+        &mut peer,
+        tid,
+        now,
+        |api| {
+            api.add_media(
+                MediaKind::Video,
+                Direction::SendOnly,
+                None,
+                Some("sim".into()),
+                Some(Simulcast {
+                    send: ["q", "alt", "f"].map(SimulcastLayer::new).to_vec(),
+                    recv: vec![],
+                }),
+            );
+        },
+        |sdp| sdp.replace("send q;alt;f", "send q,alt;f"),
+    );
+    let mid = published_mid(&events);
+    let info = &engine.transports[&tid].remote_info[&mid];
+    assert_eq!(info.rids, ["q", "alt", "f"]);
+    assert!(events.iter().any(|event| matches!(
+        event, MediaEvent::RemoteMediaAdded(media) if media.rids == ["q,alt", "f"]
+    )));
+}
+
+#[test]
 fn publication_reoffer_retires_removed_simulcast_rid() {
     check_rid_reoffer(&[("q", 101)], false);
 }
@@ -828,7 +866,12 @@ fn check_rid_reoffer(initial: &[(&str, u32)], single: bool) {
     if bound {
         let up = engine.ups.get(engine.up_by_mid[&(tid, mid)]).unwrap();
         let current = &engine.transports[&tid].remote_info[&mid].rids;
-        assert_eq!(&up.sdp_rids, current);
+        if !single && matches!(initial.first(), Some(("f", _))) {
+            assert_eq!(current, &["h", "f"]);
+            assert_eq!(up.sdp_rids, ["h,f"]);
+        } else {
+            assert_eq!(&up.sdp_rids, current);
+        }
         assert!(up.layers.iter().all(|layer| layer.rid != "q"));
         assert!(!up.started, "a re-offer is not a media frame");
         use str0m::format::{Codec, CodecExtra, Vp8CodecExtra};

@@ -815,6 +815,7 @@ impl MediaEngine {
                         primary_ssrcs: s.primary_ssrcs.clone(),
                         msid_track_id,
                         preferred_mime,
+                        layer_rids: sdp_munge::simulcast_layer_rids(s.raw),
                         rids: if s.rids.is_empty() {
                             rids_of(m.rids_rx())
                         } else {
@@ -831,7 +832,7 @@ impl MediaEngine {
                     let announce = t.remote_mids.insert(s.mid) || replaces_cancelled;
                     let refresh = !announce && !self.up_by_mid.contains_key(&(tid, s.mid))
                         && t.remote_info.get(&s.mid).is_some_and(|old| {
-                            old.primary_ssrcs != info.primary_ssrcs || old.rids != info.rids
+                            old.primary_ssrcs != info.primary_ssrcs || old.layer_rids != info.layer_rids
                                 || old.msid_track_id != info.msid_track_id
                                 || old.preferred_mime != info.preferred_mime
                         });
@@ -863,7 +864,7 @@ impl MediaEngine {
                             mid: s.mid_str.clone(),
                             kind: codecs::track_kind(kind),
                             msid_track_id: info.msid_track_id.clone(),
-                            rids: info.rids.clone(),
+                            rids: info.layer_rids.clone(),
                             mime_type,
                         };
                         added.push(if refresh {
@@ -890,13 +891,13 @@ impl MediaEngine {
                         t.publication_rtp.remove(&s.mid);
                     }
                     let rid_change = kind == MediaKind::Video
-                        && previous.is_some_and(|old| old.rids != info.rids);
+                        && previous.is_some_and(|old| old.layer_rids != info.layer_rids);
                     if (replaced || rid_change)
                         && previous.is_some_and(|old| old.msid_track_id == info.msid_track_id)
                         && let Some(&ui) = self.up_by_mid.get(&(tid, s.mid))
                         && let Some(up) = self.ups.get_mut(ui).filter(|up| !up.stopped_reported)
                     {
-                        up.renegotiate_receiver(info.rids.clone(), replaced, now);
+                        up.renegotiate_receiver(info.layer_rids.clone(), replaced, now);
                         remapped.push((ui, replaced, info.opus_fec));
                         if rid_change {
                             self.events.push(MediaEvent::PublisherRidsChanged {
@@ -904,7 +905,7 @@ impl MediaEngine {
                                 transport: tid,
                                 track_sid: up.sid.clone(),
                                 mid: s.mid.to_string(),
-                                rids: info.rids.clone(),
+                                rids: info.layer_rids.clone(),
                             });
                         }
                     }
@@ -2260,6 +2261,7 @@ impl MediaEngine {
             preferred_mime: None,
             primary_ssrcs: None,
             msid_track_id: m.track_id().to_string(),
+            layer_rids: rids_of(m.rids_rx()),
             rids: rids_of(m.rids_rx()),
         };
         let ev = RemoteMedia {
@@ -2271,7 +2273,7 @@ impl MediaEngine {
             mid: mid.to_string(),
             kind: codecs::track_kind(m.kind()),
             msid_track_id: info.msid_track_id.clone(),
-            rids: info.rids.clone(),
+            rids: info.layer_rids.clone(),
             mime_type: mime_of_media(&t.rtc, m).to_string(),
         };
         t.remote_mids.insert(mid);
@@ -2383,7 +2385,7 @@ impl MediaEngine {
         let rids = t
             .remote_info
             .get(&mid)
-            .map(|i| i.rids.clone())
+            .map(|i| i.layer_rids.clone())
             .unwrap_or_default();
         let participant = t.spec.participant.clone();
         let spec = match t.expected.iter().position(|e| e.sid == track_sid) {
