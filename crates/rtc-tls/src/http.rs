@@ -146,25 +146,63 @@ pub enum HttpsError {
     Transport(String),
 }
 
-/// Go sends an already escaped initial request target verbatim, including
-/// dot segments. Reuse it only when the parsed authority is identical,
-/// without userinfo. Leave redirects and paths needing escaping to Url.
-fn initial_target<'a>(raw: &'a str, parsed: &url::Url) -> Option<&'a str> {
+/// net/url preserves valid RawPath bytes, including dot segments. If
+/// RawPath needs escaping it instead escapes the decoded path as a whole.
+fn escaped_path(path: &str) -> Option<Cow<'_, str>> {
+    use std::fmt::Write;
+    if path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@%[]".contains(&b))
+    {
+        return Some(Cow::Borrowed(path));
+    }
+    let mut output = String::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(mut b) = bytes.next() {
+        if b == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            b = (hi * 16 + lo) as u8;
+        }
+        if b.is_ascii_alphanumeric() || b"/-._~$&+,;=:@".contains(&b) {
+            output.push(char::from(b));
+        } else {
+            write!(output, "%{b:02X}").ok()?;
+        }
+    }
+    Some(Cow::Owned(output))
+}
+
+/// Use only the validated destination authority. Host case, scheme case
+/// and an explicit default port must not change the path or RawQuery.
+fn initial_target<'a>(raw: &'a str, parsed: &url::Url) -> Option<Cow<'a, str>> {
     let raw = raw.split('#').next()?;
     let authority = &parsed[..url::Position::BeforePath];
-    let target = raw.strip_prefix(authority)?;
-    let path = target.split('?').next()?;
-    if !raw.is_ascii()
-        || authority.contains('@')
-        || !path.starts_with('/')
-        || !path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@%[]".contains(&b))
-        || raw.parse::<Uri>().is_err()
-    {
+    let (_, rest) = raw.split_once("://")?;
+    let (host_path, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(p, q)| (p, Some(q)));
+    let (host, path) = host_path.split_at(host_path.find('/').unwrap_or(host_path.len()));
+    if host.is_empty() || host.contains(['@', '\\']) || authority.contains('@') {
         return None;
     }
-    Some(raw)
+    let path = escaped_path(if path.is_empty() { "/" } else { path })?;
+    if raw
+        .strip_prefix(authority)
+        .is_some_and(|tail| tail.starts_with('/'))
+        && matches!(path, Cow::Borrowed(_))
+        && raw.is_ascii()
+        && raw.parse::<Uri>().is_ok()
+    {
+        return Some(Cow::Borrowed(raw));
+    }
+    let mut target = format!("{authority}{path}");
+    if let Some(query) = query {
+        target.push('?');
+        target.push_str(query);
+    }
+    target.parse::<Uri>().ok()?;
+    Some(Cow::Owned(target))
 }
 
 /// Go resolves relative Location paths before unescaping them. Protect
@@ -189,7 +227,10 @@ fn redirect_target(previous: &str, location: &str, next: &url::Url) -> Option<St
         target.push('?');
         target.push_str(query);
     }
-    initial_target(&target, next)?;
+    target.parse::<Uri>().ok()?;
+    if next[..url::Position::BeforePath].contains('@') {
+        return None;
+    }
     Some(target)
 }
 
@@ -685,7 +726,7 @@ impl HttpsClient {
                 "initial endpoint must use http or https".into(),
             ));
         }
-        let mut target = initial_target(raw, &url).map(Cow::Borrowed);
+        let mut target = initial_target(raw, &url);
         // Boxed so the two arms below await the same future: with no total there is no timer to
         // wrap it in, and `async` blocks cannot be named at this position.
         let exchange = Box::pin(async {
@@ -1123,19 +1164,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn webhook_initial_target_preserves_go_request_uri_after_authority_normalization() {
+        for (suffix, expected) in [
+            ("/hook/%2e%2e/call?sig='x'", "/hook/%2e%2e/call?sig='x'"),
+            (
+                "/录制/../事件?sig='a+b'",
+                "/%E5%BD%95%E5%88%B6/../%E4%BA%8B%E4%BB%B6?sig='a+b'",
+            ),
+            (
+                "/录制/a%2Fb!%3F?tag='ok'",
+                "/%E5%BD%95%E5%88%B6/a/b%21%3F?tag='ok'",
+            ),
+            ("?tag='x'", "/?tag='x'"),
+        ] {
+            let raw = format!("https://EXAMPLE.org:443{suffix}#local");
+            let parsed = url::Url::parse(&raw).unwrap();
+            assert_eq!(
+                initial_target(&raw, &parsed).unwrap(),
+                format!("https://example.org{expected}")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn webhook_redirect_retains_body_headers_only_while_replaying_post() {
         let client = HttpsClient::new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
-            "http://{}/bucket/%2e%2e/events?sig=a%2fb#local",
+            "HTTP://{}/bucket/%2e%2e/events?sig='a%2fb'#local",
             listener.local_addr().unwrap()
         );
         let server = tokio::spawn(async move {
             let mut previous = None;
             let host = listener.local_addr().unwrap();
             for (method, path, status) in [
-                ("POST", "/bucket/%2e%2e/events?sig=a%2fb", 307),
+                ("POST", "/bucket/%2e%2e/events?sig='a%2fb'", 307),
                 ("POST", "/%e5%bd%95%e5%88%b6", 307),
                 ("POST", "/record/%ff.mp4?x=1", 303),
                 ("GET", "/%e5%bd%95%e5%88%b6", 200),
