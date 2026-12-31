@@ -828,7 +828,14 @@ impl MediaEngine {
                             && t.released_track_cids.contains(&old.msid_track_id)
                             && !self.up_by_mid.contains_key(&(tid, s.mid))
                     });
-                    let added_mime = (t.remote_mids.insert(s.mid) || replaces_cancelled)
+                    let announce = t.remote_mids.insert(s.mid) || replaces_cancelled;
+                    let refresh = !announce && !self.up_by_mid.contains_key(&(tid, s.mid))
+                        && t.remote_info.get(&s.mid).is_some_and(|old| {
+                            old.primary_ssrcs != info.primary_ssrcs || old.rids != info.rids
+                                || old.msid_track_id != info.msid_track_id
+                                || old.preferred_mime != info.preferred_mime
+                        });
+                    let added_mime = (announce || refresh)
                         .then(|| preferred_mime.unwrap_or_else(|| mime_of_media(&t.rtc, m)).to_string());
                     // Resolve the SDP receiver against this offer's sources.
                     t.rtc.direct_api().set_depayload_sources(
@@ -844,7 +851,7 @@ impl MediaEngine {
                         } else {
                             None
                         };
-                        added.push(RemoteMedia {
+                        let media = RemoteMedia {
                             registration: if s.sdp_registration {
                                 rtc_core::media_api::PublicationRegistration::SdpReceiver
                             } else {
@@ -858,6 +865,11 @@ impl MediaEngine {
                             msid_track_id: info.msid_track_id.clone(),
                             rids: info.rids.clone(),
                             mime_type,
+                        };
+                        added.push(if refresh {
+                            MediaEvent::RemoteMediaRefreshed(media)
+                        } else {
+                            MediaEvent::RemoteMediaAdded(media)
                         });
                     }
                     let previous = t.remote_info.get(&s.mid);
@@ -1249,9 +1261,7 @@ impl MediaEngine {
         }
 
         // ---- events ----
-        for m in added {
-            self.events.push(MediaEvent::RemoteMediaAdded(m));
-        }
+        self.events.extend(added);
         for mid in not_receiving {
             self.report_remote_stopped(tid, mid);
         }

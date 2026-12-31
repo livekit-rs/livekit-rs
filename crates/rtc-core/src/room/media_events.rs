@@ -313,6 +313,16 @@ impl Room {
                 }
                 self.publication_observed(&participant, &track_sid, now);
             }
+            MediaEvent::RemoteMediaRefreshed(media) => {
+                if let Some(p) = self.participants.get_mut(&media.participant)
+                    && p.publish_transport() == media.transport
+                    && let Some(waiting) = p.parked_media.iter_mut().find(|old| {
+                        old.transport == media.transport && old.mid == media.mid
+                    })
+                {
+                    *waiting = media;
+                }
+            }
             MediaEvent::RemoteSectionInactive {
                 participant,
                 transport,

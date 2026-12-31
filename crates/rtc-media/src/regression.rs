@@ -1026,9 +1026,13 @@ fn check_primary_reoffer(bound: bool) {
     peer.direct_api()
         .reset_stream_tx(mid, None, new, None)
         .unwrap();
-    offer(&mut engine, &mut peer, tid, now, |api| {
+    let events = offer(&mut engine, &mut peer, tid, now, |api| {
         api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
     });
+    assert_eq!(events.iter().any(|event| matches!(
+        event, MediaEvent::RemoteMediaRefreshed(m)
+            if m.mid == mid.to_string() && m.receiver_ssrc == Some(*new)
+    )), !bound);
     let info = &engine.transports[&tid].remote_info[&mid];
     assert_eq!(info.msid_track_id, "same-cid");
     assert_eq!(info.primary_ssrcs.as_deref(), Some(&[*new][..]));

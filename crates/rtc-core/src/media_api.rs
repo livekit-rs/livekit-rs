@@ -467,6 +467,8 @@ pub enum MediaEvent {
         rids: Vec<String>,
     },
     RemoteMediaAdded(RemoteMedia),
+    /// A reoffer changed an unbound receiver. Only refresh an existing wait.
+    RemoteMediaRefreshed(RemoteMedia),
     /// An SDP section stopped receiving, possibly before AddTrack assigned a SID.
     RemoteSectionInactive {
         participant: ParticipantSid,

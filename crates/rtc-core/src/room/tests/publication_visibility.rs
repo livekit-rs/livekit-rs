@@ -1511,6 +1511,44 @@ fn repeated_cid_before_first_rtp_keeps_the_next_audio_declaration_free() {
 }
 
 #[test]
+fn reoffer_before_add_track_uses_latest_receiver_without_reopening_it() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now) = room();
+    let alice = room.join(params("alice", 16, true), now).unwrap();
+    let transport = transport_of(&room.take_effects(), &alice.sid, PcRole::Single);
+    connected(&mut room, &alice.sid, transport, now);
+    let mut media = video_media(&alice, transport, SdpReceiver);
+    media.receiver_ssrc = Some(41);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media.clone()), now);
+    media.receiver_ssrc = Some(42);
+    room.handle_media_event(MediaEvent::RemoteMediaRefreshed(media.clone()), now);
+    let mut req = add_track("cid", TrackKind::Video, TrackSource::Camera);
+    req.layers.push(VideoLayer {
+        quality: VideoQuality::High,
+        width: 640,
+        height: 360,
+        bitrate: 400_000,
+        spatial_layer: 0,
+        rid: String::new(),
+        ssrc: 0,
+        repair_ssrc: 0,
+    });
+    req.simulcast_codecs = vec![SimulcastCodecRequest {
+        codec: "vp8".into(),
+        cid: "cid".into(),
+        layers: req.layers.clone(),
+        layer_mode: VideoLayerMode::OneSpatialLayerPerStream,
+    }];
+    room.add_track(&alice.sid, req, now);
+    let tracks = publication_tracks(&room.take_effects());
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].codecs[0].layers[0].ssrc, 42);
+    room.handle_media_event(MediaEvent::RemoteMediaRefreshed(media), now);
+    assert!(room.participants[&alice.sid].parked_media.is_empty());
+    assert!(room.take_effects().is_empty());
+}
+
+#[test]
 fn inactive_unbound_section_cannot_publish_a_later_microphone() {
     use crate::media_api::PublicationRegistration::SdpReceiver;
     let (mut room, now) = room();
