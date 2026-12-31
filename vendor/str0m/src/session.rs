@@ -1874,14 +1874,19 @@ impl Session {
                 let rec_time = MediaTime::new(numer, clock_rate);
                 let mut rec_header = header.clone();
                 rec_header.sequence_number = *rec_seq as u16;
+                rec_header.timestamp = numer as u32;
                 // RFC 2198: the marker bit is not carried for redundant blocks. Clearing it also
                 // stops a recovered (historical) audio frame being seen as a start-of-talkspurt.
                 rec_header.marker = false;
-                // Redundant blocks carry no header extensions, so a recovered frame cannot carry
-                // its own (e.g. audio level). Clear the carrier's extensions rather than let the
-                // recovered frame inherit the current packet's metadata.
+                // RFC 2198 carries no extensions for redundant blocks. LiveKit's
+                // RedPrimaryReceiver copies the carrier ExtPacket capture stamp
+                // while replacing the RTP packet. Never repeat audio level or TWCC.
                 rec_header.ext_vals = ExtensionValues::default();
                 if self.livekit_red_recovery {
+                    crate::media::CaptureStamp::apply(
+                        crate::media::CaptureStamp::read(&header.ext_vals),
+                        &mut rec_header.ext_vals,
+                    );
                     rec_header
                         .ext_vals
                         .user_values

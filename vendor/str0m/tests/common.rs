@@ -555,32 +555,40 @@ pub fn connect_l_r_with_rtc(rtc1: Rtc, rtc2: Rtc) -> (TestRtc, TestRtc) {
 
 pub type PcapData = Vec<(Duration, RtpHeader, Vec<u8>)>;
 
+// Vendored builds omit video captures. Require each fixture only when
+// its codec test runs, so unrelated audio tests can still compile.
+fn read_capture(name: &str) -> PcapData {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name);
+    let data = std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    load_pcap_data(&data)
+}
+
 pub fn vp8_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/vp8.pcap"))
+    read_capture("data/vp8.pcap")
 }
 
 pub fn vp9_contiguous_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/contiguous_vp9.pcap"))
+    read_capture("data/contiguous_vp9.pcap")
 }
 
 pub fn vp9_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/vp9.pcap"))
+    read_capture("data/vp9.pcap")
 }
 
 pub fn h264_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/h264.pcap"))
+    read_capture("data/h264.pcap")
 }
 
 pub fn av1_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/av1.pcap"))
+    read_capture("data/av1.pcap")
 }
 
 pub fn h265_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/h265.pcap"))
+    read_capture("data/h265.pcap")
 }
 
 pub fn h266_data() -> PcapData {
-    load_pcap_data(include_bytes!("data/h266.pcap"))
+    read_capture("data/h266.pcap")
 }
 
 // ---------------------------------------------------------------------------

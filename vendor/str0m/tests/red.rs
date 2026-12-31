@@ -493,12 +493,14 @@ mod raw {
 
         let mut lb = Rtc::builder()
             .set_rtp_mode(true)
+            .set_extension(7, str0m::rtp::Extension::AbsoluteCaptureTime)
             .enable_raw_packets(true)
             .enable_opus(true, true);
         if let Some(c) = Peer::Left.crypto_provider() {
             lb = lb.set_crypto_provider(c);
         }
         let mut rb = Rtc::builder()
+            .set_extension(7, str0m::rtp::Extension::AbsoluteCaptureTime)
             .enable_raw_packets(true)
             .enable_opus(true, true);
         if let Some(n) = r_reordering {
@@ -542,6 +544,10 @@ mod raw {
         /// Frames whose index is in `lost` are built (so their redundancy history is right) but
         /// never written. Then lets everything settle.
         pub fn send(&mut self, ts: &[u32], distances: &[u8], lost: &[u8]) {
+            self.send_with_metadata(ts, distances, lost, false);
+        }
+
+        pub fn send_with_metadata(&mut self, ts: &[u32], distances: &[u8], lost: &[u8], stamp: bool) {
             let payload = |k: u8| vec![k; 80];
             let n = ts.len() as u8;
 
@@ -565,8 +571,18 @@ mod raw {
                     let seq_no: SeqNo = (BASE_SEQ + k as u64).into();
                     let mut direct = self.l.direct_api();
                     let stream = direct.stream_tx(&self.ssrc).unwrap();
+                    let mut ext = str0m::rtp::ExtensionValues::default();
+                    if stamp {
+                        ext.abs_capture_time = Some(str0m::rtp::AbsCaptureTime {
+                            capture_time: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(k)),
+                            clock_offset: Some(-42),
+                        });
+                        ext.audio_level = Some(-10);
+                        ext.voice_activity = Some(true);
+                    }
                     stream.write_rtp(
                         RtpWrite::new(self.red_pt, seq_no, ts[k as usize], wallclock, red)
+                            .ext_vals(ext)
                             .marker(k == 0),
                     );
                 }
@@ -758,4 +774,27 @@ fn red_media_ingress_stats_match_media_egress_stats() {
         received, sent,
         "RED ingress accounting must include the RED headers and redundant blocks"
     );
+}
+
+#[test]
+fn livekit_red_capture_time_follows_carrier_without_repeating_audio_levels() {
+    for livekit in [true, false] {
+        let mut t = raw::connect(None);
+        t.r.rtc.set_livekit_red_recovery(livekit);
+        let ts = raw::uniform(20);
+        t.send_with_metadata(&ts, &[1, 2], &[4, 5], true);
+        t.assert_consistent(&ts);
+        let frames = t.media();
+        let frame = |k| frames.iter().find(|m| m.data[0] == k).unwrap();
+        let carrier = &frame(6).ext_vals;
+        assert_eq!(carrier.abs_capture_time.unwrap().clock_offset, Some(-42));
+        assert_eq!(carrier.audio_level, Some(-10));
+        for k in [4, 5] {
+            let ext = &frame(k).ext_vals;
+            assert_eq!(ext.abs_capture_time, carrier.abs_capture_time.filter(|_| livekit));
+            assert_eq!(ext.abs_capture_ntp, carrier.abs_capture_ntp.filter(|_| livekit));
+            assert_eq!(ext.audio_level, None);
+            assert_eq!(ext.voice_activity, None);
+        }
+    }
 }
