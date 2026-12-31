@@ -692,6 +692,27 @@ fn inbound_uri_numbers_are_refused_with_gos_text() {
     assert!(validate_inbound_numbers_no_uri(&["SIP:192.0.2.1".into()], &[]).is_err());
 }
 #[test]
+fn inbound_errors_escape_invisible_characters_like_go() {
+    let address = "bad\u{a0}ip";
+    assert_eq!(
+        parse_allowed_address(address).unwrap_err().text(address),
+        r#"invalid allowed address "bad\u00a0ip": must be an IP address or CIDR block"#
+    );
+    assert_eq!(
+        validate_inbound_numbers_no_uri(&["sip:a\u{200b}b".into()], &[]).unwrap_err(),
+        r#"inbound trunk number "sip:a\u200bb" is a URI: only numbers or SIP usernames are accepted"#
+    );
+}
+#[test]
+fn inbound_uri_numbers_use_go_simple_lowercase() {
+    for number in ["SİP:alice", "SİPS:bob"] {
+        let numbers = [number.to_owned()];
+        assert!(validate_inbound_numbers_no_uri(&numbers, &[]).is_err());
+        assert!(validate_inbound_numbers_no_uri(&numbers, &numbers).is_ok());
+    }
+    assert!(validate_inbound_numbers_no_uri(&["Si\u{307}p:alice".into()], &[]).is_ok());
+}
+#[test]
 fn inbound_number_shapes_that_are_not_uris_stay_accepted() {
     // The accepted half of the §S2 table: the gate must not widen into the number-syntax axis,
     // which normalization (a separate rule) leaves alone as well.

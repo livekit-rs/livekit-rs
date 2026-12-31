@@ -285,11 +285,17 @@ pub fn normalize_inbound_update(request: &mut pb::UpdateSipInboundTrunkRequest) 
 /// Go `isSIPURINumber` (pkg/service/sip.go:289). Inbound numbers are matched against the user
 /// part of the called URI, so a number stored as a URI can never route a call.
 fn is_sip_uri_number(number: &str) -> bool {
-    let lower = number.to_lowercase();
-    lower.starts_with("sip:")
-        || lower.starts_with("sips:")
-        || lower.starts_with("tel:")
-        || number.contains('@')
+    if number.contains('@') {
+        return true;
+    }
+    let Some((scheme, _)) = number.split_once(':') else {
+        return false;
+    };
+    // Go uses simple lowercase. U+0130 maps to i without a combining dot.
+    let lower = scheme.chars().map(|c| c.to_lowercase().next().unwrap());
+    ["sip", "sips", "tel"]
+        .iter()
+        .any(|prefix| lower.clone().eq(prefix.chars()))
 }
 
 /// Go `validateInboundNumbersNoURI` (pkg/service/sip.go:299). `existing` is what the trunk already
@@ -302,7 +308,7 @@ pub fn validate_inbound_numbers_no_uri(
         if is_sip_uri_number(number) && !existing.contains(number) {
             return Err(format!(
                 "inbound trunk number {} is a URI: only numbers or SIP usernames are accepted",
-                crate::twirp::error::go_quote(number)
+                matching::quote(number)
             ));
         }
     }
@@ -323,7 +329,7 @@ pub enum AddressRejection {
 }
 impl AddressRejection {
     fn text(self, value: &str) -> String {
-        let quoted = crate::twirp::error::go_quote(value);
+        let quoted = matching::quote(value);
         match self {
             Self::NotAnAddress => {
                 format!("invalid allowed address {quoted}: must be an IP address or CIDR block")
