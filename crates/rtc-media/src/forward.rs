@@ -3651,9 +3651,11 @@ impl MediaEngine {
                 d.allocation_deficient = !hold && deficient;
                 d.last_requested_bps = if dry_fallback { 0 } else { tracks[k].cost(d.last_grant) };
                 if tracks[k].max_spatial < 0 {
-                    // PubMute resyncs the sender first. The muted allocation
-                    // then clears Go's request layer, so a late subscriber
-                    // PLI cannot throttle NACKs while waiting for unmute.
+                    // Go resyncs every invalid allocation. A quality update
+                    // can invalidate the target without a preceding PubMute.
+                    if d.current >= 0 || d.target >= 0 {
+                        d.stop_forwarding();
+                    }
                     d.target = INVALID_SPATIAL;
                     d.next_pli_at = None;
                     continue;

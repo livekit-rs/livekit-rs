@@ -470,7 +470,30 @@ impl UpTrack {
                     && old.repair_ssrc == new.repair_ssrc
             });
         if !same_mapping {
-            self.reset_cost_measurements(now);
+            // Go UpdateTrackInfo leaves surviving trackers running. Keep both
+            // the last report and the partial interval for unchanged RIDs.
+            if l.len() > self.layers.len() && !self.sdp_rids.is_empty()
+                && self.rate_is_per_encoding(None) && !self.dd_bitrate_aggregated
+            {
+                self.cost_generation = next_cost_generation();
+                for slot in 0..self.stats.len() {
+                    let retained = self.layers.iter().any(|old| {
+                        old.spatial_layer == slot as i32 && !old.rid.is_empty()
+                            && l.iter().any(|new| {
+                                old.spatial_layer == new.spatial_layer && old.rid == new.rid
+                                    && old.ssrc == new.ssrc && old.repair_ssrc == new.repair_ssrc
+                            })
+                    });
+                    if !retained {
+                        self.stats[slot].reset_bitrate();
+                        self.cost_completed_at[slot] = None;
+                        self.bitrate_started_at[slot] = None;
+                    }
+                }
+                self.update_layer_quality(now);
+            } else {
+                self.reset_cost_measurements(now);
+            }
         }
         self.layers = l;
         self.remember_receiver_layers();
@@ -695,6 +718,8 @@ impl UpTrack {
                     if self.layer_available(slot as i32, now) {
                         self.layer_change_at.get_or_insert(now);
                     }
+                    self.cost_completed_at[slot] = None;
+                    self.bitrate_started_at[slot] = None;
                     self.stats[slot] = Default::default();
                     self.stats[slot].last_pli = old.and_then(|i| last_pli[i]);
                     self.stats[slot].rid = old.and_then(|i| published[i]);
@@ -718,7 +743,9 @@ impl UpTrack {
             self.red_chain = Default::default();
             if new_receiver {
                 self.reset_receiver_measurements(now);
-            } else {
+            } else if self.sdp_rids.is_empty() || !self.rate_is_per_encoding(None)
+                || self.dd_bitrate_aggregated
+            {
                 self.reset_cost_measurements(now);
             }
         }
@@ -2865,6 +2892,31 @@ pub(crate) mod svc_tests {
             assert!(up.pli_allowed(layer, &throttle, early).is_none());
             assert!(up.pli_allowed(layer, &throttle, deadline).is_some());
         }
+    }
+
+    #[test]
+    fn rid_expansion_keeps_unchanged_encodings_bitrate_and_partial_window() {
+        let start = Instant::now();
+        let mut up = track(start);
+        up.set_mime("video/VP8", start);
+        up.renegotiate_receiver(vec!["q".into(), "f".into()], false, start);
+        up.configure_bitrate_reports(Default::default());
+        for layer in 0..=1 {
+            up.record_bitrate_bytes(layer, 0, 100, start);
+        }
+        let first = start + Duration::from_secs(1);
+        assert!(up.advance_bitrate_reports(first));
+        up.record_bitrate_bytes(0, 0, 50, first);
+        let expanded = vec!["q".into(), "h".into(), "f".into()];
+        up.renegotiate_receiver(expanded.clone(), false, first + Duration::from_millis(500));
+        assert_eq!(up.cost_completed_at, [Some(first), None, None]);
+        assert_eq!(up.bitrates(), [800, 0, 0]);
+        let second = first + Duration::from_secs(1);
+        up.advance_bitrate_reports(second);
+        assert_eq!(up.bitrates(), [400, 0, 0]);
+        up.renegotiate_receiver(expanded, true, second);
+        assert_eq!(up.cost_completed_at, [None; 3]);
+        assert_eq!(up.bitrates(), [0; 3]);
     }
 
     #[test]
