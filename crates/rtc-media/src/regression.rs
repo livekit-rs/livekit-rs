@@ -15668,12 +15668,15 @@ fn simulated_resume_maps_a_new_rid_using_the_previous_sender_reports() {
     engine.subscribe(spec.clone(), at);
     let next = engine.down_by_key[&(spec.subscriber, spec.track_sid)];
     let down = engine.downs.get_mut(next).unwrap();
-    let sources = &engine.ups.get(down.up).unwrap().one_dd;
+    let sources = &mut engine.ups.get_mut(down.up).unwrap().one_dd;
     let mapped = down.map_layer_timestamp(sources, 93_000, 0, 2);
     assert_eq!(mapped, Some(33_000));
     assert_eq!(down.one_dd.reference, Some(0));
     down.resume_packet_clock(time(93_000), mapped, at);
     assert_eq!(down.out_time(time(93_000), at).numer(), 33_000);
+    // RTP from a replacement source can precede its first RTCP report.
+    sources.observe_frame_source(2, 99, None);
+    assert_eq!(down.map_layer_timestamp(sources, 93_000, 0, 2), None);
     down.record_reference_source(2, 99);
     assert_eq!(down.map_layer_timestamp(sources, 93_000, 0, 2), None);
 }

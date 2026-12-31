@@ -1072,7 +1072,13 @@ impl DownTrack {
         // A frame can expose a replacement SSRC before its RTCP event.
         // Never fall back to the previous report across a known mismatch.
         sources.get_report(layer)
-            .or_else(|| self.resumed_reports.as_ref()?[layer as usize])
+            .or_else(|| {
+                let cached = self.resumed_reports.as_ref()?[layer as usize]?;
+                if sources.source_ssrc(layer as usize).is_some_and(|id| id != *cached.ssrc) {
+                    return None;
+                }
+                Some(cached)
+            })
             .filter(|sr| *sr.ssrc == ssrc)
     }
 

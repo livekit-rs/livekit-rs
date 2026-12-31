@@ -106,6 +106,13 @@ impl Sources {
         }
     }
 
+    pub(crate) fn source_ssrc(&self, layer: usize) -> Option<u32> {
+        match self.encodings.get(layer)? {
+            Some(encoding) => Some(encoding.ssrc),
+            None => self.frame_ssrc[layer],
+        }
+    }
+
     pub(crate) fn get_report(&self, layer: i32) -> Option<SenderInfo> {
         let layer = usize::try_from(layer).ok()?;
         match self.encodings.get(layer)? {
