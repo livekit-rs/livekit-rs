@@ -11,6 +11,7 @@ pub(crate) struct Sequences {
     ranges: VecDeque<Range>,
     highest: Option<u64>,
     last_out: u64,
+    resume_pending: bool,
 }
 pub(crate) enum Slot {
     Media(u64),
@@ -29,13 +30,20 @@ impl Sequences {
     pub fn is_initialized(&self) -> bool {
         self.highest.is_some()
     }
+    // Forwarder.Resync clears lastSSRC but retains the old RTP mapping
+    // for rejected packets. Padding must not consume the pending switch.
+    pub fn pause(&mut self) {
+        self.resume_pending = true;
+    }
+
     // VP9 can lock above target before sending any media. Go only
     // translates rejected packets after the forwarder has started.
     pub fn needs_fallback_start(&self, selected: bool, was_active: bool) -> bool {
-        selected && (!was_active || !self.is_initialized())
+        selected && (self.resume_pending || !was_active || !self.is_initialized())
     }
 
     pub fn reset(&mut self, input: u64, output: u64) {
+        self.resume_pending = false;
         self.ranges.clear();
         self.ranges.push_back(Range {
             start: input,

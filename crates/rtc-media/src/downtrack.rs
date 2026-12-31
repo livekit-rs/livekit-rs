@@ -1081,6 +1081,7 @@ impl DownTrack {
     /// Stop forwarding (mute/pause/disable); the next frame needs a resync.
     pub(crate) fn stop_forwarding(&mut self) {
         self.one_dd.resync();
+        self.av1_packet_sequences.pause();
         self.vp8_rebased = false;
         self.start_layers = [false; 3];
         self.overshoot_locked = false;
@@ -3838,6 +3839,44 @@ mod tests {
         let seq = &mut d.av1_packet_sequences;
         assert!(!seq.needs_fallback_start(false, true));
         assert!(matches!(seq.translate(17, false), Some(PacketSlot::Padding(17))));
+    }
+
+    #[test]
+    fn vp9_fallback_resume_rebases_after_filtered_lock_and_input_loss() {
+        use crate::av1::PacketSlot;
+        // Go keeps the old mapping for a filtered lock. Only a gap
+        // before that lock produces padding. Loss after it is rebased.
+        for (lock, next) in [(11, 11), (15, 16)] {
+            let mut d = video(Instant::now());
+            d.target = 0;
+            d.current = 0;
+            let seq = &mut d.av1_packet_sequences;
+            seq.reset(10, 10);
+            assert!(matches!(seq.translate(10, true), Some(PacketSlot::Media(10))));
+            d.stop_forwarding();
+
+            assert_eq!(d.on_vp9_packet(1, 0, true, 0, 0x0c, false), (false, false));
+            let seq = &mut d.av1_packet_sequences;
+            assert!(!seq.needs_fallback_start(false, false));
+            match seq.translate(lock, false) {
+                None => assert_eq!(lock, 11),
+                Some(PacketSlot::Padding(15)) => assert_eq!(lock, 15),
+                _ => panic!("unexpected output for filtered lock {lock}"),
+            }
+
+            for (sn, spatial) in [(18, 1), (19, 0)] {
+                let active = d.current >= 0;
+                let (selected, _) = d.on_vp9_packet(spatial, 0, false, 0, 0x4c, false);
+                let seq = &mut d.av1_packet_sequences;
+                if seq.needs_fallback_start(selected, active) {
+                    seq.reset(sn, next);
+                }
+                let Some(PacketSlot::Media(out)) = seq.translate(sn, selected) else {
+                    panic!("missing media at {sn}");
+                };
+                assert_eq!(out, next + (sn - 18));
+            }
+        }
     }
 
     #[test]
