@@ -366,6 +366,14 @@ impl MediaEngine {
                 if !d.accepts_packet_order(data.received_out_of_order) {
                     continue;
                 }
+                let Some(source) = d.plan_svc_source(
+                    *packet.header.ssrc,
+                    packet.time,
+                    (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
+                    packet.timestamp,
+                ) else {
+                    continue;
+                };
                 let selection = d.av1_packet_selector.select(
                     &parsed,
                     target_spatial,
@@ -396,16 +404,10 @@ impl MediaEngine {
                 let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                     continue;
                 };
-                if selection.is_some() && !d.prepare_svc_source(
-                    *packet.header.ssrc,
-                    *packet.seq_no,
-                    packet.time,
-                    (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
-                    packet.timestamp,
-                    resuming,
-                    || *stream.next_source_seq_no(*packet.seq_no),
-                ) {
-                    continue;
+                if selection.is_some() {
+                    d.commit_svc_source(source, *packet.seq_no, || {
+                        *stream.next_source_seq_no(*packet.seq_no)
+                    });
                 }
                 let late = d.av1_packet_sequences.is_late(*packet.seq_no);
                 let Some(slot) = d

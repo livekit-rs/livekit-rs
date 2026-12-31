@@ -608,6 +608,14 @@ impl MediaEngine {
                 if !d.accepts_packet_order(data.received_out_of_order) {
                     continue;
                 }
+                let Some(source) = d.plan_svc_source(
+                    *packet.header.ssrc,
+                    packet.time,
+                    (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
+                    packet.timestamp,
+                ) else {
+                    continue;
+                };
                 let before = (d.current, d.forwarded_temporal_cap());
                 let was_active = d.current >= 0;
                 let max_temporal = d.forwarded_temporal_limit(up);
@@ -650,16 +658,10 @@ impl MediaEngine {
                 };
                 stream.set_rtx_max_spatial(d.rtx_max_spatial());
                 let starting = d.av1_packet_sequences.needs_fallback_start(selected, was_active);
-                if selected && !d.prepare_svc_source(
-                    *packet.header.ssrc,
-                    *packet.seq_no,
-                    packet.time,
-                    (!up.one_dd_incomplete_sr()).then_some(packet.header.timestamp),
-                    packet.timestamp,
-                    starting,
-                    || *stream.next_source_seq_no(*packet.seq_no),
-                ) {
-                    continue;
+                if selected {
+                    d.commit_svc_source(source, *packet.seq_no, || {
+                        *stream.next_source_seq_no(*packet.seq_no)
+                    });
                 }
                 let late = d.av1_packet_sequences.is_late(*packet.seq_no);
                 let Some(slot) = d.av1_packet_sequences.translate(*packet.seq_no, selected) else {

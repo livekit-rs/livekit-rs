@@ -73,6 +73,12 @@ pub(crate) fn switch_on_keyframe(
     (upgrade || downgrade).then_some(layer)
 }
 
+pub(crate) enum SvcSource {
+    Current,
+    Resume { ssrc: u32, offset: Option<i64> },
+    Switch { ssrc: u32, offset: Option<i64> },
+}
+
 /// What the forwarder decided for one frame.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Forward {
@@ -874,29 +880,55 @@ impl DownTrack {
         }
     }
 
-    // Go processSourceSwitch rebases even while the selected layer stays
-    // active. A rejected clock must not consume an outgoing sequence number.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_svc_source(
-        &mut self,
+    // Validate before mutating the VP9 or DD selector. Go rolls back the
+    // layer change on a stale clock. No sender sequence is reserved until
+    // the selector admits this packet.
+    pub(crate) fn plan_svc_source(
+        &self,
         ssrc: u32,
-        sequence: u64,
         time: MediaTime,
         mapped: Option<u32>,
         arrival: Instant,
-        starting: bool,
-        next: impl FnOnce() -> u64,
-    ) -> bool {
-        if starting {
-            self.resume_packet_clock(time, mapped, arrival);
-        } else if self.av1_packet_sequences.source_ssrc == Some(ssrc) {
-            return true;
-        } else if !self.rebase_one_dd_clock(time, mapped) {
-            return false;
+    ) -> Option<SvcSource> {
+        if self.av1_packet_sequences.needs_fallback_start(true, self.current >= 0) {
+            let offset = self.last_out.and_then(|last| self.resume_offset(time, mapped, last, arrival));
+            return Some(SvcSource::Resume { ssrc, offset });
         }
+        if self.av1_packet_sequences.source_ssrc == Some(ssrc) {
+            return Some(SvcSource::Current);
+        }
+        let offset = match self.last_out {
+            Some(last) if self.startup_origin.is_none() => Some(self.switch_offset(time, mapped, last)?),
+            _ => None,
+        };
+        Some(SvcSource::Switch { ssrc, offset })
+    }
+
+    pub(crate) fn commit_svc_source(
+        &mut self,
+        source: SvcSource,
+        sequence: u64,
+        next: impl FnOnce() -> u64,
+    ) {
+        let ssrc = match source {
+            SvcSource::Current => return,
+            SvcSource::Resume { ssrc, offset } => {
+                if let Some(offset) = offset {
+                    self.commit_switch_clock(offset);
+                } else {
+                    self.resync = true;
+                }
+                ssrc
+            }
+            SvcSource::Switch { ssrc, offset } => {
+                if let Some(offset) = offset {
+                    self.commit_switch_clock(offset);
+                }
+                ssrc
+            }
+        };
         self.av1_packet_sequences.reset(sequence, next());
         self.av1_packet_sequences.source_ssrc = Some(ssrc);
-        true
     }
 
     pub(crate) fn rebase_one_dd_clock(&mut self, input: MediaTime, mapped: Option<u32>) -> bool {
@@ -3669,6 +3701,44 @@ mod tests {
     }
 
     #[test]
+    fn vp9_stale_switch_does_not_commit_spatial_or_temporal_upgrade() {
+        use crate::av1::PacketSlot;
+        let now = Instant::now();
+        let mut d = video(now);
+        d.target = 1;
+        d.current = 0;
+        d.svc_temporal = 0;
+        let mut next = 1000;
+        for (ssrc, sn, ts, expected) in [
+            (1, 1000, 6000, Some(1000)),
+            (2, 42, 1000, None),
+            (1, 1001, 9000, Some(1001)),
+            (2, 43, 12000, Some(1002)),
+        ] {
+            let time = MediaTime::new(ts, Frequency::NINETY_KHZ);
+            let upgrade = ssrc == 2;
+            let layer = i32::from(upgrade);
+            let flags = if upgrade { 0x0c } else { 0x4c };
+            let Some(source) = d.plan_svc_source(ssrc, time, Some(ts as u32), now) else {
+                assert!(expected.is_none());
+                assert_eq!((d.current, d.svc_temporal), (0, 0));
+                assert_eq!(d.av1_packet_sequences.source_ssrc, Some(1));
+                continue;
+            };
+            assert!(d.on_vp9_packet(layer, upgrade as u8, upgrade, 1, flags, true).0);
+            d.commit_svc_source(source, sn, || next);
+            let Some(PacketSlot::Media(out)) = d.av1_packet_sequences.translate(sn, true) else {
+                panic!("missing media at {sn}");
+            };
+            assert_eq!(Some(out), expected);
+            d.out_original_packet_time(time, now, false);
+            d.media_started();
+            next = out + 1;
+        }
+        assert_eq!((d.current, d.svc_temporal), (1, 1));
+    }
+
+    #[test]
     fn svc_source_switch_keeps_output_continuous_and_maps_late_repair() {
         use crate::av1::PacketSlot;
         let now = Instant::now();
@@ -3681,7 +3751,9 @@ mod tests {
             (2, 43, 10000, 1002),
         ] {
             let time = MediaTime::new(ts, Frequency::NINETY_KHZ);
-            assert!(d.prepare_svc_source(ssrc, sn, time, Some(ts as u32), now, ssrc == 1, || next));
+            let source = d.plan_svc_source(ssrc, time, Some(ts as u32), now).unwrap();
+            d.commit_svc_source(source, sn, || next);
+            d.current = 0;
             let late = d.av1_packet_sequences.is_late(sn);
             let Some(PacketSlot::Media(out)) = d.av1_packet_sequences.translate(sn, true) else {
                 panic!("missing media at {sn}");
@@ -3693,7 +3765,7 @@ mod tests {
         }
         assert_eq!(d.last_out.unwrap().numer, 12000);
         let stale = MediaTime::new(1000, Frequency::NINETY_KHZ);
-        assert!(!d.prepare_svc_source(3, 1, stale, Some(1000), now, false, || panic!()));
+        assert!(d.plan_svc_source(3, stale, Some(1000), now).is_none());
         assert_eq!(d.av1_packet_sequences.source_ssrc, Some(2));
     }
 
