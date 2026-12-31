@@ -1796,8 +1796,9 @@ fn unmute_before_dtls_reaches_the_already_bound_receiver() {
     room.set_track_muted(&alice.sid, &track, false, now).unwrap();
     assert!(matches!(
         room.take_effects().as_slice(),
-        [Effect::Media(MediaCommand::SetPublisherMuted { track_sid, muted: false })]
-            if track_sid == &track
+        [Effect::Media(MediaCommand::SetPublisherMuted { track_sid, muted: false }),
+         Effect::TrackMuteChanged(event)]
+            if track_sid == &track && event.track.sid == track && !event.track.muted
     ));
     assert_eq!(room.published_track_count(), 0);
     connected(&mut room, &alice.sid, transport, now);

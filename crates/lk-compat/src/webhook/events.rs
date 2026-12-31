@@ -289,6 +289,58 @@ mod tests {
     }
 
     #[test]
+    fn track_mute_analytics_reach_the_sink_without_webhook_urls() {
+        use crate::auth::KeyStore;
+        use crate::room_control::events::RoutingEvents;
+        use crate::webhook::{WebhookNotifier, analytics::AnalyticsSink};
+        use rtc_core::events::{EventSink, TrackMuteEvent};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<pb::AnalyticsEvent>>);
+        impl AnalyticsSink for Capture {
+            fn send_event(&self, event: pb::AnalyticsEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let capture = Arc::new(Capture::default());
+        let keys = Arc::new(KeyStore::new(vec![]));
+        let notifier = WebhookNotifier::new(&Default::default(), keys, true).unwrap();
+        notifier.attach_analytics(capture.clone());
+        let router = RoutingEvents::new(Arc::new(notifier));
+        for muted in [true, false] {
+            router.track_mute_changed(TrackMuteEvent {
+                room_sid: room().sid,
+                room_name: room().name,
+                participant: ParticipantSid("PA_a".into()),
+                track: TrackInfo { muted, ..track() },
+            });
+        }
+        let events = capture.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for (event, muted) in events.iter().zip([true, false]) {
+            assert_eq!(event.r#type, if muted { 23 } else { 24 });
+            assert!(event.timestamp.is_some());
+            assert_eq!(event.room_id, "RM_a");
+            assert_eq!(event.room, Some(minimal_room_proto(&room())));
+            assert_eq!(event.participant_id, "PA_a");
+            assert_eq!(
+                event.participant,
+                Some(pb::ParticipantInfo {
+                    sid: "PA_a".into(),
+                    ..Default::default()
+                })
+            );
+            assert_eq!(event.track_id, "TR_a");
+            assert_eq!(
+                event.track,
+                Some(track_info_to_proto(&TrackInfo { muted, ..track() }))
+            );
+            assert!(event.webhook.is_none());
+        }
+    }
+
+    #[test]
     fn track_unpublished_preserves_muted_state() {
         // Regression: track_unpublished webhook must preserve the track's actual muted state,
         // matching Go's behavior where the track is passed directly to the webhook event.

@@ -132,6 +132,7 @@ pub enum Effect {
     },
     Media(MediaCommand),
     Event(EngineEvent),
+    TrackMuteChanged(crate::events::TrackMuteEvent),
 }
 
 /// One slot of Go's `room.batchedUpdates`, which is a `*ParticipantUpdate` rather than a

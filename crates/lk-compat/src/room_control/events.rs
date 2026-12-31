@@ -515,6 +515,10 @@ impl RoutingEvents {
     }
 }
 impl EventSink for RoutingEvents {
+    fn track_mute_changed(&self, event: rtc_core::events::TrackMuteEvent) {
+        self.downstream.track_mute_changed(event);
+    }
+
     fn emit(&self, event: EngineEvent) {
         // `room_finished` is the one notice that describes a room the API is about to stop answering
         // for. While a pump is running it waits in the ledger for that generation's catalog retirement

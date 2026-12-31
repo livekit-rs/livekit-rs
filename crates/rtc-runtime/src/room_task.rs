@@ -1590,6 +1590,7 @@ impl RoomTask {
                     });
                 }
             }
+            Effect::TrackMuteChanged(event) => self.events.track_mute_changed(event),
             Effect::Event(ev) => {
                 match &ev {
                     EngineEvent::TrackPublished {

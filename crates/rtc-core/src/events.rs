@@ -67,9 +67,19 @@ pub struct RoomProjection {
     pub terminal: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackMuteEvent {
+    pub room_sid: crate::ids::RoomSid,
+    pub room_name: crate::ids::RoomName,
+    pub participant: crate::ids::ParticipantSid,
+    pub track: TrackInfo,
+}
+
 pub trait EventSink: Send + Sync + 'static {
     /// Must not block; implementations queue.
     fn emit(&self, event: EngineEvent);
+    /// Analytics only. Mute transitions do not produce webhooks.
+    fn track_mute_changed(&self, _event: TrackMuteEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())
     }

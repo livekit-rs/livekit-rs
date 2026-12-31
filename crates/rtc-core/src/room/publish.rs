@@ -1396,7 +1396,7 @@ impl Room {
         muted: bool,
         now: Instant,
     ) -> Option<TrackInfo> {
-        let (published, changed, info) = {
+        let (published, changed, telemetry_changed, info) = {
             let p = self.participants.get_mut(sid)?;
             // Go dirties the next participant snapshot even on a miss or
             // repeated mute. The publication's own version stays unchanged.
@@ -1407,9 +1407,11 @@ impl Room {
             let head_changed = p.pending.iter().map(|t| &t.info)
                 .chain(p.deferred_publications.iter().map(|d| &d.info))
                 .any(|info| &info.sid == track_sid && info.muted != muted);
+            let mut declaration_changed = false;
             let mut pending = None;
             for (req, info) in p.pending_declarations_mut() {
                 if &info.sid == track_sid {
+                    declaration_changed |= info.muted != muted;
                     req.muted = muted;
                     info.muted = muted;
                     pending.get_or_insert_with(|| info.clone());
@@ -1418,9 +1420,9 @@ impl Room {
             if let Some(track) = p.published_mut(track_sid) {
                 let changed = track.muted != muted;
                 track.muted = muted;
-                (true, changed, track.clone())
+                (true, changed, changed || declaration_changed, track.clone())
             } else {
-                (false, head_changed, pending?)
+                (false, head_changed, declaration_changed, pending?)
             }
         };
         if let Some(watch) = self
@@ -1438,6 +1440,17 @@ impl Room {
         }
         if published && changed {
             self.broadcast_participant(sid, true, false, now);
+        }
+        // A queued sibling can change independently of the current receiver.
+        // Go emits one event per request and prefers the published snapshot.
+        if telemetry_changed {
+            let event = crate::events::TrackMuteEvent {
+                room_sid: self.info.sid.clone(),
+                room_name: self.info.name.clone(),
+                participant: sid.clone(),
+                track: info.clone(),
+            };
+            self.effects.push(Effect::TrackMuteChanged(event));
         }
         Some(info)
     }

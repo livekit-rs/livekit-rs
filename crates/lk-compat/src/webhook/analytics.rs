@@ -50,6 +50,33 @@ pub struct AnalyticsSlot {
     sink: Mutex<Option<Arc<dyn AnalyticsSink>>>,
 }
 
+pub(super) fn track_mute_event(event: rtc_core::events::TrackMuteEvent) -> AnalyticsEvent {
+    use lk_protocol::livekit::{ParticipantInfo, Room};
+    let kind = if event.track.muted {
+        AnalyticsEventType::TrackMuted
+    } else {
+        AnalyticsEventType::TrackUnmuted
+    };
+    AnalyticsEvent {
+        r#type: kind as i32,
+        timestamp: Some(to_timestamp(SystemTime::now())),
+        room_id: event.room_sid.0.clone(),
+        room: Some(Room {
+            sid: event.room_sid.0,
+            name: event.room_name.0,
+            ..Default::default()
+        }),
+        participant_id: event.participant.0.clone(),
+        participant: Some(ParticipantInfo {
+            sid: event.participant.0,
+            ..Default::default()
+        }),
+        track_id: event.track.sid.0.clone(),
+        track: Some(crate::convert::track_info_to_proto(&event.track)),
+        ..Default::default()
+    }
+}
+
 impl AnalyticsSlot {
     pub fn attach(&self, sink: Arc<dyn AnalyticsSink>) {
         if let Ok(mut slot) = self.sink.lock() {

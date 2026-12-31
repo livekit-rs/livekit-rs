@@ -3207,6 +3207,36 @@ fn policy_identity_limits_count_utf8_bytes_and_keep_empty_update_rules() {
 }
 
 #[test]
+fn mute_analytics_follow_queued_changes_once_per_request() {
+    let (mut room, now) = room();
+    Arc::make_mut(&mut room.policy).enable_remote_unmute = true;
+    let alice = room.join(params("alice", 17, true), now).unwrap();
+    let mic = add_track("mic", TrackKind::Audio, TrackSource::Microphone);
+    room.add_track(&alice.sid, mic.clone(), now);
+    let track = room.participants[&alice.sid].pending[0].info.sid.clone();
+    room.add_track(&alice.sid, AddTrack { muted: true, ..mic }, now);
+    room.take_effects();
+    for (muted, expected) in [(false, 1), (false, 0), (true, 1), (true, 0), (false, 1)] {
+        room.api_mute_track(&"alice".into(), &track, muted, now)
+            .unwrap();
+        let events = room
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::TrackMuteChanged(event) => Some(event),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), expected);
+        for event in events {
+            assert_eq!(event.participant, alice.sid);
+            assert_eq!(event.track.sid, track);
+            assert_eq!(event.track.muted, muted);
+        }
+    }
+}
+
+#[test]
 fn policy_remote_unmute_controls_actual_server_api_operation() {
     for allowed in [false, true] {
         let (mut room, now) = room();
