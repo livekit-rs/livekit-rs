@@ -55,6 +55,17 @@ pub(crate) fn feedback_video_usage(
 }
 
 impl DownTrack {
+    // Go installs the stream allocator listener only on a successful video
+    // bind. A pending subscription already has a transport but its reports
+    // must not interrupt a probe on the existing tracks.
+    fn allocator_transport(&self) -> Option<TransportId> {
+        if self.negotiated && self.is_video() && !self.codec_failed && self.close_deadline.is_none() {
+            self.transport
+        } else {
+            None
+        }
+    }
+
     fn pause_reports(&self, transports: &mut HashMap<TransportId, Transport>) {
         if let (Some(tid), Some(mid)) = (self.transport, self.mid)
             && let Some(t) = transports.get_mut(&tid)
@@ -2360,7 +2371,7 @@ impl MediaEngine {
                 continue;
             }
             for &di in &up.subscribers {
-                if let Some(tid) = self.downs.get(di).and_then(|d| d.transport) {
+                if let Some(tid) = self.downs.get(di).and_then(DownTrack::allocator_transport) {
                     let tracks = changed.entry(tid).or_insert_with(Vec::new);
                     if reallocate {
                         tracks.push(di);
@@ -2548,7 +2559,7 @@ impl MediaEngine {
         for (_, u) in self.ups.iter_mut() {
             if u.roll_bitrate_window(now) {
                 for &di in &u.subscribers {
-                    if let Some(tid) = self.downs.get(di).and_then(|d| d.transport) {
+                    if let Some(tid) = self.downs.get(di).and_then(DownTrack::allocator_transport) {
                         changed.entry(tid).or_insert_with(Vec::new).push(di);
                     }
                 }
@@ -3654,7 +3665,13 @@ impl MediaEngine {
                 }
                 // A cap at or above the desired layer does not constrain later
                 // settings upgrades. Same rule per axis of the granted layer.
-                d.alloc_cap = if (!hold && capacity.is_none()) || cap >= tracks[k].max_spatial {
+                // Once SVC has locked, Go AllocateOptimal follows the active
+                // spatial target even on an unconstrained channel. A higher
+                // decode target must wait for its own availability update.
+                let locked_svc = d.current >= 0 && ups.get(d.up).is_some_and(|up| up.svc);
+                d.alloc_cap = if (!hold && capacity.is_none() && !locked_svc)
+                    || cap >= tracks[k].max_spatial
+                {
                     MAX_SPATIAL
                 } else {
                     cap

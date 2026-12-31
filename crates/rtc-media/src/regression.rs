@@ -3383,6 +3383,29 @@ fn video_bind_fixture(
 }
 
 #[test]
+fn pending_video_subscription_does_not_start_allocator_on_layer_report() {
+    let start = Instant::now();
+    let (engine, tid, _, _, _) = video_bind_with_settings(
+        start,
+        true,
+        |engine, di| {
+            let d = engine.downs.get(di).unwrap();
+            let tid = d.transport.unwrap();
+            assert!(!d.negotiated);
+            let ui = d.up;
+            let up = engine.ups.get_mut(ui).unwrap();
+            up.configure_bitrate_reports(Default::default());
+            up.record_bitrate_bytes(0, 0, 250_000, start - Duration::from_secs(4));
+            engine.bitrate_report_timers(start);
+            assert!(engine.ups.get(ui).unwrap().bitrate_observation().has_report_at(start));
+            assert!(engine.transports[&tid].allocator_ping_at.is_none());
+        },
+        |_, _| {},
+    );
+    assert!(engine.transports[&tid].allocator_ping_at.is_some());
+}
+
+#[test]
 fn adaptive_video_bind_applies_latest_settings_and_restores_visibility() {
     let now = Instant::now();
     video_bind_with_settings(
