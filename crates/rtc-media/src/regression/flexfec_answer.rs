@@ -295,6 +295,24 @@ fn fec_fr_pairs_are_recorded_only_behind_the_same_gate_go_binds_them() {
 }
 
 #[test]
+fn zero_repair_ssrc_defers_decoder_until_a_real_pair_arrives() {
+    let now = Instant::now();
+    let gate = FlexFec { upstream_enabled: true, downstream_enabled: false };
+    let video = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 53\r\na=mid:v\r\na=sendonly\r\n\
+                 a=rtpmap:96 VP8/90000\r\na=rtpmap:53 flexfec-03/90000\r\n";
+    let (mut engine, tid) = publisher(now, false, gate);
+    let primary = format!("{video}a=ssrc:101 cname:base\r\n");
+    let unset = format!("{primary}a=ssrc-group:FEC-FR 101 0\r\n");
+    engine.note_fec_pairs(tid, &unset, true);
+    assert!(engine.transports[&tid].fec_flows.is_empty());
+    engine.note_fec_pairs(tid, &primary, true);
+    assert!(engine.transports[&tid].fec_flows.is_empty());
+    let valid = format!("{primary}a=ssrc-group:FEC-FR 101 202\r\n");
+    engine.note_fec_pairs(tid, &valid, true);
+    assert_eq!(engine.transports[&tid].fec_flows[&101].cfg().repair, 202);
+}
+
+#[test]
 fn former_primary_cannot_keep_its_decoder_when_reassigned_to_a_repair_role() {
     let now = Instant::now();
     let gate = FlexFec { upstream_enabled: true, downstream_enabled: false };

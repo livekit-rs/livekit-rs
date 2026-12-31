@@ -1717,6 +1717,9 @@ impl MediaEngine {
             return;
         };
         let mut pairs = sdp_munge::fec_fr_pairs(sdp);
+        // BufferBase.maybeCreateFECDecoderLocked treats zero as unbound.
+        // Don't retain it as a competing route on subsequent offers.
+        pairs.retain(|&(repair, _)| repair != 0);
         // A primary or RTX source can reclaim a repair SSRC. Retire both
         // queued packets and decoder history before the old pair can return.
         // An omitted section alone does not reassign any source.
