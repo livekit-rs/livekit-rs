@@ -289,6 +289,10 @@ fn bwe_send_time(ext: &ExtensionValues, clock: Option<fn() -> Instant>, now: Ins
     }
 }
 
+// Go's RTP bucket reserves a uint16 length inside each 1500-byte slot.
+const RTP_SLOT_BYTES: usize = 1500;
+const MAX_BUFFERED_RTP_BYTES: usize = RTP_SLOT_BYTES - 2;
+
 impl Session {
     pub fn new(config: &RtcConfig) -> Self {
         let mut id = SessionId::new();
@@ -1285,6 +1289,9 @@ impl Session {
         if receipt.hole_fill {
             stream.charge_repair_as_loss();
         }
+        if wire.len() > MAX_BUFFERED_RTP_BYTES {
+            return false;
+        }
         let rx_bytes = wire.len() - header.header_len;
         self.media_bytes_rx += rx_bytes as u64;
 
@@ -1606,7 +1613,6 @@ impl Session {
         // buffer. Exclude the OSN and SRTP tag, but include RTP padding.
         // Reject before media history so an oversized repair cannot clear
         // a pending NACK. The outer RTX sequence and TWCC still advance.
-        const MAX_REBUILT_RTP_BYTES: usize = 1500;
         let logical_rtp_bytes =
             authenticated_rtp_bytes.saturating_sub(if is_repair { 2 } else { 0 });
         let mut media_admission = crate::receive_traffic::Admission::Bypass;
@@ -1622,7 +1628,7 @@ impl Session {
                     !m.accepts_receive_source(*stream.ssrc(), stream.rid())
                 }) || (!is_repair && stream.retired_primary(seq_no))
                     || (is_repair
-                        && ((publisher_nack && logical_rtp_bytes > MAX_REBUILT_RTP_BYTES)
+                        && ((publisher_nack && logical_rtp_bytes > RTP_SLOT_BYTES)
                             || stream.retired_repair(header.ssrc)
                             || !rtx_payload
                             || !stream.receive_traffic.accepts_rtx_for(pt)))
@@ -1924,6 +1930,15 @@ impl Session {
 
         // Probe packets (SSRC 0) contain only padding, no real media to process
         if ssrc.is_probe() {
+            return;
+        }
+
+        // Go checks bucket capacity after RTPStats and NACK processing.
+        // Even an unbufferable primary can complete a pending FEC window.
+        if publisher_nack && logical_rtp_bytes > MAX_BUFFERED_RTP_BYTES {
+            if let Some((ssrc, wire)) = fec_media {
+                self.fec.push_media(ssrc, wire, stream.video_source_capacity());
+            }
             return;
         }
 
@@ -5576,9 +5591,17 @@ mod tests {
         repair.pop();
         feed(&mut session, true, 15, &repair);
         assert_eq!(pending(&mut session), None);
-        assert!(session.pending_packet.take().is_some());
+        assert!(session.pending_packet.is_none());
         let filled = session.streams.take_receive_traffic().pop().unwrap();
         assert_eq!((filled.packets, filled.bytes), (6, 1569));
+
+        // Both packets count as received. Only the first fits the bucket.
+        feed(&mut session, false, 105, &[0x10; 1498 - 12]);
+        assert!(session.pending_packet.take().is_some());
+        feed(&mut session, false, 106, &[0x10; 1499 - 12]);
+        assert!(session.pending_packet.is_none());
+        let counted = session.streams.take_receive_traffic().pop().unwrap();
+        assert_eq!((counted.packets, counted.bytes), (8, 4566));
 
         // Actual authenticated blank RTX and truncated repair both carry TWCC.
         // They are not logical media, but dropping their transport feedback
