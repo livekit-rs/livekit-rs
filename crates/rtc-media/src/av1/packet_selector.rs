@@ -76,10 +76,16 @@ impl Selector {
     }
 
     pub fn restart(&mut self) {
+        self.selected_targets = None;
+        self.reset_source();
+    }
+
+    // A DD generation change resets source dependencies, but Go retains
+    // the subscriber's outgoing mask until the selected layer changes.
+    fn reset_source(&mut self) {
         self.decodable = 0;
         self.target_layers.clear();
         self.active_targets = 0;
-        self.selected_targets = None;
         self.marker_timestamp = 0;
         self.state = Default::default();
         self.valid = false;
@@ -101,7 +107,7 @@ impl Selector {
             .generation
             .is_none_or(|current| parsed.generation > current)
         {
-            self.restart();
+            self.reset_source();
             self.generation = Some(parsed.generation);
         }
         if !self.valid && dd.attached.is_none() {
@@ -487,6 +493,12 @@ fn delayed_frame_uses_subscriber_templates_after_target_count_changes() {
 
 #[test]
 fn same_layer_structure_change_preserves_selected_target_mask() {
+    check_same_layer_mask(false);
+    check_same_layer_mask(true);
+}
+
+#[cfg(test)]
+fn check_same_layer_mask(restart: bool) {
     use super::{PacketReceiver, RawDescriptor};
     let mut rx = PacketReceiver::default();
     let mut selector = Selector::default();
@@ -501,7 +513,10 @@ fn same_layer_structure_change_preserves_selected_target_mask() {
     ].into_iter().enumerate() {
         let mut ext = str0m::rtp::ExtensionValues::default();
         ext.user_values.set(RawDescriptor(Arc::from(raw)));
-        let parsed = rx.parse(&ext, i as u64 + 1, now, false).unwrap();
+        let mut parsed = rx.parse(&ext, i as u64 + 1, now, false).unwrap();
+        if restart && i > 0 {
+            parsed.generation += 1;
+        }
         let selected = selector.select(&parsed, 0, 0, true, 0, (i as u64 + 1) * 3000).unwrap();
         if i < 2 {
             assert_eq!(&*selected.descriptor, raw);
