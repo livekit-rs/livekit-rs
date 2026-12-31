@@ -747,20 +747,23 @@ impl DownTrack {
             self.start_layers = std::array::from_fn(|i| available[i] && configured[i]);
         }
         let t = if self.is_video() {
-            // A cooperative no-op keeps the committed selector target. A
-            // tracker gap alone must not trigger PauseOnDowngrade or block
-            // RTX for a locked layer while a lower encoding remains active.
-            let retained = self.allocation_deficient
+            // A cooperative no-op keeps the committed selector target, even
+            // before lock. A tracker gap must not cancel its keyframe retry
+            // or switch RTX policy before a new allocation is committed.
+            let grant = self.last_grant.spatial;
+            if self.allocation_deficient
                 && self.last_grant.valid()
-                && self.last_grant.spatial == self.current
-                && self.current <= max;
-            // AllocateOptimal also retains a dry receiver, even on overshoot.
-            if max >= 0
+                && (grant == self.target || grant == self.current)
+                && grant <= max
+                && configured.get(grant as usize) == Some(&true)
+            {
+                grant
+            } else if max >= 0
                 && (0..=self.alloc_cap.min(MAX_SPATIAL)).contains(&self.current)
                 && configured[self.current as usize]
-                && (retained
-                    || !(0..3).any(|i| configured[i] && available[i] && (!svc || i as i32 <= max)))
+                && !(0..3).any(|i| configured[i] && available[i] && (!svc || i as i32 <= max))
             {
+                // AllocateOptimal also retains a dry receiver, even on overshoot.
                 self.current
             } else if svc {
                 // VP9 and dependency-descriptor selectors forbid overshoot.
@@ -4279,6 +4282,33 @@ mod tests {
         assert!(!down.take_layer_pli(due));
         down.commit_one_dd_selection(2, 0, due);
         assert_eq!(down.layer_lock_deadline(), None);
+    }
+
+    #[test]
+    fn deficient_pending_upgrade_keeps_request_across_tracker_gap() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        d.alloc_cap = 1;
+        d.allocation_deficient = true;
+        d.last_grant = crate::allocator::LayerGrant { spatial: 1, temporal: 0 };
+        d.refresh_target([true; 3], [true; 3]);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        assert_eq!((d.current, d.target), (0, 1));
+        d.next_pli_at = Some(now);
+        assert!(!d.refresh_target([true, false, true], [true; 3]));
+        assert_eq!(d.next_pli_at, Some(now));
+        assert!(d.wants_keyframe());
+        assert_eq!(d.rtx_max_spatial(), Some(0));
+        assert_eq!(d.on_frame(1, true, now), Forward::Send { resumed: false });
+        assert_eq!(d.rtx_max_spatial(), Some(1));
+        assert!(!d.wants_keyframe());
+
+        // A lower subscription ceiling still takes effect immediately.
+        d.max_spatial = 0;
+        assert!(d.refresh_target([true; 3], [true; 3]));
+        assert_eq!(d.target, 0);
+        assert_eq!(d.rtx_max_spatial(), Some(INVALID_SPATIAL));
     }
 
     #[test]
