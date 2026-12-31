@@ -242,6 +242,9 @@ fn report_after(
         let queued = first_fragment && profile == ReportProfile::UnassembledVp8;
         let received_at = if queued {
             thread_local! { static DISPATCH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+            // The first VP8 fragment also replaces a stale codec hint. Its
+            // new temporal sampling clock starts when the receiver binds.
+            engine.ups.get_mut(ui).unwrap().set_mime("video/VP9", now - Duration::from_millis(40));
             DISPATCH.set(Some(now));
             engine.allocator_estimate_clock = Some(|| DISPATCH.get().unwrap());
             now - Duration::from_millis(40)
@@ -260,6 +263,7 @@ fn report_after(
             engine.allocator_estimate_clock = None;
             let up = engine.ups.get(ui).unwrap();
             assert_eq!(up.next_bitrate_report(), Some(now + Duration::from_millis(125)));
+            assert_eq!(up.next_temporal_sample(), Some(now + Duration::from_secs(1)));
             assert!(up.layer_available(0, now + Duration::from_millis(980)));
         }
         if first_fragment {

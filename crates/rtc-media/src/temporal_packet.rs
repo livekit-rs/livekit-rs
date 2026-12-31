@@ -300,7 +300,12 @@ impl Receivers {
     }
 }
 impl MediaEngine {
-    pub(crate) fn observe_temporal_packet(&mut self, tid: TransportId, data: &MediaPacket) {
+    pub(crate) fn observe_temporal_packet(
+        &mut self,
+        tid: TransportId,
+        data: &MediaPacket,
+        now: std::time::Instant,
+    ) {
         // Padding carries no codec observation. Original Buffer drops it before
         // codec-change and FPS parser consumers, even if its wire PT differs.
         if data.packet.payload.is_empty() {
@@ -339,7 +344,9 @@ impl MediaEngine {
         // MediaTrack's OnFpsChanged revisits subscriptions made before the
         // receiver had enough pictures to measure the temporal layers.
         if !completed && up.source_rates.encodings[index].calculated {
-            self.on_receiver_fps_changed(ui, data.packet.timestamp);
+            // The FPS estimate uses the RTP clock, but settings take effect
+            // when the receiver completes the calculation, after any queue delay.
+            self.on_receiver_fps_changed(ui, now);
         }
     }
 

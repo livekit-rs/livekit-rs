@@ -149,6 +149,14 @@ impl MediaEngine {
                 }
                 continue;
             };
+            // Traffic polling can bind or restart the video receiver before
+            // its queued MediaPacket is dispatched. Start receiver timers on
+            // the processing clock while keeping traffic windows on ingress.
+            let now = if snapshot.codec.is_some_and(|codec| codec.is_video()) {
+                self.allocator_estimate_clock.map_or(now, |clock| clock())
+            } else {
+                now
+            };
             if let Some(old) = snapshot.restarted_from {
                 for window in self.receiver_traffic.windows.values_mut() {
                     window.pending.remove(&old);

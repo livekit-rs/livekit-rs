@@ -1527,7 +1527,7 @@ impl MediaEngine {
                     // Do this before the first fragment arms the new one, even
                     // if the picture never reaches frame assembly.
                     if codec.is_video() && !up.mime.eq_ignore_ascii_case(mime) {
-                        up.set_mime(mime, data.packet.timestamp);
+                        up.set_mime(mime, now);
                     }
                     keyframe_packet = match codec {
                         str0m::format::Codec::H264 => crate::dd_fallback::h264_seed(&data.packet.payload),
@@ -1558,10 +1558,10 @@ impl MediaEngine {
                     data.params.spec().codec,
                     str0m::format::Codec::Av1 | str0m::format::Codec::Vp9
                 ) {
-                    self.observe_temporal_packet(tid, &data);
+                    self.observe_temporal_packet(tid, &data, now);
                     self.on_av1_packet(tid, data, now);
                 } else if data.params.spec().codec == str0m::format::Codec::Vp8 {
-                    self.observe_temporal_packet(tid, &data);
+                    self.observe_temporal_packet(tid, &data, now);
                     self.on_vp8_dd_packet(tid, &data, now);
                 } else if matches!(
                     data.params.spec().codec,
@@ -1599,7 +1599,7 @@ impl MediaEngine {
                             ).apply(self, ui, now, false);
                         }
                         if codec == str0m::format::Codec::H265 {
-                            self.observe_temporal_packet(tid, &data);
+                            self.observe_temporal_packet(tid, &data, now);
                         }
                     }
                 }
