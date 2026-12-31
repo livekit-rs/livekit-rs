@@ -53,15 +53,17 @@ impl Selector {
         })
     }
 
-    fn update_decodable(&mut self, parsed: &Parsed) {
+    fn update_decodable(&mut self) {
         // A rejected packet can break the last usable chain. Update sync
         // before returning, even if the forwarded spatial layer did not move.
         self.decodable = 0;
+        let Some(structure) = &self.state.source_structure else {
+            return;
+        };
         for (target, &(s, _)) in self.target_layers.iter().enumerate() {
             if self.active_targets & (1 << target) != 0
-                && (parsed.structure.chains == 0
-                    || parsed
-                        .structure
+                && (structure.chains == 0
+                    || structure
                         .protected_by_chain
                         .get(target)
                         .and_then(|index| self.state.source_chains.get(*index))
@@ -149,14 +151,22 @@ impl Selector {
         let closed_upgrade = current >= 0
             && i32::from(dd.dependency.spatial) > current
             && timestamp <= self.marker_timestamp;
-        let admitted =
-            self.state
-                .observe_integrity(&picture, spatial, temporal, dropped, Some(parsed.frame));
-        if admitted && closed_upgrade {
+        // A restart can reuse a keyframe number with a different chain layout.
+        // Apply mask changes, but never advance chains from incompatible diffs.
+        let incompatible = !parsed.structure_updated
+            && dd.dependency.chains.len() != self.state.source_chains.len();
+        let admitted = self.state.observe_integrity(
+            &picture,
+            spatial,
+            temporal,
+            dropped || incompatible,
+            Some(parsed.frame),
+        );
+        if incompatible || (admitted && closed_upgrade) {
             self.state.record_source_decision(parsed.frame, false);
         }
         if !admitted || closed_upgrade {
-            self.update_decodable(parsed);
+            self.update_decodable();
             return None;
         }
         let (selected_spatial, selected_temporal) = *self.state.selected_layers.get(&dd.frame)?;
@@ -177,7 +187,7 @@ impl Selector {
             self.state
                 .record_source_decision(parsed.frame, descriptor.is_some());
         }
-        self.update_decodable(parsed);
+        self.update_decodable();
         let descriptor = descriptor?;
         let marker = marker || (dd.last && dd.dependency.spatial == selected_spatial);
         if marker {
@@ -393,4 +403,31 @@ fn late_generation_uses_current_decision_window_without_restarting() {
         // Only a frame inside the evicted range bypasses keyframe validation.
         assert_eq!(send(&parse(&mut current, 3001, false, 1)), start == 1);
     }
+}
+
+#[test]
+fn mismatched_chain_count_drops_only_the_incompatible_frame() {
+    use super::{PacketReceiver, RawDescriptor};
+    let now = std::time::Instant::now();
+    let parse = |rx: &mut PacketReceiver, raw: &[u8], generation| {
+        let mut ext = str0m::rtp::ExtensionValues::default();
+        ext.user_values.set(RawDescriptor(Arc::from(raw)));
+        let mut packet = rx.parse(&ext, raw[2].into(), now, false).unwrap();
+        packet.generation = generation;
+        packet
+    };
+    let mut selector = Selector::default();
+    let mut old = PacketReceiver::default();
+    let mut current = PacketReceiver::default();
+    let key = parse(&mut old, &[0xc0, 0, 1, 0x80, 1, 0xba, 0x22, 0, 0], 0);
+    let delayed = parse(&mut old, &[0xc0, 0, 2], 0);
+    let restart = parse(&mut current, &[0xc0, 0, 1, 0x80, 1, 0xba, 0x20], 1);
+    let next = parse(&mut current, &[0xc0, 0, 3], 1);
+    for packet in [&key, &restart] {
+        assert!(selector.select(packet, 0, 0, true, 0, 3000).is_some());
+    }
+    assert!(selector.select(&delayed, 0, 0, true, 0, 6000).is_none());
+    assert_eq!(selector.state.source_decisions.get(2), Decision::Dropped);
+    assert_eq!(selector.layer_locked(0), Some(true));
+    assert!(selector.select(&next, 0, 0, true, 0, 9000).is_some());
 }
