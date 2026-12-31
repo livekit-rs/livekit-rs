@@ -134,12 +134,12 @@ impl Room {
         {
             return;
         }
-        self.data_bytes_in = self.data_bytes_in.wrapping_add(payload.len() as u64);
-        self.data_packets_in = self.data_packets_in.wrapping_add(1);
         if label == "_data_track" {
             self.data_track_received(sid, payload);
             return;
         }
+        self.data_bytes_in = self.data_bytes_in.wrapping_add(payload.len() as u64);
+        self.data_packets_in = self.data_packets_in.wrapping_add(1);
         // A consumed RPC response or dropped payload still advances the reliable
         // stream. Replayed envelopes must not repeat adapter side effects.
         let envelope_sequence = if kind == DataKind::Reliable {

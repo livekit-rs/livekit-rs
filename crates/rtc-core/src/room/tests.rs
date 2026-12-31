@@ -4855,6 +4855,27 @@ fn data_track_self_subscription_requires_explicit_request_and_forwards() {
 }
 
 #[test]
+fn data_track_ingress_counts_only_parsed_packets_for_published_handles() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    activate_data_participant(&mut room, &publisher.sid, now);
+    room.handle_request(
+        &publisher.sid,
+        SessionGeneration::default(),
+        SessionRequest::PublishDataTrack(data_publish(500, "position")),
+        now,
+    );
+    let packet = data_packet(500);
+    for raw in [&packet[..11], &data_packet(501)[..]] {
+        room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", raw);
+        assert_eq!(room.data_traffic_in(), (0, 0));
+    }
+    // A published track contributes traffic even when nobody is subscribed.
+    room.data_received(&publisher.sid, DataKind::Lossy, "_data_track", &packet);
+    assert_eq!(room.data_traffic_in(), (packet.len() as u64, 1));
+}
+
+#[test]
 fn data_track_raw_routing_rewrites_only_subscriber_handle_and_honors_unsubscribe() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();

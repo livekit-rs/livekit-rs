@@ -486,8 +486,8 @@ impl Room {
         self.data.user_payload_decoder()
     }
 
-    /// Room-lifetime data-channel bytes and message count, including malformed
-    /// accepted messages. Transport/SCTP framing and denied senders are excluded.
+    /// Ordinary data messages count before decoding. Data-track packets count
+    /// only after parsing and matching a published handle. Excludes SCTP framing.
     pub fn data_traffic_in(&self) -> (u64, u64) {
         (self.data_bytes_in, self.data_packets_in)
     }

@@ -666,6 +666,10 @@ impl Room {
         else {
             return;
         };
+        // Go DataTrack.HandlePacket accounts the original wire size once,
+        // after handle lookup and before any subscriber-specific rewrites.
+        self.data_bytes_in = self.data_bytes_in.wrapping_add(payload.len() as u64);
+        self.data_packets_in = self.data_packets_in.wrapping_add(1);
         let recipients: Vec<_> = self
             .participants
             .iter()
