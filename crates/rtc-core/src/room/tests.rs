@@ -5192,6 +5192,43 @@ fn check_subscription_retry(one_shot: bool) {
 }
 
 #[test]
+fn subscription_permission_denial_reaches_pending_media_retry() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let sid = room.join(params("viewer", 17, true), now).unwrap().sid;
+    room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, now);
+    let pending = &room.participants[&sid].subscriptions[&track];
+    assert!(pending.desired && !pending.requested && pending.observing_source);
+    assert_eq!(pending.reported_allowed, Some(true));
+    room.take_effects();
+    for allowed in [false, false, true] {
+        room.set_subscription_permission(
+            &owner.sid,
+            SubscriptionPermission {
+                all_participants: allowed,
+                track_permissions: vec![],
+            },
+            now,
+        );
+        let sub = &room.participants[&sid].subscriptions[&track];
+        assert!(sub.desired);
+        assert_eq!(sub.requested, allowed);
+    }
+    let updates = signals_to(&room.take_effects(), &sid)
+        .into_iter()
+        .filter_map(|event| match event {
+            SignalEvent::SubscriptionPermissionUpdate {
+                participant_sid, track_sid, allowed,
+            } if participant_sid == owner.sid && track_sid == track => Some(allowed),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates, [false, true]);
+}
+
+#[test]
 fn subscription_permission_grant_restarts_media_lookup_deadline_once() {
     let (mut room, now) = room();
     let owner = room.join(params("owner", 17, true), now).unwrap();

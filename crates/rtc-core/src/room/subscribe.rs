@@ -644,17 +644,25 @@ impl Room {
         } else {
             let mut resolved = HashMap::new();
             for rule in perm.track_permissions {
-                let identity = match rule.participant_identity.as_ref() {
-                    Some(id) if !id.0.is_empty() => id.clone(),
-                    _ => {
-                        let Some(sid) = rule.participant_sid.as_ref().filter(|s| !s.0.is_empty()) else {
-                            // A malformed entry invalidates the entire replacement.
-                            return;
-                        };
-                        let Some(subscriber) = self.participants.get(sid) else {
-                            continue;
-                        };
-                        subscriber.info.identity.clone()
+                let explicit = rule.participant_identity.as_ref().filter(|id| !id.0.is_empty());
+                let sid = rule.participant_sid.as_ref().filter(|sid| !sid.0.is_empty());
+                let live = sid.and_then(|sid| {
+                    let participant = self.participants.get(sid);
+                    if participant.is_none() {
+                        tracing::warn!(%publisher, %sid, "unknown subscriber in permission update");
+                    }
+                    participant.map(|p| &p.info.identity)
+                });
+                let identity = match (explicit, live) {
+                    (Some(expected), Some(actual)) if expected != actual => {
+                        tracing::error!(%publisher, %expected, %actual, "participant identity mismatch");
+                        expected.clone()
+                    }
+                    (Some(id), _) | (None, Some(id)) => id.clone(),
+                    (None, None) if sid.is_some() => continue,
+                    (None, None) => {
+                        tracing::warn!(%publisher, "subscription permission requires identity or SID");
+                        return;
                     }
                 };
                 // Go keeps only the last rule for each resolved identity.
@@ -678,8 +686,9 @@ impl Room {
                 let wants = self
                     .participants
                     .get(sub_sid)
-                    .and_then(|p| p.subscriptions.get(&track).map(|s| s.requested));
-                let Some(requested) = wants else { continue };
+                    .and_then(|p| p.subscriptions.get(&track))
+                    .map(|s| (s.requested, s.desired && s.observing_source && !s.closing));
+                let Some((requested, watching)) = wants else { continue };
                 // RevokeDisallowedSubscribers skips exempt subscribers outright
                 // (mediatrackreceiver.go:625), so a recorder is neither torn down nor
                 // reported to.
@@ -693,7 +702,9 @@ impl Room {
                 if requested && !allowed {
                     self.revoke_subscription(sub_sid, &track, now);
                     self.report_permission(sub_sid, publisher, &track, false, now);
-                } else if !requested && allowed {
+                } else if !requested && (allowed || watching) {
+                    // Go notifies source observers on denial too. A waiting
+                    // receiver still needs its changed permission signalled.
                     self.resolve_subscription(sub_sid, &track, now);
                 }
             }
