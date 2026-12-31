@@ -1423,6 +1423,9 @@ impl Room {
     ) -> Option<TrackInfo> {
         let (published, changed, info) = {
             let p = self.participants.get_mut(sid)?;
+            // Go dirties the next participant snapshot even on a miss or
+            // repeated mute. The publication's own version stays unchanged.
+            p.mark_dirty();
             let mut pending = None;
             for (req, info) in p.pending_declarations_mut() {
                 if &info.sid == track_sid {
@@ -1434,14 +1437,7 @@ impl Room {
             if let Some(track) = p.published_mut(track_sid) {
                 let changed = track.muted != muted;
                 track.muted = muted;
-                if changed {
-                    track.version.advance();
-                }
-                let info = track.clone();
-                if changed {
-                    p.mark_dirty();
-                }
-                (true, changed, info)
+                (true, changed, track.clone())
             } else {
                 (false, false, pending?)
             }
@@ -1452,11 +1448,14 @@ impl Room {
         {
             watch.muted(muted, now);
         }
-        if published && changed {
+        // Unmuting forces a dynacast refresh even when already unmuted.
+        if published && (changed || !muted) {
             self.media(MediaCommand::SetPublisherMuted {
                 track_sid: track_sid.clone(),
                 muted,
             });
+        }
+        if published && changed {
             self.broadcast_participant(sid, true, false, now);
         }
         Some(info)

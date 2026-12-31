@@ -3165,6 +3165,8 @@ fn signal_request_mute_answers_pending_published_and_unknown_tracks_like_the_bas
             _ => None,
         })
         .expect("pending publication announced");
+    let snapshot = |room: &mut Room| room.get_participant(&Identity::from("mute-pub")).unwrap();
+    let before_pending = snapshot(&mut room).version;
     room.handle_request(
         &publisher.sid,
         publisher.generation,
@@ -3197,6 +3199,7 @@ fn signal_request_mute_answers_pending_published_and_unknown_tracks_like_the_bas
         "pending state is not in the room view"
     );
 
+    assert_eq!(snapshot(&mut room).version, before_pending + 1);
     room.media_arrives(
         RemoteMedia {
             receiver_ssrc: None,
@@ -3216,6 +3219,7 @@ fn signal_request_mute_answers_pending_published_and_unknown_tracks_like_the_bas
     assert_eq!(published, declared, "the pending mute rides into the track");
     assert!(room.participants[&publisher.sid].info.tracks[0].muted);
 
+    let original = snapshot(&mut room);
     room.handle_request(
         &publisher.sid,
         publisher.generation,
@@ -3261,6 +3265,19 @@ fn signal_request_mute_answers_pending_published_and_unknown_tracks_like_the_bas
         "only the admin entrypoint unicasts TrackMuted to the publisher"
     );
 
+    let unmuted = snapshot(&mut room);
+    assert_eq!(unmuted.tracks[0].version, original.tracks[0].version);
+    room.set_track_muted(&publisher.sid, &published, false, now);
+    let repeated = room.take_effects();
+    assert!(signals_to(&repeated, &watcher.sid).is_empty());
+    assert!(repeated.iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SetPublisherMuted { track_sid, muted: false })
+            if track_sid == &published
+    )));
+    let version = snapshot(&mut room).version;
+    assert_eq!(version, unmuted.version + 1);
+
     room.handle_request(
         &publisher.sid,
         publisher.generation,
@@ -3288,6 +3305,7 @@ fn signal_request_mute_answers_pending_published_and_unknown_tracks_like_the_bas
         signals_to(&effects, &watcher.sid).is_empty(),
         "an unknown sid is private to the caller"
     );
+    assert_eq!(snapshot(&mut room).version, version + 1);
 }
 
 #[test]
