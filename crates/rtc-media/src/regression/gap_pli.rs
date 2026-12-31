@@ -308,6 +308,8 @@ fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
         up.publisher_reports[i] = Some((report, now));
         up.one_dd.observe_frame_source(i, *report.ssrc, Some(report));
     }
+    up.observe_frame(1, Some(str0m::media::Rid::from("f")), now);
+    assert_eq!(up.highest_published_rid(), Some(1));
     let restart = now + Duration::from_millis(10);
     let high = Some(str0m::media::Rid::from("f"));
     let mut replacement = up.publisher_report(43).unwrap().0;
@@ -332,6 +334,18 @@ fn detected_restart_preserves_sibling_pli_throttle_and_sender_clock() {
     assert_eq!(up.one_dd.get_report(1), Some(replacement));
     up.publisher_reports[1] = Some((replacement, restart));
     up.detected_source_restart(high, &engine.audio_params, restart);
+    assert_eq!(up.available(restart), [false; 3]);
+    assert_eq!(up.highest_published_rid(), Some(1));
+    let down = engine.downs.get_mut(di).unwrap();
+    down.current = -1;
+    down.max_spatial = 2;
+    down.alloc_cap = 2;
+    down.allow_opportunistic_start = true;
+    down.allocation_deficient = false;
+    down.refresh_up_target(up.available(restart), [true; 3], up);
+    assert_eq!(down.target, 1);
+    up.observe_frame(0, Some(str0m::media::Rid::from("q")), restart);
+    assert_eq!(up.highest_published_rid(), Some(1));
     assert!(up.one_dd.get_report(0).is_some());
     assert!(up.one_dd.get_report(1).is_none());
     assert!(up.publisher_report(42).is_some());

@@ -551,8 +551,13 @@ impl UpTrack {
         self.publisher_reports[restarted] = None;
         self.one_dd.clear_layer_reports(self.tracker_spatial(rid) as usize);
         for (layer, stat) in self.stats.iter_mut().enumerate() {
+            // RemoveAllTrackers clears availability, not the receiver's
+            // published RID history used by a subscriber acquiring a layer.
             let last_pli = stat.last_pli;
-            *stat = Default::default();
+            *stat = LayerStat {
+                rid: stat.rid,
+                ..Default::default()
+            };
             if layer != restarted {
                 stat.last_pli = last_pli;
             }
@@ -585,6 +590,9 @@ impl UpTrack {
     fn reset_receiver_measurements(&mut self, now: Instant) {
         self.max_seen_temporal = None;
         self.svc_published = None;
+        for stat in &mut self.stats {
+            stat.rid = None;
+        }
         self.temporal_sample_at = now;
         self.reset_cost_measurements(now);
     }
@@ -677,6 +685,7 @@ impl UpTrack {
                     })
                 });
                 let last_pli = self.stats.each_ref().map(|stat| stat.last_pli);
+                let published = self.stats.each_ref().map(|stat| stat.rid);
                 for (slot, old) in from.into_iter().enumerate() {
                     if old == Some(slot) {
                         continue;
@@ -688,6 +697,7 @@ impl UpTrack {
                     }
                     self.stats[slot] = Default::default();
                     self.stats[slot].last_pli = old.and_then(|i| last_pli[i]);
+                    self.stats[slot].rid = old.and_then(|i| published[i]);
                     self.trackers[slot].reset();
                     if let Some(tracker) = &mut self.frame_trackers[slot] {
                         tracker.reset();
@@ -2805,10 +2815,13 @@ pub(crate) mod svc_tests {
         let high = Some(Rid::from("f"));
         up.renegotiate_receiver(vec!["q".into(), "f".into()], false, now);
         up.bind_video_source(high, now);
+        up.observe_frame(1, high, now);
         assert_eq!(up.pli_allowed(1, &throttle, now), Some(high));
         let offer = now + Duration::from_millis(500);
         let rids = vec!["q".into(), "h".into(), "f".into()];
         up.renegotiate_receiver(rids.clone(), false, offer);
+        assert_eq!(up.highest_published_rid(), Some(2));
+        assert_eq!(up.available(offer), [false; 3]);
         let due = now + Duration::from_secs(1);
         assert_eq!(up.seed_deadline(), Some(due));
         assert_eq!(up.pli_allowed(2, &throttle, offer), None);
@@ -2817,6 +2830,7 @@ pub(crate) mod svc_tests {
         assert!(up.seed_due(2, due));
         assert_eq!(up.pli_allowed(2, &throttle, due), Some(high));
         up.renegotiate_receiver(rids, true, due);
+        assert_eq!(up.highest_published_rid(), None);
         assert_eq!(up.seed_deadline(), None);
         assert_eq!(up.pli_allowed(2, &throttle, due), Some(high));
     }
