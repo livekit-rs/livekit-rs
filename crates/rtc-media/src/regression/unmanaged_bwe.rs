@@ -896,3 +896,31 @@ fn only_registered_unmanaged_shares_skip_bandwidth_estimation() {
         );
     }
 }
+
+#[test]
+fn bandwidth_pause_updates_subscriber_quality_once_before_next_tick() {
+    use rtc_core::media_api::{MediaEvent, QualityTrack};
+    use rtc_core::model::ConnectionQuality;
+
+    let now = Instant::now();
+    let (mut engine, tid, _, mut peer, _) =
+        fixture(now, FeedbackMode::NativeSendSide, false, false, true);
+    let camera = add_managed_camera(&mut engine, &mut peer, tid, now);
+    let spec = &engine.downs.get(camera).unwrap().spec;
+    let track = QualityTrack::Subscribed(spec.track_sid.clone());
+    let subscriber = spec.subscriber.clone();
+    engine.events.clear();
+    engine.transports.get_mut(&tid).unwrap().bw_override_bps = 500_000;
+    engine.allocate_transport(tid, now);
+    engine.allocate_transport(tid, now + Duration::from_millis(10));
+    assert!(engine.downs.get(camera).unwrap().bw_paused);
+    let updates: Vec<_> = engine.events.iter().filter_map(|event| match event {
+        MediaEvent::TrackQualityChanged(sample) => Some(sample),
+        _ => None,
+    }).collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].participant, subscriber);
+    assert_eq!(updates[0].track, track);
+    assert_eq!(updates[0].quality, ConnectionQuality::Poor);
+    assert_eq!(updates[0].score, crate::quality::mos(30.0));
+}

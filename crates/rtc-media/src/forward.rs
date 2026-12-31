@@ -3782,7 +3782,13 @@ impl MediaEngine {
                 }
                 let cap = d.last_grant.spatial;
                 if cap < 0 {
+                    // A bandwidth pause immediately lowers the Go downtrack score.
+                    // Refresh subscription probes without waiting for the next window.
+                    let before = d.scorer.score();
                     d.pause_video(deficient, events);
+                    if d.negotiated && d.scorer.score() != before {
+                        events.push(d.subscriber_quality_event());
+                    }
                     continue;
                 }
                 let resumed = d.bw_paused;
