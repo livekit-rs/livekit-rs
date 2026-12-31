@@ -638,7 +638,13 @@ fn replay_keeps_sequenced_packets_deduplicated_during_live_fanout() {
 fn active_one_shot_accepts_unlabeled_messages_before_reliable_replay() {
     let (mut room, now) = room();
     let publisher = room.join(params("pub", 17, true), now).unwrap();
-    room.data = Arc::new(SeqData(0));
+    struct Wrapped;
+    impl DataHandler for Wrapped {
+        fn inbound(&self, s: &DataSender<'_>, k: DataKind, l: &str, _: &[u8]) -> DataVerdict {
+            SeqData(0).inbound(s, k, l, b"wrapped")
+        }
+    }
+    room.data = Arc::new(Wrapped);
     room.take_effects();
     let (ordinary, _) = active_but_unreplayed_subscriber(&mut room, now);
     let mut params = params("whip", 17, true);
@@ -668,7 +674,19 @@ fn active_one_shot_accepts_unlabeled_messages_before_reliable_replay() {
             assert!(packets.is_empty());
         } else {
             assert_eq!(packets, vec![b"packet".to_vec()]);
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Media(MediaCommand::ForwardData { writes, .. })
+                    if writes.iter().any(|w| w.to == whip.sid && w.raw
+                        && w.expected_transport == Some(primary))
+            )));
         }
         assert_eq!(queue_state(&room, &whip.sid), (0, 0));
     }
+
+    room.participants.get_mut(&ordinary).unwrap().can_write_reliable = true;
+    room.data_received(&publisher.sid, DataKind::Reliable, "", b"raw");
+    let effects = room.take_effects();
+    assert_eq!(bodies_for(&effects, &ordinary), vec![b"wrapped".to_vec()]);
+    assert_eq!(bodies_for(&effects, &whip.sid), vec![b"raw".to_vec()]);
 }

@@ -7,6 +7,11 @@ use crate::media_api::{DataKind, MediaCommand};
 const CACHE_TTL: Duration = Duration::from_secs(10);
 const CACHE_BYTES: usize = 100_000;
 
+pub(super) struct ParticipantMessage<'a> {
+    sender: &'a ParticipantSid,
+    raw: Option<&'a [u8]>,
+}
+
 struct CachedPacket {
     at: Instant,
     sender: ParticipantSid,
@@ -146,6 +151,9 @@ impl Room {
             };
             self.data.inbound(&sender, kind, label, payload)
         };
+        // Keep the original bytes for one-shot recipients. Other peers need
+        // the adapter's wrapped user packet with the sender identity.
+        let raw = (!matches!(label, "_reliable" | "_lossy")).then_some(payload);
         let DataVerdict::Forward {
             payload,
             destination_identities,
@@ -184,7 +192,7 @@ impl Room {
             return;
         }
         self.route_data(
-            Some((sid, label)),
+            Some(ParticipantMessage { sender: sid, raw }),
             kind,
             payload,
             &destination_identities,
@@ -196,17 +204,15 @@ impl Room {
     /// Deliver to every eligible participant except the sender.
     pub(super) fn route_data(
         &mut self,
-        source: Option<(&ParticipantSid, &str)>,
+        source: Option<ParticipantMessage<'_>>,
         kind: DataKind,
         payload: Vec<u8>,
         destination_identities: &[Identity],
         destination_sids: &[ParticipantSid],
         sequence: u32,
     ) {
-        let sender = source.map(|(sid, _)| sid);
-        // Data-track frames were dispatched before packet routing. Every
-        // other nonstandard label (including the empty string) carries raw data.
-        let unlabeled = source.is_some_and(|(_, label)| !matches!(label, "_reliable" | "_lossy"));
+        let sender = source.as_ref().map(|s| s.sender);
+        let raw = source.and_then(|s| s.raw);
         let sequenced = sequence != 0;
         let targeted = !destination_identities.is_empty() || !destination_sids.is_empty();
         let recipients: Vec<ParticipantSid> = self
@@ -248,8 +254,21 @@ impl Room {
                 let p = self.participants.get_mut(&to).expect("captured recipient");
                 // Go SendDataMessageUnlabeled checks only ACTIVE on a one-shot
                 // receiver. Its raw writer does not depend on reliable replay.
-                let raw_delivery = unlabeled && p.capabilities.one_shot;
-                if !raw_delivery && !p.can_write_reliable && !p.joining_replay_in_progress {
+                if p.capabilities.one_shot
+                    && let Some(bytes) = raw
+                {
+                    if p.is_active() {
+                        forwarded.push(crate::media_api::DataWrite {
+                            raw: true,
+                            to,
+                            kind,
+                            payload: bytes.to_vec(),
+                            expected_transport: Some(p.primary),
+                        });
+                    }
+                    continue;
+                }
+                if !p.can_write_reliable && !p.joining_replay_in_progress {
                     // v1.14.1 `participant.go:4612-4616`: only a server-originated message may
                     // occupy the unsequenced join queue. A publisher's forward is attributed --
                     // `room.go:2380` passes `dp.GetParticipantSid()`, which `participant.go:2693`
@@ -274,6 +293,7 @@ impl Room {
             };
             if sender.is_some() {
                 forwarded.push(crate::media_api::DataWrite {
+                    raw: false,
                     to,
                     kind,
                     payload: data,
@@ -336,6 +356,7 @@ impl Room {
         let writes = pending
             .into_iter()
             .map(|payload| crate::media_api::DataWrite {
+                raw: false,
                 to: sid.clone(),
                 kind: DataKind::Reliable,
                 payload,

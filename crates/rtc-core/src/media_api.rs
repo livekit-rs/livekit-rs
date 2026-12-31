@@ -70,6 +70,8 @@ impl DataKind {
 
 #[derive(Clone, Debug)]
 pub struct DataWrite {
+    /// Original unlabeled bytes for a one-shot peer. Never decode as a DataPacket.
+    pub raw: bool,
     pub to: ParticipantSid,
     pub kind: DataKind,
     pub payload: Vec<u8>,

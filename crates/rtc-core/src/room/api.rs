@@ -478,6 +478,7 @@ impl Room {
                         || sids.contains(&p.info.sid))
             })
             .map(|(sid, p)| crate::media_api::DataWrite {
+                raw: false,
                 to: sid.clone(),
                 kind,
                 payload: payload.clone(),

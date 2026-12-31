@@ -21,6 +21,7 @@ pub(crate) struct Batch {
 struct Write {
     id: u64,
     value: DataWrite,
+    message_bytes: usize,
     target: Option<(TransportId, ChannelId)>,
     begun: bool,
     replay: bool,
@@ -118,6 +119,7 @@ impl MediaEngine {
                         id.checked_add(1).expect("data write identity exhausted");
                     let mut write = Write {
                         id,
+                        message_bytes: value.payload.len(),
                         value,
                         target: None,
                         begun: false,
@@ -175,6 +177,7 @@ impl MediaEngine {
         // the raw stream lock) is never re-blocked by a later replay.
         if !write.begun
             && !write.replay
+            && !write.value.raw
             && write.value.kind == DataKind::Reliable
             && self
                 .data_replays
@@ -240,7 +243,10 @@ impl MediaEngine {
             };
             // Resolve once after admission so retries reuse the same raw bytes.
             // Keep the full envelope for the room's joining replay queue.
-            if t.spec.one_shot {
+            if write.value.raw && !t.spec.one_shot {
+                return true;
+            }
+            if t.spec.one_shot && !write.value.raw {
                 let Some(raw) = (self.user_payload_decoder)(&write.value.payload) else {
                     return true;
                 };
@@ -331,7 +337,7 @@ impl MediaEngine {
                 self.accepted_data_out.0 = self
                     .accepted_data_out
                     .0
-                    .saturating_add(write.value.payload.len() as u64);
+                    .saturating_add(write.message_bytes as u64);
                 self.accepted_data_out.1 = self.accepted_data_out.1.saturating_add(1);
             }
             Ok(false) => unreachable!("unbounded aggregate admission cannot return false"),
@@ -367,6 +373,7 @@ impl MediaEngine {
         self.enqueue_data_fanout(
             None,
             vec![DataWrite {
+                raw: false,
                 to: to.clone(),
                 kind,
                 payload: payload.to_vec(),

@@ -11107,6 +11107,19 @@ fn encrypted_data_delivery(one_shot: bool) {
                 engine.send_data(&ParticipantSid::from("PA_test"), DataKind::Reliable, b"reject");
             }
             for raw in values {
+                if one_shot && raw == 0 {
+                    engine.forward_data(
+                        ParticipantSid::from("PA_publisher"),
+                        vec![rtc_core::media_api::DataWrite {
+                            raw: true,
+                            to: ParticipantSid::from("PA_test"),
+                            kind: DataKind::Reliable,
+                            payload: raw.to_le_bytes().to_vec(),
+                            expected_transport: Some(tid),
+                        }],
+                    );
+                    continue;
+                }
                 let mut payload = Vec::new();
                 if one_shot {
                     payload.extend_from_slice(b"user:");
@@ -11131,6 +11144,11 @@ fn encrypted_data_delivery(one_shot: bool) {
         }
         if received.len() == values.len() {
             assert!(sent);
+            // The peer received four bytes per message. Go accounts for
+            // each accepted envelope before conversion, except raw relays.
+            let packets = values.len() as u64;
+            let overhead = if one_shot { (packets - 1) * 5 } else { 0 };
+            assert_eq!(engine.accepted_data_out, (packets * 4 + overhead, packets));
             return;
         }
     }
@@ -13176,6 +13194,7 @@ fn actual_go_fanout_worker_count_and_synchronous_completion() {
                 .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
                 .collect::<Vec<_>>();
             writes.push(DataWrite {
+                raw: false,
                 to: ParticipantSid::from(sid.as_str()),
                 kind: DataKind::Reliable,
                 payload: raw,
