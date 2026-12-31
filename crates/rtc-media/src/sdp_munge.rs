@@ -2846,6 +2846,10 @@ fn fec_mutable_ids(section: &str, consolidated: bool) -> Vec<u8> {
             ids.push(id);
         }
     }
+    // Go zeroExtensions checks membership. Equivalent SDP offers must not
+    // replace the decoder and discard repairs waiting for more media.
+    ids.sort_unstable();
+    ids.dedup();
     ids
 }
 

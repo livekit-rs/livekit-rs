@@ -341,3 +341,34 @@ fn former_primary_cannot_keep_its_decoder_when_reassigned_to_a_repair_role() {
         assert!(!engine.transports[&tid].fec_flows.contains_key(&101));
     }
 }
+
+#[test]
+fn reordered_extmaps_preserve_pending_flexfec_recovery() {
+    use crate::flexfec::tests::{build_fec_payload, mask0_for};
+    use str0m::FecInput;
+
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Single, now);
+    engine.cfg.rtc.flexfec.upstream_enabled = true;
+    let video = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 53\r\na=mid:v\r\na=sendonly\r\n\
+                 a=rtpmap:96 VP8/90000\r\na=rtpmap:53 flexfec-03/90000\r\na=ssrc:101 cname:v\r\n";
+    let twcc = "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n";
+    let abs = "a=extmap:4 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n";
+    let pair = "a=ssrc-group:FEC-FR 101 202\r\n";
+    engine.note_fec_pairs(tid, &format!("{video}{twcc}{abs}{pair}"), true);
+    let first = vec![0x80, 96, 0, 10, 0, 0, 0, 1, 0, 0, 0, 101, 42];
+    let lost = vec![0x80, 96, 0, 11, 0, 0, 0, 2, 0, 0, 0, 101, 77];
+    let mut wire = vec![0x80, 53, 0, 1, 0, 0, 0, 2, 0, 0, 0, 202];
+    wire.extend(build_fec_payload(&[&first, &lost], 10, mask0_for(2), 0, 0, 101));
+    let ssrc = 101u32.into();
+    let mut totals = crate::flexfec::FecStats::default();
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let flow = t.fec_flows.get_mut(&101).unwrap();
+    assert!(flow.ingest(&FecInput::Repair { ssrc, wire }, &mut totals).is_empty());
+
+    engine.note_fec_pairs(tid, &format!("{video}{abs}{twcc}"), true);
+    let t = engine.transports.get_mut(&tid).unwrap();
+    let flow = t.fec_flows.get_mut(&101).unwrap();
+    assert_eq!(flow.ingest(&FecInput::Media { ssrc, wire: first }, &mut totals), vec![lost]);
+}
