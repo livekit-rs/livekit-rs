@@ -15635,3 +15635,45 @@ fn simulated_resume_reuses_negotiated_sender_and_continues_clock() {
     assert_eq!(descriptor_number(down, 2, 8), 1);
     assert!(engine.transports[&tid].pending_single.is_empty());
 }
+
+#[test]
+fn simulated_resume_maps_a_new_rid_using_the_previous_sender_reports() {
+    use str0m::media::{Frequency, MediaTime};
+    let now = Instant::now();
+    let (mut engine, tid, first, _peer, _) = peer_stats_connected_fixture(now);
+    let down = engine.downs.get_mut(first).unwrap();
+    let spec = down.spec.clone();
+    let up = engine.ups.get_mut(down.up).unwrap();
+    let source = up.mid;
+    let time = |ticks| MediaTime::new(ticks, Frequency::NINETY_KHZ);
+    down.observe_reference_layer(0);
+    down.one_dd.start_source(1, 0);
+    down.out_time(time(30_000), now);
+    down.media_sent(96.into(), 96.into());
+    for (layer, ticks) in [(0, 30_000), (2, 90_000)] {
+        let ssrc = layer as u32 + 1;
+        let report = str0m::rtp::rtcp::SenderInfo {
+            ssrc: ssrc.into(),
+            ntp_time: std::time::UNIX_EPOCH + Duration::from_secs(10),
+            rtp_time: time(ticks),
+            sender_packet_count: 1,
+            sender_octet_count: 100,
+        };
+        down.record_reference_source(layer as i32, ssrc);
+        up.one_dd.observe_frame_source(layer, ssrc, Some(report));
+    }
+    engine.retire_publication(&spec.track_sid, false, now);
+    let at = now + Duration::from_millis(100);
+    engine.bind_track(tid, &source.to_string(), spec.track_sid.clone(), at);
+    engine.subscribe(spec.clone(), at);
+    let next = engine.down_by_key[&(spec.subscriber, spec.track_sid)];
+    let down = engine.downs.get_mut(next).unwrap();
+    let sources = &engine.ups.get(down.up).unwrap().one_dd;
+    let mapped = down.map_layer_timestamp(sources, 93_000, 0, 2);
+    assert_eq!(mapped, Some(33_000));
+    assert_eq!(down.one_dd.reference, Some(0));
+    down.resume_packet_clock(time(93_000), mapped, at);
+    assert_eq!(down.out_time(time(93_000), at).numer(), 33_000);
+    down.record_reference_source(2, 99);
+    assert_eq!(down.map_layer_timestamp(sources, 93_000, 0, 2), None);
+}

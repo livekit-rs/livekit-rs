@@ -487,7 +487,7 @@ impl MediaEngine {
             let Some(stream) = direct.stream_tx_by_mid(mid, None) else {
                 continue;
             };
-            if (source_changed || resumed) && down.one_dd.source.is_some() {
+            if (source_changed || resumed) && down.one_dd.reference.is_some() {
                 let mapped = if incomplete {
                     None
                 } else {

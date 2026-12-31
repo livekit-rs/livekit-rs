@@ -10,6 +10,7 @@ use rtc_core::ids::TransportId;
 use rtc_core::media_api::{DownTrackSpec, MediaEvent};
 use rtc_core::model::{StreamState, TrackKind, TrackSettings};
 use str0m::media::{Frequency, MediaTime, Mid, Pt};
+use str0m::rtp::rtcp::SenderInfo;
 
 use crate::layers::{self, INVALID_SPATIAL, MAX_SPATIAL};
 use crate::quality::Scorer;
@@ -292,6 +293,9 @@ pub(crate) struct DownTrack {
     pub current: i32,
     reference_spatial: Option<usize>,
     reference_ssrcs: [Option<u32>; 3],
+    // Per-subscriber reports from the previous publisher, never shared
+    // with new subscribers to the replacement UpTrack.
+    resumed_reports: Option<Box<[Option<SenderInfo>; 3]>>,
     vp8_ids: Vp8Counters,
     // Input picture IDs are extended by the depacketizer and scoped to one source.
     vp8_source_ssrc: Option<u32>,
@@ -356,10 +360,16 @@ pub(crate) struct CachedSender {
     sender_pt: Option<Pt>,
     vp8_ids: Vp8Counters,
     dd_last_frame: Option<u64>,
+    reference_spatial: Option<usize>,
+    reference_offset: Option<u32>,
+    layer_reports: [Option<SenderInfo>; 3],
 }
 
 impl DownTrack {
-    pub(crate) fn cache_sender(&self) -> Option<CachedSender> {
+    pub(crate) fn cache_sender(
+        &self,
+        sources: &crate::one_dd_forward::Sources,
+    ) -> Option<CachedSender> {
         if !self.negotiated || !self.bound_emitted || self.codec_failed || self.close_deadline.is_some() {
             return None;
         }
@@ -375,6 +385,12 @@ impl DownTrack {
             sender_pt: self.sender_pt,
             vp8_ids: self.vp8_ids,
             dd_last_frame: self.one_dd.last_output_frame(),
+            reference_spatial: self.reference_spatial,
+            reference_offset: self.reference_offset,
+            layer_reports: std::array::from_fn(|layer| {
+                self.last_out?;
+                self.layer_report(sources, layer as i32)
+            }),
         })
     }
 
@@ -385,6 +401,13 @@ impl DownTrack {
         self.sender_pt = cached.sender_pt;
         self.vp8_ids = cached.vp8_ids;
         self.one_dd.seed_output_frame(cached.dd_last_frame);
+        self.reference_spatial = cached.reference_spatial;
+        self.reference_offset = cached.reference_offset;
+        self.one_dd.reference = cached.reference_spatial.map(|layer| layer as i32);
+        if cached.layer_reports.iter().any(Option::is_some) {
+            self.reference_ssrcs = cached.layer_reports.map(|report| report.map(|sr| *sr.ssrc));
+            self.resumed_reports = Some(Box::new(cached.layer_reports));
+        }
         self.resync = true;
         if self.sender_pt.is_some() {
             self.startup_left = Some(0);
@@ -466,6 +489,7 @@ impl DownTrack {
             current: INVALID_SPATIAL,
             reference_spatial: None,
             reference_ssrcs: [None; 3],
+            resumed_reports: None,
             vp8_ids: Vp8Counters::default(),
             vp8_source_ssrc: None,
             vp8_restart_pending: false,
@@ -717,6 +741,9 @@ impl DownTrack {
     pub(crate) fn record_reference_source(&mut self, spatial: i32, ssrc: u32) {
         if let Some(source) = self.reference_ssrcs.get_mut(spatial as usize) {
             *source = Some(ssrc);
+            if let Some(reports) = &mut self.resumed_reports {
+                reports[spatial as usize] = None;
+            }
         }
     }
 
@@ -731,6 +758,7 @@ impl DownTrack {
         self.reference_spatial = None;
         self.reference_offset = None;
         self.reference_ssrcs = [None; 3];
+        self.resumed_reports = None;
         self.last_pt = None;
         self.one_dd.restart_receiver();
     }
@@ -1035,6 +1063,19 @@ impl DownTrack {
 
     // The upstream cache can outlive a subscription or receiver restart.
     // Go maps across layers only after this forwarder received both SRs.
+    fn layer_report(
+        &self,
+        sources: &crate::one_dd_forward::Sources,
+        layer: i32,
+    ) -> Option<SenderInfo> {
+        let ssrc = (*self.reference_ssrcs.get(layer as usize)?)?;
+        // A frame can expose a replacement SSRC before its RTCP event.
+        // Never fall back to the previous report across a known mismatch.
+        sources.get_report(layer)
+            .or_else(|| self.resumed_reports.as_ref()?[layer as usize])
+            .filter(|sr| *sr.ssrc == ssrc)
+    }
+
     pub(crate) fn map_layer_timestamp(
         &self,
         sources: &crate::one_dd_forward::Sources,
@@ -1045,16 +1086,10 @@ impl DownTrack {
         if reference == target {
             return Some(input);
         }
-        let report = |layer: i32| {
-            // A frame snapshot can populate the shared cache for a replacement
-            // SSRC before this subscriber receives that source's RTCP event.
-            let ssrc = self.reference_ssrcs.get(layer as usize).copied().flatten()?;
-            sources.get_report(layer).filter(|sr| *sr.ssrc == ssrc)
-        };
         Some(crate::one_dd_forward::reference_timestamp(
             input,
-            report(reference)?,
-            report(target)?,
+            self.layer_report(sources, reference)?,
+            self.layer_report(sources, target)?,
         ))
     }
 

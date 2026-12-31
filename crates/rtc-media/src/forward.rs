@@ -435,7 +435,9 @@ impl MediaEngine {
 
     fn remove_down_inner(&mut self, di: usize, now: Instant, resume: bool) {
         // Both retirement and the next bind reset the stream's report source.
-        let mut cached = self.downs.get(di).filter(|_| resume).and_then(|d| d.cache_sender());
+        let mut cached = self.downs.get(di).filter(|_| resume).and_then(|d| {
+            d.cache_sender(&self.ups.get(d.up)?.one_dd)
+        });
         if let Some(sender) = &mut cached
             && let Some(tid) = self.downs.get(di).and_then(|d| d.transport)
             && let Some(t) = self.transports.get_mut(&tid)
