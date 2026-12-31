@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -228,6 +228,8 @@ struct SourceHistory {
     sample_padding: u64,
     // (rate, bucket head) before the first frame supplies the buffer policy.
     pending_growth: Vec<(u64, u64)>,
+    // Late ordinal -> number of completed rate samples that raised the peak.
+    pending_repairs: BTreeMap<u64, usize>,
     bucket_head: u64,
     slots: u64,
     audio: bool,
@@ -276,6 +278,10 @@ impl SourceHistory {
         };
         Some(sn.saturating_sub(skipped))
     }
+
+    // Rate samples span at most one RTP cycle. Round up to cover both
+    // allocation steps, even when forwarding never starts.
+    const MAX_GROWN: u64 = 65536_u64.div_ceil(300) * 300;
 
     fn observe(&mut self, now: Instant, sn: u64, blank: bool) {
         let advances = self.head.is_none_or(|head| sn > head);
@@ -327,6 +333,21 @@ impl SourceHistory {
                     }
                     self.first_repair = repaired.first().copied();
                 }
+            } else {
+                while self.pending_repairs.first_key_value()
+                    .is_some_and(|(&sn, _)| ordinal - sn >= Self::MAX_GROWN)
+                {
+                    self.pending_repairs.pop_first();
+                }
+            }
+        } else if !blank && self.slots == 0 {
+            // Before the first forwarded frame, track only holes that could
+            // be below the old floor (the smallest initial bucket is audio).
+            if let Some(&(_, head)) = self.pending_growth.last()
+                && head.saturating_sub(ordinal) >= 70
+                && self.bucket_head - ordinal < Self::MAX_GROWN
+            {
+                self.pending_repairs.insert(ordinal, self.pending_growth.len());
             }
         } else if !blank && self.bucket_head - ordinal < self.slots
             && ordinal < self.floor.oldest.load(Ordering::Relaxed)
@@ -372,12 +393,34 @@ impl SourceHistory {
             self.grow(u64::from(bitrate) / 8 / 1200);
             // Go inserts the triggering packet before growing. Replaying the
             // pre-growth floor prevents late binding from reviving old packets.
+            let mut cutoffs = Vec::new();
             for (pps, head) in std::mem::take(&mut self.pending_growth) {
-                self.floor.advance(head.saturating_sub(self.slots - 1));
+                let cutoff = head.saturating_sub(self.slots - 1);
+                self.floor.advance(cutoff);
+                if !self.pending_repairs.is_empty() {
+                    cutoffs.push(cutoff);
+                }
                 self.grow(pps);
             }
             let floor = self.bucket_head.saturating_sub(self.slots - 1);
             self.floor.advance(floor);
+            if !self.pending_repairs.is_empty() {
+                // Each repair must survive every eviction since its arrival.
+                cutoffs.push(floor);
+                let mut oldest = floor;
+                for cutoff in cutoffs.iter_mut().rev() {
+                    oldest = oldest.max(*cutoff);
+                    *cutoff = oldest;
+                }
+                let boundary = self.floor.oldest.load(Ordering::Relaxed);
+                let mut repaired = self.floor.repaired.lock().unwrap();
+                for (sn, stage) in std::mem::take(&mut self.pending_repairs) {
+                    if sn < boundary && sn >= cutoffs[stage] {
+                        repaired.insert(sn);
+                    }
+                }
+                self.first_repair = repaired.first().copied();
+            }
         }
         match self.ordinal(sn) {
             Some(ordinal) => SourceWindow {
@@ -638,6 +681,39 @@ mod source_history_tests {
             history.observe(now, 2 * step + 2, false);
             assert!(!repaired.readable());
         }
+    }
+
+    #[test]
+    fn source_history_replays_pre_frame_repairs_at_their_original_capacity() {
+        let now = Instant::now();
+        for (audio, step, limit) in [(false, 300, 512), (true, 70, 128)] {
+            let mut history = SourceHistory::default();
+            history.observe(now, 100, false);
+            history.observe(now + Duration::from_secs(1), 480, false);
+            let late = 480 - step;
+            history.observe(now + Duration::from_secs(1), late, false);
+            let tail = if audio {
+                history.audio_window(limit, 480)
+            } else {
+                history.window(limit, 0, 480)
+            };
+            assert!(tail.earlier(step as usize).readable());
+            assert!(!tail.earlier(step as usize + 1).readable());
+            history.observe(now + Duration::from_secs(1), late + 2 * step, false);
+            assert!(!tail.earlier(step as usize).readable());
+        }
+    }
+
+    #[test]
+    fn later_growth_does_not_revive_an_early_repair() {
+        let mut history = SourceHistory::default();
+        let now = Instant::now();
+        history.observe(now, 100, false);
+        history.observe(now + Duration::from_secs(1), 480, false);
+        history.observe(now + Duration::from_secs(1), 180, false);
+        history.observe(now + Duration::from_secs(2), 1100, false);
+        assert!(!history.window(1000, 0, 180).readable());
+        assert_eq!(history.slots, 900);
     }
 
     #[test]
