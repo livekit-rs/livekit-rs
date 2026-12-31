@@ -3647,10 +3647,23 @@ fn publisher_mute_reallocates_without_a_new_estimate_and_respects_subscriber_mut
     let now = Instant::now();
     let (mut engine, tid, di) = peer_stats_allocation_fixture(now);
     let sid = engine.downs.get(di).unwrap().spec.track_sid.clone();
+    let mid = engine.downs.get(di).unwrap().mid.unwrap();
+    assert_eq!(engine.downs.get(di).unwrap().target, 0);
     engine.set_publisher_muted(&sid, true, now);
     assert_eq!(engine.transports[&tid].allocated_bps, 0);
+    // A late subscriber PLI must not throttle retransmissions on a muted grant.
+    engine.on_keyframe_request(tid, mid, now);
+    let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+    assert!(!api.stream_tx_by_mid(mid, None).unwrap().nack_throttled());
+    let down = engine.downs.get(di).unwrap();
+    assert_eq!(down.target, -1);
+    assert!(down.layer_lock_deadline().is_none());
     engine.set_publisher_muted(&sid, false, now);
     assert_eq!(engine.transports[&tid].allocated_bps, 500_000);
+    assert_eq!(engine.downs.get(di).unwrap().target, 0);
+    engine.on_keyframe_request(tid, mid, now);
+    let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+    assert!(api.stream_tx_by_mid(mid, None).unwrap().nack_throttled());
     engine.set_publisher_muted(&sid, true, now);
     engine.downs.get_mut(di).unwrap().settings.disabled = true;
     engine.on_settings_applied(di, now);
