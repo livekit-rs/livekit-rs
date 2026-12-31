@@ -249,8 +249,8 @@ impl UpTrack {
         if self.kind != TrackKind::Video {
             return;
         }
-        let layer = self.tracker_spatial(rid);
-        let seeder = &mut self.seeders[layer as usize];
+        let layer = self.reference_report_layer(rid).clamp(0, 2) as usize;
+        let seeder = &mut self.seeders[layer];
         if key {
             seeder.window = None;
         } else if !seeder.seen {
@@ -269,16 +269,16 @@ impl UpTrack {
         let reference = self.reference_report_layer(rid).clamp(0, 2) as usize;
         self.publisher_reports[reference] = None;
         self.one_dd.clear_layer_reports(layer);
-        self.stats[layer].last_pli = None;
-        self.seeders[layer] = KeyframeSeeder::default();
+        self.stats[reference].last_pli = None;
+        self.seeders[reference] = KeyframeSeeder::default();
         self.observe_seed_frame(rid, false, now);
     }
 
     pub(crate) fn seed_after_dd_restart(&mut self, rid: Option<Rid>, now: Instant) {
-        let layer = self.tracker_spatial(rid);
+        let layer = self.reference_report_layer(rid).clamp(0, 2) as usize;
         // BufferBase starts a new seeder whenever a DD restart loses its
         // structure, even before a complete frame or a dynacast update.
-        let seeder = &mut self.seeders[layer as usize];
+        let seeder = &mut self.seeders[layer];
         seeder.rid = rid;
         seeder.seen = true;
         seeder.start(now);
@@ -2016,10 +2016,12 @@ impl UpTrack {
         {
             return None;
         }
-        let rid = if shared {
-            None
-        } else if self.seeders[i].seen {
+        // Shared SVC uses one PLI throttle, but the underlying RTP
+        // stream can still be named. Target its observed RID explicitly.
+        let rid = if self.seeders[i].seen {
             self.seeders[i].rid
+        } else if shared {
+            None
         } else {
             s.rid.or_else(|| layers::rid_for_spatial(&self.layers, spatial).map(Rid::from))
         };
@@ -2643,6 +2645,20 @@ pub(crate) mod svc_tests {
         let later = now + Duration::from_secs(10);
         assert_eq!(up.pli_allowed(2, &throttle, later), Some(None));
         assert_eq!(up.pli_allowed(0, &throttle, later), None);
+
+        // A named SVC source still owns buffer zero, even if its RID is
+        // mapped to S2 in the simulcast metadata.
+        let high = Some(Rid::from("f"));
+        up.bind_video_source(high, later);
+        assert_eq!(up.pli_allowed(1, &throttle, later), Some(high));
+        assert_eq!(up.pli_allowed(2, &throttle, later), None);
+        assert!(up.seed_due(0, later + Duration::from_secs(1)));
+        let received = later + Duration::from_secs(1);
+        up.observe_seed_frame(high, true, received);
+        assert!(up.seed_deadline().is_none());
+        up.seed_after_dd_restart(high, received);
+        assert!(up.seed_due(0, received + Duration::from_secs(1)));
+        assert!(!up.seed_due(2, received + Duration::from_secs(1)));
     }
 
     #[test]
