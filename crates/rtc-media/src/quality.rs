@@ -42,6 +42,8 @@ pub(crate) struct SenderFeedback {
     streaming_since: Option<Instant>,
     last_report: Option<Instant>,
     sent: bool,
+    local_range: Option<(u64, u64)>,
+    previous_highest: Option<u64>,
     // Report time, cumulative sequence span, signed loss, padding and feed gaps.
     baseline: Option<(Instant, u32, u32, u64, u64)>,
     latest: Option<(Instant, u32, u32, u64, u64)>,
@@ -52,6 +54,10 @@ pub(crate) struct SenderFeedback {
 }
 
 impl SenderFeedback {
+    pub(crate) fn observe_local_range(&mut self, range: Option<(u64, u64)>) {
+        self.local_range = range;
+    }
+
     pub(crate) fn observe(
         &mut self,
         packets: u64,
@@ -81,6 +87,15 @@ impl SenderFeedback {
         let started = *self.streaming_since.get_or_insert(now);
         // Go only takes a sender snapshot when media is flowing. The first
         // measured span starts at the first packet, not the first report.
+        // DeltaInfoSender returns a local stream even without a receiver
+        // report. Only snapshot while streaming and advance past invalid spans.
+        let local_delta = self.local_range.is_some_and(|(first, highest)| {
+            let span = self.previous_highest.replace(highest).map_or_else(
+                || highest.saturating_sub(first).saturating_add(1),
+                |previous| highest.saturating_sub(previous),
+            );
+            (1..=65536).contains(&span)
+        });
         let previous = self.baseline.unwrap_or((started, 0, 0, 0, 0));
         self.baseline = self.latest;
         // A later poll can correct an earlier loss without new RTX attempts.
@@ -118,7 +133,7 @@ impl SenderFeedback {
                 net,
                 now,
             );
-        } else if now.saturating_duration_since(marker) > Duration::from_secs(30) {
+        } else if !local_delta && now.saturating_duration_since(marker) > Duration::from_secs(30) {
             // Go updateScoreWithAggregate(nil) scores an empty window with
             // no sender-report timestamp, producing POOR rather than LOST.
             scorer.last_rtcp_at = None;
@@ -505,7 +520,10 @@ mod tests {
         let start = Instant::now();
         let mut scorer = Scorer::started("video/VP8", start);
         let mut feedback = SenderFeedback::default();
+        let mut sent = 0;
         let mut tick = |seconds, packets, sequence, report: Option<u64>| {
+            sent += packets;
+            feedback.observe_local_range((sent > 0).then_some((1, sent)));
             let at = start + Duration::from_secs(seconds);
             let rr = report.map(|s| (start + Duration::from_secs(s), sequence, 0, 0, 0));
             feedback.observe(packets, rr, (0, 0, 0, 0));
@@ -514,14 +532,17 @@ mod tests {
         assert_eq!(tick(5, 0, 0, None), MAX_SCORE);
         assert_eq!(tick(10, 50, 0, None), MAX_SCORE);
         assert_eq!(tick(40, 50, 0, None), MAX_SCORE);
-        assert_eq!(tick(45, 50, 0, None), POOR_SCORE);
-        assert_eq!(tick(50, 0, 0, None), POOR_SCORE);
-        assert_eq!(tick(55, 50, 100, Some(54)), POOR_SCORE);
+        assert_eq!(tick(45, 50, 0, None), MAX_SCORE);
+        assert_eq!(tick(50, 0, 0, None), MAX_SCORE);
+        assert_eq!(tick(55, 50, 100, Some(54)), MAX_SCORE);
         let recovered = tick(60, 50, 150, Some(59));
-        assert!(recovered > POOR_SCORE);
+        assert_eq!(recovered, MAX_SCORE);
         assert_eq!(tick(65, 50, 150, Some(64)), recovered);
         assert_eq!(tick(94, 50, 150, Some(64)), recovered);
-        assert_eq!(tick(95, 50, 150, Some(64)), POOR_SCORE);
+        assert_eq!(tick(95, 50, 150, Some(64)), recovered);
+        // No usable local or remote delta. Only now does the timeout apply.
+        assert_eq!(tick(100, 65536, 150, None), recovered);
+        assert_eq!(tick(105, 65537, 150, None), POOR_SCORE);
     }
 
     #[test]

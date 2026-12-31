@@ -2270,7 +2270,13 @@ impl StreamTx {
 
     pub(crate) fn visit_stats(&mut self, snapshot: &mut StatsSnapshot, now: Instant) {
         self.stats.quality_report = self.rr_rtt.quality_report;
-        self.stats.fill(snapshot, self.midrid, now, self.rr_rtt.source_id);
+        self.stats.fill(
+            snapshot,
+            self.midrid,
+            now,
+            self.rr_rtt.source_id,
+            self.rr_rtt.primary_range(),
+        );
     }
 
     pub(crate) fn queue_state(&mut self, now: Instant) -> QueueState {

@@ -152,6 +152,8 @@ pub struct MediaEgressStats {
     pub packets: u64,
     /// Original media packets sent, excluding retransmissions.
     pub primary_packets: u64,
+    /// Inclusive extended primary sequence range, including gaps and padding after media starts.
+    pub primary_range: Option<(u64, u64)>,
     /// Native sender lifetime when the snapshot was taken, even without RTCP.
     pub report_source_id: u64,
     /// Accepted primary RR time, cumulative sequence span (mod 2^32), loss, padding and missing or late feed packets.

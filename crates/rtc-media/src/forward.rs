@@ -3948,6 +3948,7 @@ impl MediaEngine {
         d.egress_packets = s.primary_packets;
         self.io.nacks += s.nacks.saturating_sub(d.egress_nacks);
         d.egress_nacks = s.nacks;
+        d.feedback.observe_local_range(s.primary_range);
         d.feedback.observe(delta, s.quality_report, s.repair_delta);
     }
 }

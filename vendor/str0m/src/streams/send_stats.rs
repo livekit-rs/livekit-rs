@@ -139,6 +139,7 @@ impl StreamTxStats {
         midrid: MidRid,
         now: Instant,
         report_source_id: u64,
+        primary_range: Option<(u64, u64)>,
     ) {
         if self.bytes == 0 {
             return;
@@ -170,6 +171,7 @@ impl StreamTxStats {
                 bytes: self.bytes,
                 packets: self.packets,
                 primary_packets: self.media_packets,
+                primary_range,
                 report_source_id,
                 quality_report: self.quality_report,
                 last_receiver_report: self.last_rr_at,
@@ -377,7 +379,7 @@ mod tests {
         ] {
             stats.update_with_rr(now, 65537.into(), rr(65537, wire));
             let mut snapshot = StatsSnapshot::new(now);
-            stats.fill(&mut snapshot, mid, now, 1);
+            stats.fill(&mut snapshot, mid, now, 1, None);
             let remote = snapshot.egress[&mid].remote.as_ref().unwrap();
             assert_eq!(remote.packets_lost, expected, "wire={wire:#x}");
         }

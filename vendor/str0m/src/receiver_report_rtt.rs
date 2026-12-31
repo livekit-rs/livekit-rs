@@ -91,6 +91,10 @@ impl Default for Tracker {
     }
 }
 impl Tracker {
+    pub(crate) fn primary_range(&self) -> Option<(u64, u64)> {
+        self.first.map(|first| (first, self.highest))
+    }
+
     pub(crate) fn has_primary(&self) -> bool {
         self.first.is_some()
     }
