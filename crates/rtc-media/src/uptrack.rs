@@ -2023,6 +2023,11 @@ impl UpTrack {
         } else {
             s.rid.or_else(|| layers::rid_for_spatial(&self.layers, spatial).map(Rid::from))
         };
+        // A MID-only request is a wildcard in str0m. With negotiated
+        // simulcast RIDs it would select a sibling for a missing layer.
+        if !shared && !self.sdp_rids.is_empty() && rid.is_none() {
+            return None;
+        }
         let result = send(rid)?;
         s.last_pli = Some(now);
         Some(result)
@@ -2743,6 +2748,10 @@ pub(crate) mod svc_tests {
             mid: Duration::from_millis(80),
             high: Duration::ZERO,
         };
+        up.renegotiate_receiver(vec!["q".into(), "f".into()], false, now);
+        // S2 has no buffer yet. A MID-only request would target q instead.
+        assert_eq!(up.pli_allowed(2, &throttle, now), None);
+        up.renegotiate_receiver(vec!["q".into(), "h".into(), "f".into()], false, now);
         for layer in [0, 1, 2] {
             assert!(up.pli_allowed(layer, &throttle, now).is_some());
             let ms = if layer == 1 { 80 } else { 500 };
