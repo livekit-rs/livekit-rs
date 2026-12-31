@@ -2029,12 +2029,16 @@ impl StreamRx {
     }
 
     fn reset_primary_reports(&mut self) {
-        self.stats.loss = None;
-        self.stats.jitter = 0;
         // Keep an empty register object: constructing it from the crypto ROC
         // watermark would mark the very restart packet already received.
-        self.stats.rtt = None;
         self.register = Some(ReceiverRegister::new(None));
+        self.clear_primary_measurements();
+    }
+
+    fn clear_primary_measurements(&mut self) {
+        self.stats.loss = None;
+        self.stats.jitter = 0;
+        self.stats.rtt = None;
         self.admitted_timestamp = None;
         self.last_time = None;
         self.last_clock_rate = None;
@@ -2075,17 +2079,15 @@ impl StreamRx {
         self.previous_ssrc = Some(self.ssrc);
         self.retired_primary_through = None;
         self.reset_publisher_nack();
-        self.stats.rtt = None;
+        self.cname = None;
         self.ssrc = ssrc;
         self.previous_repair = None;
         self.retired_repair = None;
         self.restart_receive_traffic();
 
-        // Reset all SSRC-specific state
+        // The new SSRC initializes its own register on the first packet.
         self.register = None;
-        self.last_time = None;
-        self.last_clock_rate = None;
-        self.last_receiver_report = already_happened();
+        self.clear_primary_measurements();
         self.fir_seq_no = 0;
         self.reset_roc = None;
 
@@ -2259,6 +2261,9 @@ mod tests {
         };
         receive(&mut stream, 65535);
         receive(&mut stream, 65536);
+        stream.stats.update_loss(64);
+        stream.stats.jitter = 900;
+        stream.stats.rtt = Some(Duration::from_millis(30));
         assert!(!stream.change_ssrc(7.into()));
         assert_eq!(stream.media_packets_received(), 2);
         assert!(stream.change_ssrc(8.into()));
@@ -2266,7 +2271,12 @@ mod tests {
         receive(&mut stream, 1);
         assert!(!stream.change_ssrc(7.into()));
         assert_eq!(stream.media_packets_received(), 1);
-        assert_eq!((stream.stats.packets, stream.stats.bytes), (3, 6));
+        let mut snapshot = StatsSnapshot::new(now);
+        stream.visit_stats(&mut snapshot, now, true);
+        let stats = &snapshot.ingress[&stream.midrid];
+        assert_eq!(stats.primary_ssrc, 8);
+        assert_eq!((stats.packets, stats.bytes), (3, 6));
+        assert_eq!((stats.loss, stats.jitter, stats.rtt), (None, 0, None));
     }
 
     #[test]
@@ -2411,6 +2421,30 @@ mod tests {
             stream.bind_audio_nack(!enabled);
             assert_eq!(stream.nack_enabled(), !enabled);
         }
+    }
+
+    #[test]
+    fn cname_follows_primary_ssrc_not_timestamp_or_repair_changes() {
+        let mut stream = stream_with(&[]);
+        let report = |stream: &mut StreamRx, name: &str| {
+            let mut values = ReportList::new();
+            values.push((SdesType::CNAME, name.to_owned()));
+            let sdes = crate::rtp_::Sdes { ssrc: stream.ssrc(), values };
+            stream.handle_rtcp(already_happened(), RtcpFb::SourceDescription(sdes));
+        };
+        report(&mut stream, "previous");
+        stream.reset_detected_source();
+        stream.maybe_reset_rtx(17.into());
+        assert!(!stream.change_ssrc(7.into()));
+        assert_eq!(stream.cname(), Some("previous"));
+
+        assert!(stream.change_ssrc(8.into()));
+        assert_eq!(stream.cname(), None);
+        report(&mut stream, "");
+        assert_eq!(stream.cname(), None);
+        report(&mut stream, "replacement");
+        assert!(!stream.change_ssrc(7.into()));
+        assert_eq!(stream.cname(), Some("replacement"));
     }
 
     fn stream_with(packets: &[(u16, u32)]) -> StreamRx {
