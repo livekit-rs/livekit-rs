@@ -439,6 +439,9 @@ impl Media {
                         .user_values
                         .set(FrameLogicalRtpBytes(dep.logical_rtp_bytes));
                 }
+                if let Some(source) = buf.receive_source {
+                    ext_vals.user_values.set(FrameReceiveSource(source));
+                }
                 return Ok(Some(MediaData {
                     mid: self.mid,
                     pt: *pt,
@@ -494,6 +497,7 @@ impl Media {
 
     pub(crate) fn depayload(
         &mut self,
+        source_id: u64,
         rid: Option<Rid>,
         packet: RtpPacket,
         logical_rtp_bytes: usize,
@@ -518,6 +522,12 @@ impl Media {
 
         let key = (pt, rid);
 
+        // A rebind can preserve both RID and SSRC. Never assemble a frame
+        // from packets belonging to different receive stream generations.
+        let source = (*packet.header.ssrc, source_id);
+        if self.depayloaders.get(&key).is_some_and(|buf| buf.receive_source != Some(source)) {
+            self.reset_depayloaders_for_rid(rid);
+        }
         let exists = self.depayloaders.contains_key(&key);
 
         if !exists {
@@ -557,7 +567,8 @@ impl Media {
                 }
             }
 
-            let buffer = DepacketizingBuffer::new(depack, hold_back);
+            let mut buffer = DepacketizingBuffer::new(depack, hold_back);
+            buffer.receive_source = Some(source);
 
             self.depayloaders.insert((pt, rid), buffer);
         }
@@ -845,6 +856,10 @@ impl Media {
             .filter(|p| self.remote_pts.contains(&p.pt))
             // Map to the first PT found in payload params with RTX
             .find_map(|p| p.resend().map(|_| p.pt))
+    }
+
+    pub(crate) fn reset_depayloaders(&mut self) {
+        self.depayloaders.clear();
     }
 
     pub(crate) fn reset_depayloaders_for_rid(&mut self, rid: Option<Rid>) {

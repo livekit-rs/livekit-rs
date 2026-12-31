@@ -176,6 +176,7 @@ impl LastProcessed {
 
 #[derive(Debug)]
 pub struct DepacketizingBuffer {
+    pub(crate) receive_source: Option<(u32, u64)>,
     hold_back: usize,
     depack: CodecDepacketizer,
     queue: VecDeque<Entry>,
@@ -223,6 +224,7 @@ impl DepacketizingBuffer {
         };
 
         DepacketizingBuffer {
+            receive_source: None,
             hold_back,
             depack,
             queue: VecDeque::new(),

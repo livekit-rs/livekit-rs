@@ -430,7 +430,15 @@ pub struct MediaData {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameLogicalRtpBytes(pub usize);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameReceiveSource(pub (u32, u64));
+
 impl MediaData {
+    /// Original SSRC and receive stream generation at frame assembly.
+    pub fn receive_source(&self) -> Option<(u32, u64)> {
+        self.ext_vals.user_values.get::<FrameReceiveSource>().map(|v| v.0)
+    }
+
     /// Authenticated logical RTP size of the packets retained for this VP9 frame.
     pub fn logical_rtp_bytes(&self) -> Option<usize> {
         self.ext_vals

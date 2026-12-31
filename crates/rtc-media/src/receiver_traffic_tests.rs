@@ -492,7 +492,13 @@ fn queued_media_packet_cannot_bind_codec_after_same_ssrc_restart() {
     authenticated_video(ReceiveCase::Restart);
 }
 
+#[test]
+fn queued_frame_cannot_bind_codec_after_same_ssrc_restart() {
+    authenticated_video(ReceiveCase::RestartFrame);
+}
+
 enum ReceiveCase {
+    RestartFrame,
     Gap,
     Retire,
     Restart,
@@ -533,7 +539,7 @@ fn authenticated_video(case: ReceiveCase) {
                     if primary {
                         sent_primary += 1;
                     }
-                    if primary && matches!(case, ReceiveCase::Restart) {
+                    if primary && matches!(case, ReceiveCase::Restart | ReceiveCase::RestartFrame) {
                         let mid = s.mids[0];
                         let rtc = &mut s.engine.transports.get_mut(&s.tid).unwrap().rtc;
                         rtc.handle_input(Input::Receive(
@@ -543,7 +549,11 @@ fn authenticated_video(case: ReceiveCase) {
                         )).unwrap();
                         s.engine.drive_now(s.tid, now);
                         let index = s.engine.queue.iter().position(|(_, event)| {
-                            matches!(event, str0m::Event::MediaPacket(p) if p.mid == mid)
+                            if matches!(case, ReceiveCase::RestartFrame) {
+                                matches!(event, str0m::Event::MediaData(frame) if frame.mid == mid)
+                            } else {
+                                matches!(event, str0m::Event::MediaPacket(p) if p.mid == mid)
+                            }
                         }).unwrap();
                         let (tid, event) = s.engine.queue.remove(index).unwrap();
                         s.engine.transports.get_mut(&tid).unwrap().rtc.direct_api()

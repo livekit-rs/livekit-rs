@@ -1125,6 +1125,9 @@ impl Session {
 
     pub(crate) fn restart_receive_traffic(&mut self, mid: Mid) {
         self.discard_receiver_feedback(mid);
+        if let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) {
+            media.reset_depayloaders();
+        }
         self.pending_media_packets.retain(|packet| packet.mid != mid);
         for stream in self.streams.streams_rx_by_mid(mid) {
             let ssrc = stream.ssrc();
@@ -1391,6 +1394,7 @@ impl Session {
             packet.header.payload_type = params.pt();
         }
         media.depayload(
+            stream.receive_source_id(),
             rid,
             packet,
             if codec == crate::format::Codec::Vp9 { wire.len() } else { 0 },
@@ -2096,6 +2100,7 @@ impl Session {
                 packet.header.payload_type = packet_params.pt();
             }
             media.depayload(
+                stream.receive_source_id(),
                 stream.rid(),
                 packet,
                 if packet_params.spec().codec == crate::format::Codec::Vp9 {
@@ -2118,6 +2123,7 @@ impl Session {
                 stream.make_rtp_packet(now, rec_header, rec_payload, rec_seq, rec_time);
             let media = self.medias.iter_mut().find(|m| m.mid() == mid).unwrap();
             media.depayload(
+                stream.receive_source_id(),
                 stream.rid(),
                 rec_packet,
                 0,

@@ -1714,8 +1714,11 @@ impl MediaEngine {
                 }
             }
             Event::MediaData(data) => {
-                // SSRC filtering precedes frame assembly. Recheck the RID at delivery.
-                if self.transports.get(&tid)
+                if let Some((ssrc, source_id)) = data.receive_source() {
+                    if !self.current_receive_source(tid, data.mid, data.rid, ssrc, source_id) {
+                        return;
+                    }
+                } else if self.transports.get(&tid)
                     .and_then(|t| t.remote_info.get(&data.mid))
                     .is_some_and(|info| !info.accepts_rid(data.rid))
                 {
