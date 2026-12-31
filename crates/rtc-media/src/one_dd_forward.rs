@@ -51,7 +51,9 @@ impl Sources {
 
     pub(crate) fn bind_frame_source(&mut self, layer: usize, data: &MediaPacket) {
         if self.frame_source_id[layer] != Some(data.source_id) {
-            self.frame_reports[layer] = None;
+            if self.frame_source_id[layer].is_some() {
+                self.frame_reports[layer] = None;
+            }
             self.frame_source_id[layer] = Some(data.source_id);
         }
         self.observe_frame_source(layer, *data.packet.header.ssrc, data.packet.last_sender_info);
@@ -59,6 +61,9 @@ impl Sources {
 
     pub(crate) fn clear_layer_reports(&mut self, layer: usize) {
         self.frame_reports[layer] = None;
+        if self.frame_source_id[layer].is_none() {
+            self.frame_ssrc[layer] = None;
+        }
         if let Some(encoding) = &mut self.encodings[layer] {
             encoding.report = None;
         }
@@ -96,6 +101,13 @@ impl Sources {
     }
 
     pub fn report(&mut self, layer: usize, report: SenderInfo) {
+        // Feedback may precede the first assembled frame. Retain its clock
+        // without claiming packet ownership or creating a DD parser.
+        if self.encodings.get(layer).is_some_and(Option::is_none)
+            && self.frame_ssrc[layer].is_none()
+        {
+            self.frame_ssrc[layer] = Some(*report.ssrc);
+        }
         if self.frame_ssrc.get(layer) == Some(&Some(*report.ssrc)) {
             update_report(&mut self.frame_reports[layer], report);
         }
@@ -142,7 +154,14 @@ impl Sources {
             .as_ref()
             .is_none_or(|encoding| encoding.identity != data.source_id || encoding.ssrc != ssrc)
         {
+            let report = if slot.is_none() && self.frame_source_id[layer].is_none() {
+                self.frame_ssrc[layer] = None;
+                self.frame_reports[layer].take().filter(|sr| *sr.ssrc == ssrc)
+            } else {
+                None
+            };
             *slot = Some(Box::new(Encoding {
+                report,
                 identity: data.source_id,
                 ssrc,
                 ..Encoding::default()

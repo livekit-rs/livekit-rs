@@ -13816,7 +13816,11 @@ fn sender_clock_order_rejects_old_feedback_and_stale_frame_snapshots() {
     };
     let mut sources = crate::one_dd_forward::Sources::default();
     let first = report(42, 20, 0xffff_f000);
-    sources.observe_frame_source(0, 42, Some(first));
+    // An RTCP callback can arrive while the first frame is still assembling.
+    sources.report(0, first);
+    assert_eq!(sources.get_report(0), Some(first));
+    sources.observe_frame_source(0, 42, None);
+    assert_eq!(sources.get_report(0), Some(first));
     sources.report(0, report(42, 19, 0xffff_f100));
     assert_eq!(sources.get_report(0), Some(first));
     sources.observe_frame_source(0, 42, Some(report(42, 21, 0xffff_e000)));
