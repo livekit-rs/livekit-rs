@@ -246,7 +246,9 @@ fn append_room_included(out: &mut String, node_id: &str, included: u32) {
 fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::LifecycleCounters) {
     use rtc_core::room::{DURATION_MS, MAX_METRIC_PROTOCOL, START_MS, SessionTiming};
     const _: () = assert!(MAX_METRIC_PROTOCOL == lk_protocol::CURRENT_PROTOCOL + 32);
-    if s.session_start.is_empty() && s.session_duration.is_empty() && s.pubsub_outcomes.is_empty() {
+    if s.session_start.is_empty() && s.session_duration.is_empty() && s.pubsub_outcomes.is_empty()
+        && s.stream_times.is_empty()
+    {
         return;
     }
     if out.ends_with("# EOF\n") {
@@ -281,6 +283,19 @@ fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::Lifec
             samples(out, name, &key, timing, &rtc_core::room::OUTCOME_MS);
         }
     }
+    let name = "livekit_pubsubtime_ms";
+    if !s.stream_times.is_empty() {
+        out.push_str(&format!("# HELP {name} \n# TYPE {name} histogram\n"));
+        for (labels, timing) in &s.stream_times {
+            // OSS participants have no country assigned by the server.
+            let count = if labels.count >= 100 { "100+".into() } else { labels.count.to_string() };
+            let key = format!(
+                "count=\"{count}\",country=\"\",direction=\"{}\",kind=\"{}\",node_id=\"{node}\",node_type=\"SERVER\",sdk=\"{}\",source=\"{}\",type=\"{}\"",
+                labels.direction, labels.participant, labels.sdk.prom_label(), labels.source, labels.media,
+            );
+            samples(out, name, &key, timing, &rtc_core::room::STREAM_MS);
+        }
+    }
     let name = "livekit_session_start_time_ms";
     if !s.session_start.is_empty() {
         out.push_str(&format!("# HELP {name} \n# TYPE {name} histogram\n"));
@@ -297,6 +312,23 @@ fn append_session_timing(out: &mut String, node: &str, s: &rtc_core::room::Lifec
         }
     }
     out.push_str("# EOF\n");
+}
+
+#[test]
+fn pubsub_time_exports_capped_count_and_go_stream_labels() {
+    let mut stats = rtc_core::room::LifecycleCounters::default();
+    let labels = rtc_core::room::StreamLabels {
+        direction: "subscribe", source: "CAMERA".into(), media: "VIDEO".into(),
+        sdk: rtc_core::session::SdkKind::Go, participant: "STANDARD", count: 100,
+    };
+    let row = stats.stream_times.entry(labels).or_default();
+    row.buckets[3..].fill(1);
+    row.count = 1;
+    row.sum_ms = 681;
+    let mut out = String::from("# EOF\n");
+    append_session_timing(&mut out, "ND", &stats);
+    assert!(out.contains(r#"livekit_pubsubtime_ms_bucket{count="100+",country="",direction="subscribe",kind="STANDARD",node_id="ND",node_type="SERVER",sdk="GO",source="CAMERA",type="VIDEO",le="700"} 1"#));
+    assert_eq!(out.matches("# EOF").count(), 1);
 }
 
 #[test]

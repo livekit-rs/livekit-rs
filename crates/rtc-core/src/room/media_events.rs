@@ -588,6 +588,15 @@ impl Room {
                     .is_some_and(|s| s.requested && !s.closing)
                     && let Some(&kind) = self.track_kinds.get(&track_sid)
                 {
+                    if let Some(track) = self.track_owner.get(&track_sid)
+                        .and_then(|owner| self.participants.get(owner))
+                        .and_then(|p| p.published(&track_sid))
+                    {
+                        let p = &self.participants[&subscriber];
+                        self.lifecycle.record_stream_time(
+                            "subscribe-stream-start", track, p.client.sdk, p.info.kind, 1, elapsed,
+                        );
+                    }
                     self.lifecycle.record_pubsub_time("subscribe-stream-start", kind, true, elapsed);
                 }
             }

@@ -485,10 +485,21 @@ fn actual_publication_and_binding_increment_success_once_without_pending_gauge()
     }, now + Duration::from_millis(50));
     room.subscription_bound(&subscriber.sid, &track, bound);
     room.subscription_bound(&subscriber.sid, &track, bound + Duration::from_secs(1));
+    room.handle_media_event(MediaEvent::SubscriptionStreamStarted {
+        subscriber: subscriber.sid.clone(),
+        track_sid: track.clone(),
+        elapsed: Duration::from_millis(681),
+    }, bound + Duration::from_secs(2));
     let mut node = LifecycleCounters::default();
     let mut previous = LifecycleCounters::default();
     node.accumulate_delta(room.lifecycle_counters(), &mut previous);
     node.accumulate_delta(room.lifecycle_counters(), &mut previous);
+    for (direction, elapsed) in [("publish", 0), ("subscribe", 201), ("subscribe-stream-start", 681)] {
+        let (labels, timing) = node.stream_times.iter().find(|(k, _)| k.direction == direction).unwrap();
+        assert_eq!(labels.source, "MICROPHONE");
+        assert_eq!(labels.count, 1);
+        assert_eq!((timing.count, timing.sum_ms), (1, elapsed));
+    }
     let sample = &node.pubsub_outcomes[&("subscribe", "AUDIO".into(), "success")];
     assert_eq!((sample.count, sample.sum_ms), (1, 201));
     assert_eq!(sample.buckets, [0, 0, 1, 1, 1, 1, 1, 1]);

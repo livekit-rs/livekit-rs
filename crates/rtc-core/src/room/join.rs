@@ -742,6 +742,10 @@ impl Room {
             // charges each declaration, including siblings waiting on the same CID.
             if !publish_canceled {
                 for attempt in pending.clone().chain(p.queued.values().flatten()) {
+                    self.lifecycle.record_stream_time(
+                        "publish", &attempt.info, p.client.sdk, p.info.kind, 1,
+                        now.saturating_duration_since(attempt.created_at),
+                    );
                     self.lifecycle.record_pubsub_time(
                         "publish",
                         attempt.info.kind,

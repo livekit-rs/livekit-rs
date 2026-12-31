@@ -843,6 +843,7 @@ impl Room {
     /// Media bound the down track: TrackSubscribed to the publisher once.
     pub(super) fn subscription_bound(&mut self, subscriber: &ParticipantSid, track_sid: &TrackSid, now: Instant) {
         let publisher = self.track_owner.get(track_sid).cloned();
+        let mut timing = None;
         let (notify_on_bind, mark_on_bind, report) = match self.participants.get_mut(subscriber) {
             Some(p) => {
                 let Some(s) = p.subscriptions.get_mut(track_sid) else {
@@ -856,6 +857,11 @@ impl Room {
                     self.effects.push(Effect::subscription(
                         &self.info, subscriber, track_sid, SubscriptionChange::Requested,
                     ));
+                }
+                // A late bind still has latency, even after a timeout consumed its outcome.
+                if !s.bound && let Some(start) = s.subscribe_at {
+                    s.successful_binds = s.successful_binds.saturating_add(1);
+                    timing = Some((p.client.sdk, p.info.kind, s.successful_binds, start));
                 }
                 if !s.outcome_recorded
                     && let Some(kind) = self.track_kinds.get(track_sid)
@@ -886,6 +892,13 @@ impl Room {
         let Some(publisher) = publisher else {
             return;
         };
+        if let Some((sdk, kind, count, start)) = timing
+            && let Some(track) = self.participants.get(&publisher).and_then(|p| p.published(track_sid))
+        {
+            self.lifecycle.record_stream_time(
+                "subscribe", track, sdk, kind, count, now.saturating_duration_since(start),
+            );
+        }
         if report
             && let Some(owner) = self.participants.get(&publisher)
             && let Some(track) = owner.published(track_sid)

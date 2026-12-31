@@ -1158,6 +1158,9 @@ impl Room {
             // reconnecting later must not hide an already running attempt.
             let start = p.publisher_first_connected_at
                 .map_or(pending.created_at, |at| at.max(pending.created_at));
+            self.lifecycle.record_stream_time(
+                "publish", &track, p.client.sdk, p.info.kind, 1, now.saturating_duration_since(start),
+            );
             self.lifecycle.record_pubsub_time(
                 "publish", track.kind, true, now.saturating_duration_since(start),
             );

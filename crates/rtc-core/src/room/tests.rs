@@ -5388,6 +5388,9 @@ fn check_subscription_retry(one_shot: bool) {
         assert_eq!(timeout, seconds > 15, "elapsed since retry: {seconds}s");
     }
     room.subscription_bound(&sid, &track, retry + Duration::from_secs(17));
+    let timings = room.lifecycle_counters().stream_times;
+    let (_, late) = timings.iter().find(|(key, _)| key.direction == "subscribe").unwrap();
+    assert_eq!((late.count, late.sum_ms), (1, 17_000));
     let outcomes = room.lifecycle_counters().pubsub_outcomes;
     for direction in ["subscribe", "subscribe-stream-start"] {
         let sample = &outcomes[&(direction, "VIDEO".into(), "failure")];

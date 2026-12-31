@@ -41,6 +41,18 @@ pub const DURATION_MS: [f64; 15] = [
     1.440000000000003e+07,
 ];
 
+pub const STREAM_MS: [f64; 7] = [100., 200., 500., 700., 1000., 5000., 10000.];
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StreamLabels {
+    pub direction: &'static str,
+    pub source: String,
+    pub media: String,
+    pub sdk: SdkKind,
+    pub participant: &'static str,
+    pub count: u8,
+}
+
 pub const OUTCOME_MS: [f64; 8] = [100., 200., 500., 1000., 2000., 5000., 10000., 15000.];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +154,7 @@ impl RtcJoinLabels {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LifecycleCounters {
+    pub stream_times: BTreeMap<StreamLabels, SessionTiming<7>>,
     pub pubsub_outcomes: BTreeMap<(&'static str, String, &'static str), SessionTiming<8>>,
     pub session_start: BTreeMap<(Option<i32>, SdkKind, bool), SessionTiming>,
     pub session_duration: BTreeMap<Option<i32>, SessionTiming>,
@@ -195,6 +208,39 @@ impl LifecycleCounters {
             .fold(self.track_subscribe_cancels, |n, (_, count)| {
                 n.saturating_add(*count)
             })
+    }
+
+    pub(super) fn record_stream_time(
+        &mut self,
+        direction: &'static str,
+        track: &crate::model::TrackInfo,
+        sdk: SdkKind,
+        kind: crate::model::ParticipantKind,
+        count: u8,
+        elapsed: std::time::Duration,
+    ) {
+        use crate::model::{ParticipantKind as P, TrackSource as S};
+        let source = match track.source {
+            S::Unknown => "UNKNOWN".into(),
+            S::Camera => "CAMERA".into(),
+            S::Microphone => "MICROPHONE".into(),
+            S::ScreenShare => "SCREEN_SHARE".into(),
+            S::ScreenShareAudio => "SCREEN_SHARE_AUDIO".into(),
+            other => other.as_i32().to_string(),
+        };
+        let participant = match kind {
+            P::Standard => "STANDARD",
+            P::Ingress => "INGRESS",
+            P::Egress => "EGRESS",
+            P::Sip => "SIP",
+            P::Agent => "AGENT",
+            P::Connector => "CONNECTOR",
+            P::Bridge => "BRIDGE",
+        };
+        self.stream_times.entry(StreamLabels {
+            direction, source, media: track.kind.prom_label(), sdk, participant,
+            count: count.min(100),
+        }).or_default().observe(elapsed, &STREAM_MS);
     }
 
     pub(super) fn record_pubsub_time(
@@ -263,6 +309,11 @@ impl LifecycleCounters {
             .accumulate_from(&current.rtc_labels, &previous.rtc_labels);
         self.quality
             .accumulate_delta(&current.quality, &mut previous.quality);
+        SessionTiming::fold(
+            &mut self.stream_times,
+            &current.stream_times,
+            &previous.stream_times,
+        );
         SessionTiming::fold(
             &mut self.pubsub_outcomes,
             &current.pubsub_outcomes,

@@ -38,7 +38,7 @@ use crate::session::{LeaveAction, SignalEvent};
 
 mod lifecycle;
 mod media_rtt;
-pub use lifecycle::{OUTCOME_MS, DURATION_MS, LifecycleCounters, MAX_METRIC_PROTOCOL, START_MS, SessionTiming};
+pub use lifecycle::{StreamLabels, STREAM_MS, OUTCOME_MS, DURATION_MS, LifecycleCounters, MAX_METRIC_PROTOCOL, START_MS, SessionTiming};
 
 pub use api::OpError;
 pub use debug::{DebugParticipantSnapshot, DebugPendingTracks, DebugRoomSnapshot};
