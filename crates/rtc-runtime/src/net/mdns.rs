@@ -192,6 +192,32 @@ fn routes(targets: &[SocketAddr], links: &[Link]) -> Vec<(SocketAddr, Option<Lin
     routes
 }
 
+/// Listen on the group itself so a shared mDNS port does not intercept
+/// unicast traffic belonging to other applications.
+fn group_listener(target: SocketAddr, link: Link) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::for_address(target), Type::DGRAM, None)?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_vendor = "apple")]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&target.into())?;
+    match (target.ip(), link.source) {
+        (IpAddr::V4(group), IpAddr::V4(source)) => {
+            #[cfg(target_os = "linux")]
+            socket.set_multicast_all_v4(false)?;
+            socket.join_multicast_v4(&group, &source)?;
+        }
+        (IpAddr::V6(group), IpAddr::V6(_)) => {
+            #[cfg(target_os = "linux")]
+            socket.set_multicast_all_v6(false)?;
+            socket.join_multicast_v6(&group, link.index)?;
+        }
+        _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+    }
+    UdpSocket::from_std(socket.into())
+}
+
 #[cfg(test)]
 async fn resolve_via(name: &str, timeout: Duration, targets: &[SocketAddr]) -> Option<IpAddr> {
     resolve_on(name, timeout, targets, &[]).await
@@ -223,6 +249,23 @@ pub(crate) async fn resolve_on(
     // Dropping the set cancels outstanding lookups on success or cancellation.
     let mut lookups = tokio::task::JoinSet::new();
     for (target, link) in routes {
+        // Pion reads both multicast answers and direct replies. Join before
+        // sending, but keep the ephemeral socket usable if the port is busy.
+        if let Some(link) = link
+            && let Ok(listener) = group_listener(target, link)
+        {
+            let query = query.clone();
+            lookups.spawn(async move {
+                let mut buf = [0u8; 1500];
+                while Instant::now() < deadline {
+                    let (len, _) = listener.recv_from(&mut buf).await.ok()?;
+                    if let Some(ip) = response_ip(&buf[..len], &query) {
+                        return Some(ip);
+                    }
+                }
+                None
+            });
+        }
         let query = query.clone();
         let questions = questions.clone();
         lookups.spawn(async move {
@@ -619,6 +662,30 @@ mod tests {
                 .iter()
                 .any(|link| link.source == local)
         );
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    async fn accepts_answers_sent_only_to_the_multicast_group() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let links = links(&[ip.into()], true);
+        let group = Ipv4Addr::new(239, 255, 42, 37);
+        let listener = group_listener((group, 0).into(), links[0]).unwrap();
+        let target = SocketAddr::from((group, listener.local_addr().unwrap().port()));
+        let responder = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let (_, peer) = listener.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer.ip(), IpAddr::V4(ip));
+            let sender = UdpSocket::bind((ip, 0)).await.unwrap();
+            socket2::SockRef::from(&sender)
+                .set_multicast_if_v4(&ip)
+                .unwrap();
+            let answer = test_support::responder_answer("peer.local", ip.into());
+            sender.send_to(&answer, target).await.unwrap();
+        });
+        let result = resolve_on("peer.local", Duration::from_secs(2), &[target], &links).await;
+        assert_eq!(result, Some(ip.into()));
+        responder.await.unwrap();
     }
 
     #[test]
