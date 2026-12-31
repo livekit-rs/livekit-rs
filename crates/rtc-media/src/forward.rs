@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rtc_core::config::PliThrottle;
 use rtc_core::ids::{ParticipantSid, TrackSid, TransportId};
 use rtc_core::media_api::{
-    AudioLevel as CoreAudioLevel, DownTrackSpec, MediaEvent, PublishedTrackSpec, QualitySample,
+    AudioLevel as CoreAudioLevel, DownTrackSpec, MediaEvent, PublishedTrackSpec, QualitySample, QualityTrack,
 };
 use rtc_core::model::{StreamState, TrackKind};
 use rtc_core::session::SubscriptionError;
@@ -25,6 +25,35 @@ use crate::layers::{INVALID_SPATIAL, MAX_SPATIAL};
 use crate::quality;
 use crate::transport::{IoCounters, Transport};
 use crate::uptrack::UpTrack;
+
+fn quality_sample(participant: &ParticipantSid, track: QualityTrack, score: f64) -> QualitySample {
+    QualitySample {
+        participant: participant.clone(),
+        track,
+        quality: quality::quality_of(score),
+        score: quality::mos(score),
+    }
+}
+
+impl UpTrack {
+    pub(crate) fn publisher_quality_event(&self) -> MediaEvent {
+        MediaEvent::TrackQualityChanged(quality_sample(
+            &self.publisher,
+            QualityTrack::Published(self.sid.clone()),
+            self.scorer.score(),
+        ))
+    }
+}
+
+impl DownTrack {
+    fn subscriber_quality_event(&self) -> MediaEvent {
+        MediaEvent::TrackQualityChanged(quality_sample(
+            &self.spec.subscriber,
+            QualityTrack::Subscribed(self.spec.track_sid.clone()),
+            self.scorer.score(),
+        ))
+    }
+}
 
 /// Go handleSignalEstimate reads BandwidthRequested for each video track.
 /// A selector switch or a new bitrate window can precede the next allocation.
@@ -609,7 +638,11 @@ impl MediaEngine {
             up.spec.muted = muted;
             up.reset_stream_trackers();
             up.set_bitrate_muted(muted, now);
+            let before = up.scorer.score();
             up.scorer.set_muted(muted, now);
+            if up.scorer.score() != before && self.up_by_sid.get(sid) == Some(&ui) {
+                self.events.push(up.publisher_quality_event());
+            }
             up.update_layer_quality(now);
             if let Some(dynacast) = up.dynacast.as_mut() {
                 dynacast.set_muted(muted);
@@ -618,7 +651,11 @@ impl MediaEngine {
                 let Some(d) = self.downs.get_mut(di) else {
                     continue;
                 };
+                let before = d.scorer.score();
                 d.set_pub_muted(muted, now);
+                if d.negotiated && d.scorer.score() != before {
+                    self.events.push(d.subscriber_quality_event());
+                }
                 if muted {
                     d.pause_reports(&mut self.transports);
                 }
@@ -707,6 +744,9 @@ impl MediaEngine {
     ) {
         for di in refreshed {
             if let Some(d) = self.downs.get_mut(di) {
+                if d.negotiated && d.sub_muted {
+                    self.events.push(d.subscriber_quality_event());
+                }
                 if let Some(tid) = Self::apply_fec(d, &mut self.transports) {
                     affected.insert((tid, di));
                 }
@@ -783,7 +823,11 @@ impl MediaEngine {
                 cap = d.subscriber_temporal_limit,
                 "subscriber temporal cap applied"
             );
+            let before = d.scorer.score();
             d.scorer.set_muted(d.sub_muted || d.pub_muted, now);
+            if d.negotiated && d.scorer.score() != before {
+                self.events.push(d.subscriber_quality_event());
+            }
             (d.up, allocation_tid)
         };
         if !binding && let Some(tid) = allocation_tid {
@@ -2386,7 +2430,11 @@ impl MediaEngine {
                 && up.sid == sid
                 && up.publisher == publisher
             {
+                let before = up.scorer.score();
                 up.on_subscribed_codecs(&codecs, now);
+                if up.scorer.score() != before && self.up_by_sid.get(&sid) == Some(&receiver.up) {
+                    self.events.push(up.publisher_quality_event());
+                }
             }
         }
         if !muted {
@@ -3919,18 +3967,11 @@ impl MediaEngine {
     }
 
     pub(crate) fn emit_quality(&mut self, now: Instant) {
-        use rtc_core::media_api::QualityTrack;
-
         // Keep the direction and SID so the room can exclude a retired
         // track from a subscription probe between two scoring windows.
         let mut samples = Vec::new();
         let mut record = |participant: &ParticipantSid, track, score| {
-            samples.push(QualitySample {
-                participant: participant.clone(),
-                track,
-                quality: quality::quality_of(score),
-                score: quality::mos(score),
-            });
+            samples.push(quality_sample(participant, track, score));
         };
         let Self {
             ups,

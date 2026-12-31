@@ -850,3 +850,27 @@ fn first_subscription_reads_live_microphones_without_consuming_periodic_delta() 
     let events = signals_to(&room.take_effects(), &late.sid);
     assert!(!events.iter().any(|e| matches!(e, SignalEvent::SpeakersChanged(_))));
 }
+
+#[test]
+fn subscription_reads_changed_track_quality_without_consuming_next_broadcast() {
+    let (mut room, now) = room();
+    let (publisher, tracks) = publisher_with_tracks(&mut room, now, 1, true);
+    let listener = activate(&mut room, viewer("listener"), now);
+    let sample = |quality, score| QualitySample {
+        participant: publisher.sid.clone(),
+        track: QualityTrack::Published(tracks[0].clone()),
+        quality,
+        score,
+    };
+    probe(&mut room, vec![sample(ConnectionQuality::Poor, 1.5)], now);
+    room.handle_media_event(MediaEvent::TrackQualityChanged(
+        sample(ConnectionQuality::Excellent, 4.5),
+    ), now);
+    assert!(room.take_effects().is_empty());
+    bind(&mut room, &listener, &tracks[0], now);
+    assert_eq!(ratings_of(&room.take_effects(), &listener.sid, &publisher.sid),
+        vec![ConnectionQuality::Excellent]);
+    let effects = probe(&mut room, vec![sample(ConnectionQuality::Excellent, 4.5)], now);
+    assert_eq!(ratings_of(&effects, &listener.sid, &publisher.sid),
+        vec![ConnectionQuality::Excellent]);
+}

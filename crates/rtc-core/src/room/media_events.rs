@@ -708,6 +708,7 @@ impl Room {
                 }
             }
             MediaEvent::Quality(samples) => self.handle_quality(samples),
+            MediaEvent::TrackQualityChanged(sample) => self.cache_track_quality(sample),
             MediaEvent::NegotiationFailed {
                 participant,
                 recovery_epoch,

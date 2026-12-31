@@ -430,6 +430,22 @@ impl Room {
         }
     }
 
+    // A first subscription reads the current scorers. Only the periodic
+    // worker advances last_probe and decides whether to fan out changes.
+    pub(super) fn cache_track_quality(&mut self, sample: QualitySample) {
+        let Some(p) = self.participants.get_mut(&sample.participant) else {
+            return;
+        };
+        let live = match &sample.track {
+            QualityTrack::Published(id) => p.published(id).is_some(),
+            QualityTrack::Subscribed(id) => p.subscriptions.get(id)
+                .is_some_and(|sub| sub.bound || sub.prepared || sub.closing),
+        };
+        if live {
+            p.track_scores.insert(sample.track, (sample.quality, sample.score));
+        }
+    }
+
     /// Connection quality every 5 s, sent only when some quality enum changed.
     pub(super) fn handle_quality(&mut self, samples: Vec<QualitySample>) {
         let mut any_changed = false;
@@ -438,17 +454,7 @@ impl Room {
             p.track_scores.clear();
         }
         for sample in samples {
-            let Some(p) = self.participants.get_mut(&sample.participant) else {
-                continue;
-            };
-            let live = match &sample.track {
-                QualityTrack::Published(id) => p.published(id).is_some(),
-                QualityTrack::Subscribed(id) => p.subscriptions.get(id)
-                    .is_some_and(|sub| sub.bound || sub.prepared || sub.closing),
-            };
-            if live {
-                p.track_scores.insert(sample.track, (sample.quality, sample.score));
-            }
+            self.cache_track_quality(sample);
         }
         for (sid, p) in &mut self.participants {
             if !p.is_active() {

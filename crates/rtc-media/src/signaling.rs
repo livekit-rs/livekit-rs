@@ -928,7 +928,14 @@ impl MediaEngine {
                         && let Some(&ui) = self.up_by_mid.get(&(tid, s.mid))
                         && let Some(up) = self.ups.get_mut(ui).filter(|up| !up.stopped_reported)
                     {
+                        let previous_score = up.scorer.score();
                         up.renegotiate_receiver(info.layer_rids.clone(), replaced, now);
+                        if replaced && self.up_by_sid.get(&up.sid) == Some(&ui) {
+                            up.emit_microphone_change(&mut self.events, now);
+                            if previous_score != up.scorer.score() {
+                                self.events.push(up.publisher_quality_event());
+                            }
+                        }
                         remapped.push((ui, replaced, info.opus_fec));
                         if rid_change {
                             self.events.push(MediaEvent::PublisherRidsChanged {
@@ -2487,10 +2494,14 @@ impl MediaEngine {
                 let u = self.ups.get_mut(ui).expect("indexed up track");
                 let codec_changed = !u.mime.eq_ignore_ascii_case(&mime);
                 let receiver_changed = old_key != (tid, mid) || codec_changed;
+                let previous_score = u.scorer.score();
                 u.rebind_source(tid, mid, rids, &mime, spec, now);
                 if receiver_changed {
                     if self.up_by_sid.get(&track_sid) == Some(&ui) {
                         u.emit_microphone_change(&mut self.events, now);
+                        if previous_score != u.scorer.score() {
+                            self.events.push(u.publisher_quality_event());
+                        }
                     }
                     self.restart_receiver_subscribers(ui, codec_changed);
                 }

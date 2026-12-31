@@ -277,6 +277,9 @@ impl MediaEngine {
         });
         if let Some(target) = regressed {
             self.up_by_sid.insert(sid.clone(), target);
+            if let Some(up) = self.ups.get(target) {
+                self.events.push(up.publisher_quality_event());
+            }
             let woken = self.regress_dynacast_to(target, now);
             let sources = self.codec_receivers[&sid]
                 .receivers
@@ -390,6 +393,9 @@ impl MediaEngine {
             }
             if self.up_by_sid.get(sid) == Some(&old) {
                 self.up_by_sid.insert(sid.clone(), target);
+                if let Some(up) = self.ups.get(target) {
+                    self.events.push(up.publisher_quality_event());
+                }
             }
             if !woken {
                 self.update_dynacast(target, now);

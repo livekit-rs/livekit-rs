@@ -582,6 +582,8 @@ pub enum MediaEvent {
     MicrophoneLevel { track_sid: TrackSid, level: f32 },
     /// Emitted every 5 s for participants with media.
     Quality(Vec<QualitySample>),
+    /// A scorer changed between windows. Refresh subscription probes only.
+    TrackQualityChanged(QualitySample),
     /// Subscriber negotiation got no answer in time: full reconnect required.
     NegotiationFailed {
         recovery_epoch: u64,

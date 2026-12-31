@@ -126,6 +126,11 @@ fn drain(engine: &mut MediaEngine, snapshots: &mut Vec<Snapshot>) {
     let mut events = Vec::new();
     engine.drain_events(&mut events);
     for event in events {
+        if let MediaEvent::TrackQualityChanged(sample) = &event {
+            assert_eq!(sample.participant, ParticipantSid::from("PA_notify"));
+            assert_eq!(sample.track, rtc_core::media_api::QualityTrack::Published(TrackSid::from(SID)));
+            continue;
+        }
         let MediaEvent::SubscribedQuality {
             publisher,
             track_sid,
@@ -2103,4 +2108,31 @@ fn measured_fps_refreshes_pending_settings_on_other_codecs() {
     let down = engine.downs.get(di).unwrap();
     assert_eq!(down.subscriber_temporal_limit, 1);
     assert!(down.settings_deadline().is_none());
+}
+
+#[test]
+fn publisher_mute_refreshes_both_quality_directions_without_a_periodic_tick() {
+    use rtc_core::media_api::QualityTrack;
+    let now = Instant::now();
+    let (mut engine, tracks) = fixture_with_demand(1, Duration::ZERO, now, false);
+    let (ui, di) = tracks[0];
+    let up = engine.ups.get_mut(ui).unwrap();
+    let down = engine.downs.get_mut(di).unwrap();
+    down.negotiated = true;
+    for scorer in [&mut up.scorer, &mut down.scorer] {
+        *scorer = crate::quality::Scorer::new("video/VP8");
+        scorer.add_sample(1000, Some(0.05), now);
+        assert!(scorer.update(now) < 80.0);
+    }
+    engine.set_publisher_muted(&TrackSid::from(SID), true, now);
+    let mut changes = engine.events.iter().filter_map(|event| match event {
+        MediaEvent::TrackQualityChanged(s) => Some(s),
+        MediaEvent::Quality(_) => panic!("mute advanced the scoring window"),
+        _ => None,
+    });
+    for expected in [QualityTrack::Published(SID.into()), QualityTrack::Subscribed(SID.into())] {
+        let sample = changes.next().unwrap();
+        assert_eq!(sample.track, expected);
+        assert_eq!(sample.score, 4.5);
+    }
 }
