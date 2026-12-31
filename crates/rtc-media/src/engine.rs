@@ -453,6 +453,10 @@ impl MediaEngine {
                 .min_channel_capacity,
             now,
         );
+        // Go starts the allocator ticker with the PC, before the first video bind.
+        if has_bwe && t.allocates_subscriptions() {
+            t.allocator_ping_at = Some(now + crate::forward::allocator_interval(false));
+        }
         t.gather_srflx = gather_srflx && !t.spec.ice_lite;
         t.srflx_pending = t.gather_srflx;
         t.owned_out = self.out.for_transport(tid);

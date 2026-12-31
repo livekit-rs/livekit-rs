@@ -102,7 +102,7 @@ pub(crate) fn downtrack_writable(
 }
 
 // StreamAllocator.setState restarts the ping timer only on state changes.
-fn allocator_interval(deficient: bool) -> std::time::Duration {
+pub(crate) fn allocator_interval(deficient: bool) -> std::time::Duration {
     if deficient {
         std::time::Duration::from_millis(100)
     } else {

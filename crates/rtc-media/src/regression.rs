@@ -3408,7 +3408,21 @@ fn video_bind_fixture(
 }
 
 #[test]
-fn pending_video_subscription_does_not_start_allocator_on_layer_report() {
+fn allocator_ping_starts_before_subscription_and_keeps_transport_phase() {
+    let start = Instant::now();
+    let mut e = engine(start);
+    let tid = transport(&mut e, PcRole::Single, start);
+    let due = start + Duration::from_secs(15);
+    assert!(!e.allocator_ping_due(due - Duration::from_millis(1)));
+    assert!(e.allocator_ping_due(due));
+    let late = due + Duration::from_millis(200);
+    e.probe_ping(late);
+    assert_eq!(e.transports[&tid].last_rtt_pull, late);
+    assert_eq!(e.transports[&tid].allocator_ping_at, Some(due + Duration::from_secs(15)));
+}
+
+#[test]
+fn pending_video_layer_report_preserves_allocator_ping_deadline() {
     let start = Instant::now();
     let (engine, tid, _, _, _) = video_bind_with_settings(
         start,
@@ -3423,11 +3437,11 @@ fn pending_video_subscription_does_not_start_allocator_on_layer_report() {
             up.record_bitrate_bytes(0, 0, 250_000, start - Duration::from_secs(4));
             engine.bitrate_report_timers(start);
             assert!(engine.ups.get(ui).unwrap().bitrate_observation().has_report_at(start));
-            assert!(engine.transports[&tid].allocator_ping_at.is_none());
+            assert_eq!(engine.transports[&tid].allocator_ping_at, Some(start + Duration::from_secs(15)));
         },
         |_, _| {},
     );
-    assert!(engine.transports[&tid].allocator_ping_at.is_some());
+    assert_eq!(engine.transports[&tid].allocator_ping_at, Some(start + Duration::from_secs(15)));
 }
 
 #[test]
