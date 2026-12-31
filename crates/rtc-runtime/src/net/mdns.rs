@@ -127,12 +127,81 @@ pub(crate) fn split_sdp_mdns_candidates(sdp: &str) -> (String, Vec<ExtractedCand
     (kept, extracted)
 }
 
-/// Resolve a `.local` name through multicast DNS against `targets` (the mDNS
-/// groups in production, a unicast responder in tests).
-pub(crate) async fn resolve_via(
+/// Physical ICE bindings, never the advertised NAT addresses. A link-local
+/// IPv6 multicast destination needs the interface index even on a single NIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Link {
+    source: IpAddr,
+    index: u32,
+}
+
+pub(crate) fn links(binds: &[IpAddr], loopback: bool) -> Vec<Link> {
+    let mut links = Vec::new();
+    let Ok(devices) = getifs::interfaces() else {
+        return links;
+    };
+    for device in devices {
+        let flags = device.flags();
+        if !flags.contains(getifs::Flags::UP)
+            || (!loopback && flags.contains(getifs::Flags::LOOPBACK))
+        {
+            continue;
+        }
+        let Ok(addrs) = device.addrs() else { continue };
+        for addr in addrs {
+            let source = addr.addr();
+            if source.is_unspecified()
+                || source.is_multicast()
+                || (!loopback && source.is_loopback())
+            {
+                continue;
+            }
+            if binds.iter().any(|ip| {
+                ip.is_ipv4() == source.is_ipv4() && (ip.is_unspecified() || *ip == source)
+            }) && !links.iter().any(|link: &Link| {
+                link.index == device.index() && link.source.is_ipv4() == source.is_ipv4()
+            }) {
+                links.push(Link {
+                    source,
+                    index: device.index(),
+                });
+            }
+        }
+    }
+    links
+}
+
+fn routes(targets: &[SocketAddr], links: &[Link]) -> Vec<(SocketAddr, Option<Link>)> {
+    let mut routes = Vec::new();
+    for &target in targets {
+        if !target.ip().is_multicast() {
+            routes.push((target, None));
+            continue;
+        }
+        for &link in links {
+            if target.is_ipv4() != link.source.is_ipv4() {
+                continue;
+            }
+            let mut scoped = target;
+            if let SocketAddr::V6(addr) = &mut scoped {
+                addr.set_scope_id(link.index);
+            }
+            routes.push((scoped, Some(link)));
+        }
+    }
+    routes
+}
+
+#[cfg(test)]
+async fn resolve_via(name: &str, timeout: Duration, targets: &[SocketAddr]) -> Option<IpAddr> {
+    resolve_on(name, timeout, targets, &[]).await
+}
+
+pub(crate) async fn resolve_on(
     name: &str,
     timeout: Duration,
     targets: &[SocketAddr],
+    links: &[Link],
 ) -> Option<IpAddr> {
     let query = name.trim_end_matches('.').to_ascii_lowercase();
     if query.is_empty() {
@@ -141,18 +210,19 @@ pub(crate) async fn resolve_via(
     let deadline = Instant::now() + timeout;
     // As in Pion sendQuestion, send each available record type separately
     // over each transport. An IPv4 responder can return an IPv6 address.
+    let routes = routes(targets, links);
     let mut questions = Vec::new();
-    if targets.iter().any(SocketAddr::is_ipv4) {
+    if routes.iter().any(|(addr, _)| addr.is_ipv4()) {
         questions.push(query_packet(&query, RecordType::A));
     }
-    if targets.iter().any(SocketAddr::is_ipv6) {
+    if routes.iter().any(|(addr, _)| addr.is_ipv6()) {
         questions.push(query_packet(&query, RecordType::Aaaa));
     }
 
     // Listen concurrently so one silent family cannot delay the other.
     // Dropping the set cancels outstanding lookups on success or cancellation.
     let mut lookups = tokio::task::JoinSet::new();
-    for &target in targets {
+    for (target, link) in routes {
         let query = query.clone();
         let questions = questions.clone();
         lookups.spawn(async move {
@@ -161,7 +231,15 @@ pub(crate) async fn resolve_via(
             } else {
                 SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
             };
+            let bind = link.map_or(bind, |link| SocketAddr::new(link.source, 0));
             let socket = UdpSocket::bind(bind).await.ok()?;
+            if let Some(link) = link {
+                let sock = socket2::SockRef::from(&socket);
+                match link.source {
+                    IpAddr::V4(ip) => sock.set_multicast_if_v4(&ip).ok()?,
+                    IpAddr::V6(_) => sock.set_multicast_if_v6(link.index).ok()?,
+                }
+            }
             let mut buf = [0u8; 1500];
             let mut retries = tokio::time::interval(QUERY_INTERVAL);
             retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -514,6 +592,33 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)))
         );
         assert_eq!(response_ip(&packet, "other.local"), None);
+    }
+
+    #[test]
+    fn multicast_uses_only_selected_ice_links() {
+        let v4 = Link {
+            source: "192.0.2.1".parse().unwrap(),
+            index: 3,
+        };
+        let v6 = Link {
+            source: "2001:db8::1".parse().unwrap(),
+            index: 7,
+        };
+        assert!(routes(&GROUPS, &[]).is_empty());
+        assert_eq!(
+            routes(&GROUPS, &[v4, v6]),
+            [
+                (GROUP_V4, Some(v4)),
+                ("[ff02::fb%7]:5353".parse().unwrap(), Some(v6)),
+            ]
+        );
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(links(&[local], false).is_empty());
+        assert!(
+            links(&[local], true)
+                .iter()
+                .any(|link| link.source == local)
+        );
     }
 
     #[test]

@@ -374,6 +374,7 @@ pub(crate) struct RoomTask {
     ufrag_changes: Vec<(TransportId, String)>,
     srflx_jobs: tokio::task::JoinSet<SrflxGather>,
     mdns: MdnsPolicy,
+    mdns_links: Arc<[mdns::Link]>,
     /// Addresses remote mDNS queries are sent to: the mDNS groups in
     /// production. Tests point this at a unicast responder so resolution is
     /// deterministic.
@@ -393,6 +394,12 @@ impl RoomTask {
         // Match sleep_until's monotonic clock; unpaused Tokio wraps std time.
         // Tests can pause both owner and native peer without splitting epochs.
         let now = tokio::time::Instant::now().into_std();
+        let mdns_links = if cfg.rtc.use_mdns {
+            let binds: Vec<_> = net.config().interfaces.iter().map(|i| i.bind).collect();
+            mdns::links(&binds, cfg.rtc.enable_loopback_candidate).into()
+        } else {
+            Arc::from([])
+        };
         let engine_cfg = MediaEngineConfig {
             rtc: cfg.rtc.clone(),
             audio: cfg.audio.clone(),
@@ -443,6 +450,7 @@ impl RoomTask {
             data_completions: HashMap::new(),
             ufrag_changes: Vec::new(),
             srflx_jobs: tokio::task::JoinSet::new(),
+            mdns_links,
             mdns: MdnsPolicy::from_config(cfg.rtc.use_mdns),
             mdns_targets: mdns::GROUPS.to_vec(),
         })
@@ -613,8 +621,10 @@ impl RoomTask {
         let name = name.to_string();
         let tx = self.inbox_tx.clone();
         let targets = self.mdns_targets.clone();
+        let links = self.mdns_links.clone();
         tokio::spawn(async move {
-            let Some(ip) = mdns::resolve_via(&name, mdns::QUERY_TIMEOUT, &targets).await else {
+            let Some(ip) = mdns::resolve_on(&name, mdns::QUERY_TIMEOUT, &targets, &links).await
+            else {
                 tracing::warn!(name = %name, "failed to discover mDNS candidate");
                 return;
             };
