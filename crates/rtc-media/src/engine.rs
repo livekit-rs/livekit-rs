@@ -925,6 +925,9 @@ impl MediaEngine {
             }
             MediaCommand::UpdatePublishedTrack { track } => self.update_published(track, now),
             MediaCommand::UnpublishTrack { track_sid } => self.unpublish(&track_sid, now),
+            MediaCommand::UnpublishTrackForResume { track_sid } => {
+                self.retire_publication(&track_sid, false, now);
+            }
             MediaCommand::SetPublisherRtt { publisher, rtt_ms } => {
                 // XR takes precedence for the entire logical publication, including
                 // its other simulcast layers and backup codec receivers.

@@ -5901,6 +5901,27 @@ fn check_cooperative_unmute(sampled: bool) {
 }
 
 #[test]
+fn simulated_resume_retires_sender_without_decoder_flush() {
+    use str0m::media::{Frequency, MediaTime};
+    let now = Instant::now();
+    let (mut engine, tid, first, mut peer, _) = peer_stats_connected_fixture(now);
+    let live = add_managed_track(&mut engine, &mut peer, tid, now, "TR_live".into(), 400_000);
+    let down = engine.downs.get_mut(first).unwrap();
+    down.out_time(MediaTime::new(90_000, Frequency::NINETY_KHZ), now);
+    down.media_sent(96.into(), 96.into());
+    let track_sid = down.spec.track_sid.clone();
+    engine.handle_command(
+        rtc_core::media_api::MediaCommand::UnpublishTrackForResume { track_sid: track_sid.clone() },
+        now,
+    );
+    assert!(engine.downs.get(first).is_none());
+    assert!(engine.downs.get(live).unwrap().last_grant.valid());
+    assert!(engine.events.iter().any(|event| matches!(
+        event, MediaEvent::SubscriptionRemoved { track_sid: removed, .. } if removed == &track_sid
+    )));
+}
+
+#[test]
 fn flush_after_unpublish_does_not_block_a_surviving_video_grant() {
     use str0m::media::{Frequency, MediaTime};
     let now = Instant::now();

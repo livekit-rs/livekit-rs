@@ -1317,9 +1317,10 @@ impl Room {
                 sub.prepared = false;
             }
         }
-        // Go egress clients must detach before the receiver flushes the
-        // remaining video subscribers. Audio always drains normally.
-        if track.kind == TrackKind::Video {
+        // Expected resume skips the decoder flush for every subscriber.
+        // On normal close, only exempt egress clients detach before the flush.
+        let resuming = route == TrackClose::SimulatedResume;
+        if !resuming && track.kind == TrackKind::Video {
             for (subscriber, _) in &released {
                 if self.disable_blank_video(subscriber) {
                     self.media(MediaCommand::Unsubscribe {
@@ -1330,8 +1331,11 @@ impl Room {
                 }
             }
         }
-        self.media(MediaCommand::UnpublishTrack {
-            track_sid: track_sid.clone(),
+        let track_id = track_sid.clone();
+        self.media(if resuming {
+            MediaCommand::UnpublishTrackForResume { track_sid: track_id }
+        } else {
+            MediaCommand::UnpublishTrack { track_sid: track_id }
         });
         for (subscriber, draining) in released {
             self.unmark_route(&subscriber, track_sid);

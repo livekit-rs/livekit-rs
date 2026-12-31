@@ -254,6 +254,12 @@ fn simulated_resume_suppresses_track_end_events_but_counts_pending_failures() {
         room.take_effects();
         simulate(&mut room, &alice, scenario, now + Duration::from_secs(1));
         let effects = room.take_effects();
+        let commands: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            Effect::Media(MediaCommand::UnpublishTrack { .. }) => Some(true),
+            Effect::Media(MediaCommand::UnpublishTrackForResume { .. }) => Some(false),
+            _ => None,
+        }).collect();
+        assert_eq!(commands, [ending]);
         let counters = room.lifecycle_counters();
         assert_eq!(counters.participant_rtc_canceled, 0);
         assert_eq!(counters.publish_outcomes.get(&("AUDIO".into(), "failure")), Some(&1));

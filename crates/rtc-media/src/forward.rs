@@ -452,6 +452,10 @@ impl MediaEngine {
     }
 
     pub(crate) fn unpublish(&mut self, sid: &TrackSid, now: Instant) {
+        self.retire_publication(sid, true, now);
+    }
+
+    pub(crate) fn retire_publication(&mut self, sid: &TrackSid, flush: bool, now: Instant) {
         let retiring = self
             .ups
             .iter()
@@ -483,7 +487,7 @@ impl MediaEngine {
                 .map(|up| up.subscribers.clone())
                 .unwrap_or_default();
             for di in subscribers {
-                if self.flush_down(di, false, now) {
+                if flush && self.flush_down(di, false, now) {
                     // Slab indices can be reused immediately. The last negotiated
                     // payload type suffices to finish the sender independently.
                     self.downs.get_mut(di).unwrap().up = DownTrack::DETACHED;

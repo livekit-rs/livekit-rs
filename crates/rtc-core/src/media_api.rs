@@ -227,6 +227,10 @@ pub enum MediaCommand {
     UnpublishTrack {
         track_sid: TrackSid,
     },
+    /// The publisher expects to resume. Do not flush its subscribers' decoders.
+    UnpublishTrackForResume {
+        track_sid: TrackSid,
+    },
     /// Accepted participant media RTT for published tracks without an XR measurement.
     SetPublisherRtt {
         publisher: ParticipantSid,
