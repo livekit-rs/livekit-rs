@@ -146,25 +146,10 @@ impl SipGateway {
                 )
             })?
             .clone();
-        let dialtone = upgrade_dialtone(value.message.dialtone, value.message.play_dialtone);
-        let mut request = WireValue::from_message(rpc::InternalTransferSipParticipantRequest {
-            sip_call_id: call_id.clone(),
-            transfer_to: value.message.transfer_to,
-            dialtone,
-            play_dialtone: dialtone != 0,
-            headers: value.message.headers,
-            ringing_timeout: value.message.ringing_timeout,
-            ..Default::default()
-        });
-        // Only a genuine same-type child may inherit provenance. The effective
-        // timeout itself is intentionally replaced below by source contract.
-        let timeout =
-            signed_duration(request.message.ringing_timeout.as_ref()).unwrap_or(30_000_000_000);
+        let timeout = signed_duration(value.message.ringing_timeout.as_ref())
+            .unwrap_or(30_000_000_000);
         let timeout = resolve_transfer_timeout(&mut options, timeout, Instant::now())?;
-        request.message.ringing_timeout = Some(pbjson_types::Duration {
-            seconds: (timeout / 1_000_000_000) as i64,
-            nanos: (timeout % 1_000_000_000) as i32,
-        });
+        let request = map_transfer(value.message, call_id.clone(), timeout);
         // Fixed getRequestOpts for a non-affinity queued method accepts the
         // first eligible claim; waiting for the overall call deadline never
         // grants the real SIP worker and would prevent INVITE/REFER execution.
@@ -199,6 +184,26 @@ impl SipGateway {
         Ok(response)
     }
 }
+fn map_transfer(
+    req: pb::TransferSipParticipantRequest,
+    call_id: String,
+    timeout: u64,
+) -> WireValue<rpc::InternalTransferSipParticipantRequest> {
+    WireValue::from_message(rpc::InternalTransferSipParticipantRequest {
+        sip_call_id: call_id,
+        transfer_to: req.transfer_to,
+        // SIPService.transferSIPParticipantRequest copies only the legacy flag.
+        // The Go server does not call the protocol helper that upgrades the tone.
+        play_dialtone: req.play_dialtone,
+        headers: req.headers,
+        ringing_timeout: Some(pbjson_types::Duration {
+            seconds: (timeout / 1_000_000_000) as i64,
+            nanos: (timeout % 1_000_000_000) as i32,
+        }),
+        ..Default::default()
+    })
+}
+
 fn call_permission(auth: Option<&VerifiedToken>) -> Result<(), RpcError> {
     ensure_sip_call(auth).map_err(|e| RpcError::new("unauthenticated", e.to_string()))
 }

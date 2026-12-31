@@ -548,3 +548,25 @@ fn create_forwards_dialtone_to_current_and_legacy_workers() {
         assert_eq!(out.message.play_dialtone, expected != 0);
     }
 }
+
+#[test]
+fn transfer_forwards_only_the_server_play_dialtone_flag() {
+    for (tone, play) in [(1, false), (0, true), (2, true), (0, false)] {
+        let mut req = pb::TransferSipParticipantRequest {
+            room_name: "r".into(),
+            participant_identity: "p".into(),
+            transfer_to: "sip:callee@example.invalid".into(),
+            dialtone: tone,
+            play_dialtone: play,
+            ..Default::default()
+        };
+        validation::transfer(&mut req).unwrap();
+        let wire = map_transfer(req, "SCL_fixture".into(), 1_500_000_000);
+        let out = rpc::InternalTransferSipParticipantRequest::decode(wire.encode().as_slice())
+            .unwrap();
+        assert_eq!(out.transfer_to, "<sip:callee@example.invalid>");
+        assert_eq!((out.dialtone, out.play_dialtone), (0, play));
+        let timeout = out.ringing_timeout.unwrap();
+        assert_eq!((timeout.seconds, timeout.nanos), (1, 500_000_000));
+    }
+}
