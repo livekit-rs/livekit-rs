@@ -140,6 +140,8 @@ pub(crate) struct UpTrack {
     /// expected trackers so their next packet makes them available at once.
     max_expected: i32,
     quality_polled_at: Option<Instant>,
+    last_available_spatial: i32,
+    max_layer_changes: Vec<i32>,
     /// Set once the packet trackers are fed (non-DD simulcast/single-stream video).
     /// Descriptor-driven sources keep their own availability path: fixed Go uses
     /// StreamTrackerDependencyDescriptor for them, not the packet tracker.
@@ -329,6 +331,8 @@ impl UpTrack {
             frame_trackers: [None; 3],
             max_expected: layers::MAX_SPATIAL,
             quality_polled_at: None,
+            last_available_spatial: -1,
+            max_layer_changes: Vec::new(),
             packet_tracked: false,
             tracker_counts: [None; 3],
             tracker_specs: None,
@@ -794,6 +798,8 @@ impl UpTrack {
             self.publisher_reports = [None; 3];
             self.seeders = Default::default();
             self.reset_receiver_measurements(now);
+            self.last_available_spatial = -1;
+            self.max_layer_changes.clear();
             self.mime = mime.to_string();
             self.media_sizes = Default::default();
             self.reset_video_source();
@@ -1641,10 +1647,31 @@ impl UpTrack {
     }
 
     pub(crate) fn update_layer_quality(&mut self, now: Instant) {
+        // Keep intermediate transitions when several layers start in one input batch.
+        self.record_max_layer_change(now);
         if self.kind == TrackKind::Video && self.max_expected >= 0 {
             self.quality_polled_at = Some(now);
             self.scorer.add_layer_distance(self.publisher_distance(now), now);
         }
+    }
+
+    fn record_max_layer_change(&mut self, now: Instant) {
+        if self.kind != TrackKind::Video {
+            return;
+        }
+        let spatial = (0..=layers::MAX_SPATIAL)
+            .rev()
+            .find(|&layer| self.layer_available(layer, now))
+            .unwrap_or(-1);
+        if spatial != self.last_available_spatial {
+            self.last_available_spatial = spatial;
+            self.max_layer_changes.push(spatial);
+        }
+    }
+
+    pub(crate) fn take_max_layer_changes(&mut self, now: Instant) -> Vec<i32> {
+        self.record_max_layer_change(now);
+        std::mem::take(&mut self.max_layer_changes)
     }
 
     pub(crate) fn poll_layer_quality(&mut self, now: Instant) {
@@ -3089,6 +3116,26 @@ pub(crate) mod svc_tests {
         up.scorer.add_sample(100, None, end);
         // Only the first quarter of the window was missing the base layer.
         assert!((up.scorer.update(end) - 93.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn max_layer_change_reports_rises_expiry_and_recovery_once() {
+        let now = Instant::now();
+        let mut up = track(now);
+        up.sdp_rids = vec!["q".into(), "h".into(), "f".into()];
+        up.rebuild_layers(now);
+        up.set_expected_at(2, now);
+        assert!(up.take_max_layer_changes(now).is_empty());
+        up.observe_frame(0, None, now);
+        up.observe_frame(2, None, now);
+        assert_eq!(up.take_max_layer_changes(now), [0, 2]);
+        up.observe_frame(1, None, now);
+        assert!(up.take_max_layer_changes(now).is_empty());
+        let dry = now + Duration::from_secs(30);
+        assert_eq!(up.take_max_layer_changes(dry), [-1]);
+        assert!(up.take_max_layer_changes(dry).is_empty());
+        up.observe_frame(0, None, dry);
+        assert_eq!(up.take_max_layer_changes(dry), [0]);
     }
 
     #[test]

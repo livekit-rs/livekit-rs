@@ -408,6 +408,14 @@ pub enum MediaEvent {
         participant: ParticipantSid,
         transport: TransportId,
     },
+    /// Highest active spatial layer for this receiver. -1 means all layers stopped.
+    MaxAvailableLayerChanged {
+        participant: ParticipantSid,
+        transport: TransportId,
+        track_sid: TrackSid,
+        mime_type: String,
+        spatial: i32,
+    },
     /// Observed codec/DD dimensions for one-shot publications and screen shares.
     TrackVideoSizeChanged {
         participant: ParticipantSid,

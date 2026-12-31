@@ -2388,3 +2388,29 @@ fn early_whip_size_survives_a_queued_frame_and_reaches_join() {
         assert_eq!(track.layers, track.codecs[0].layers);
     }
 }
+
+#[test]
+fn max_layer_change_uses_receiver_quality_and_ignores_stale_transport() {
+    use crate::media_api::PublicationRegistration::SdpReceiver;
+    let (mut room, now, alice, transport, ack) = video_metadata_setup("f", 0, 0);
+    let media = video_media(&alice, transport, SdpReceiver);
+    room.handle_media_event(MediaEvent::RemoteMediaAdded(media), now);
+    room.take_effects();
+    let info = &room.participants[&alice.sid].deferred_publications[0].info;
+    let layer = &info.codecs[0].layers[0];
+    let spatial = layer.spatial_layer;
+    for (source, index) in [(TransportId::next(), spatial), (transport, spatial), (transport, -1)] {
+        room.handle_media_event(MediaEvent::MaxAvailableLayerChanged {
+            participant: alice.sid.clone(),
+            transport: source,
+            track_sid: ack.sid.clone(),
+            mime_type: "video/VP8".into(),
+            spatial: index,
+        }, now);
+    }
+    let changes = room.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::MaxLayerChanged(e) => Some((e.quality, e.width, e.height)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(changes, [(VideoQuality::High, 1280, 720), (VideoQuality::Off, 0, 0)]);
+}

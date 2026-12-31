@@ -86,6 +86,47 @@ impl Room {
                     self.full_reconnect(&participant, now);
                 }
             }
+            MediaEvent::MaxAvailableLayerChanged {
+                participant,
+                transport,
+                track_sid,
+                mime_type,
+                spatial,
+            } => {
+                let Some(p) = self.participants.get(&participant)
+                    .filter(|p| !p.is_disconnected() && p.publish_transport() == transport)
+                else {
+                    return;
+                };
+                let Some(track) = p.published(&track_sid).or_else(|| {
+                    p.deferred_publications.iter().map(|d| &d.info).find(|t| t.sid == track_sid)
+                }) else {
+                    return;
+                };
+                if track.kind != TrackKind::Video {
+                    return;
+                }
+                let layers = track.codecs.iter()
+                    .find(|c| c.mime_type.eq_ignore_ascii_case(&mime_type))
+                    .map(|c| c.layers.as_slice())
+                    .filter(|layers| !layers.is_empty())
+                    .unwrap_or(&track.layers);
+                let quality = layers.iter()
+                    .find(|l| spatial >= 0 && l.spatial_layer == spatial)
+                    .map_or(VideoQuality::Off, |l| l.quality);
+                let (width, height) = layers.iter()
+                    .find(|l| quality != VideoQuality::Off && l.quality == quality)
+                    .map_or((0, 0), |l| (l.width, l.height));
+                self.effects.push(Effect::MaxLayerChanged(crate::events::MaxLayerEvent {
+                    room_sid: self.info.sid.clone(),
+                    room_name: self.info.name.clone(),
+                    participant,
+                    track: track_sid,
+                    quality,
+                    width,
+                    height,
+                }));
+            }
             MediaEvent::TrackVideoSizeChanged {
                 participant,
                 transport,

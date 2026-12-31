@@ -26,6 +26,42 @@ fn engine(now: Instant) -> MediaEngine {
     engine_with_audio_interval(now, Duration::from_millis(500))
 }
 
+#[test]
+fn max_layer_change_filters_backup_until_regression() {
+    use rtc_core::model::TrackCodec;
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let mut up = crate::uptrack::svc_tests::track(now);
+    up.spec.codecs = ["video/VP8", "video/VP9"].map(|mime| TrackCodec {
+        mime_type: mime.into(),
+        mid: String::new(),
+        cid: String::new(),
+        sdp_cid: String::new(),
+        layers: vec![],
+        layer_mode: Default::default(),
+    }).to_vec();
+    let sid = up.sid.clone();
+    up.observe_frame(0, None, now);
+    let index = engine.ups.insert(up);
+    engine.poll_stream_trackers(now);
+    let mut events = Vec::new();
+    engine.drain_events(&mut events);
+    assert!(events.is_empty());
+    engine.codec_receivers.entry(sid.clone()).or_default().target_received = true;
+    let later = now + Duration::from_secs(30);
+    engine.poll_stream_trackers(later);
+    engine.ups.get_mut(index).unwrap().observe_frame(0, None, later);
+    engine.poll_stream_trackers(later);
+    engine.poll_stream_trackers(later);
+    engine.drain_events(&mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [MediaEvent::MaxAvailableLayerChanged { spatial: -1, .. },
+         MediaEvent::MaxAvailableLayerChanged { spatial: 0, track_sid, .. }]
+            if track_sid == &sid
+    ));
+}
+
 fn engine_with_audio_interval(now: Instant, interval: Duration) -> MediaEngine {
     MediaEngine::new(
         MediaEngineConfig {

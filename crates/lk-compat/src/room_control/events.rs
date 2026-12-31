@@ -523,6 +523,10 @@ impl EventSink for RoutingEvents {
         self.downstream.track_published_update(event);
     }
 
+    fn max_layer_changed(&self, event: rtc_core::events::MaxLayerEvent) {
+        self.downstream.max_layer_changed(event);
+    }
+
     fn track_mute_changed(&self, event: rtc_core::events::TrackMuteEvent) {
         self.downstream.track_mute_changed(event);
     }

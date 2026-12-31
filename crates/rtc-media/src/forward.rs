@@ -2130,31 +2130,44 @@ impl MediaEngine {
     /// Feed the fixed Go packet stream trackers from each layer's received media
     /// packet count (counted on arrival, like Go's buffer, not on frame completion).
     pub(crate) fn poll_stream_trackers(&mut self, now: Instant) {
-        let Self {
-            ups, transports, ..
-        } = self;
-        for (_, up) in ups.iter_mut() {
+        for (_, up) in self.ups.iter_mut() {
             up.poll_layer_quality(now);
-            if !up.wants_packet_tracking(now) {
+            if up.wants_packet_tracking(now)
+                && let Some(t) = self.transports.get_mut(&up.transport)
+            {
+                let mid = up.mid;
+                for spatial in 0..=crate::layers::MAX_SPATIAL {
+                    let Some(rid) = up.tracker_rid(spatial) else {
+                        continue;
+                    };
+                    let Some(count) = t
+                        .rtc
+                        .direct_api()
+                        .stream_rx_by_mid(mid, rid)
+                        .map(|stream| (*stream.ssrc(), stream.media_packets_received()))
+                    else {
+                        continue;
+                    };
+                    up.observe_stream_count(spatial, count, now);
+                }
+            }
+            // Observe expiration even when no new RTP arrived. A backup receiver
+            // reports only after codec regression has taken effect (mediatrack.go).
+            let changes = up.take_max_layer_changes(now);
+            if changes.is_empty()
+                || (crate::codecs::receiver_priority(&up.spec.codecs, &up.mime) != Some(0)
+                    && !self.codec_receivers.get(&up.sid).is_some_and(|g| g.target_received))
+            {
                 continue;
             }
-            let Some(t) = transports.get_mut(&up.transport) else {
-                continue;
-            };
-            let mid = up.mid;
-            for spatial in 0..=crate::layers::MAX_SPATIAL {
-                let Some(rid) = up.tracker_rid(spatial) else {
-                    continue;
-                };
-                let Some(count) = t
-                    .rtc
-                    .direct_api()
-                    .stream_rx_by_mid(mid, rid)
-                    .map(|stream| (*stream.ssrc(), stream.media_packets_received()))
-                else {
-                    continue;
-                };
-                up.observe_stream_count(spatial, count, now);
+            for spatial in changes {
+                self.events.push(MediaEvent::MaxAvailableLayerChanged {
+                    participant: up.publisher.clone(),
+                    transport: up.transport,
+                    track_sid: up.sid.clone(),
+                    mime_type: up.mime.clone(),
+                    spatial,
+                });
             }
         }
     }

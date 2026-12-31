@@ -289,6 +289,32 @@ mod tests {
     }
 
     #[test]
+    fn max_layer_change_serializes_only_quality_and_dimensions() {
+        let event = crate::webhook::analytics::max_layer_event(rtc_core::events::MaxLayerEvent {
+            room_sid: room().sid,
+            room_name: room().name,
+            participant: participant().sid,
+            track: track().sid,
+            quality: VideoQuality::High,
+            width: 1280,
+            height: 720,
+        });
+        assert_eq!(event.r#type, 10);
+        assert_eq!(event.track_id, "TR_a");
+        assert_eq!(event.track.unwrap(), pb::TrackInfo {
+            sid: "TR_a".into(),
+            r#type: pb::TrackType::Video as i32,
+            layers: vec![pb::VideoLayer {
+                quality: pb::VideoQuality::High as i32,
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+
+    #[test]
     fn track_mute_and_publication_analytics_reach_the_sink_without_webhook_urls() {
         use crate::auth::KeyStore;
         use crate::room_control::events::RoutingEvents;

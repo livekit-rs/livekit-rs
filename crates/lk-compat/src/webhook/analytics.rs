@@ -56,7 +56,7 @@ fn track_event(
     room_name: &rtc_core::ids::RoomName,
     participant: &rtc_core::ids::ParticipantSid,
     identity: Option<&rtc_core::ids::Identity>,
-    track: &rtc_core::model::TrackInfo,
+    track: lk_protocol::livekit::TrackInfo,
 ) -> AnalyticsEvent {
     use lk_protocol::livekit::{ParticipantInfo, Room};
     AnalyticsEvent {
@@ -74,8 +74,8 @@ fn track_event(
             identity: identity.map(|i| i.0.clone()).unwrap_or_default(),
             ..Default::default()
         }),
-        track_id: track.sid.0.clone(),
-        track: Some(crate::convert::track_info_to_proto(track)),
+        track_id: track.sid.clone(),
+        track: Some(track),
         ..Default::default()
     }
 }
@@ -92,7 +92,29 @@ pub(super) fn track_mute_event(event: rtc_core::events::TrackMuteEvent) -> Analy
         &event.room_name,
         &event.participant,
         None,
-        &event.track,
+        crate::convert::track_info_to_proto(&event.track),
+    )
+}
+
+pub(super) fn max_layer_event(event: rtc_core::events::MaxLayerEvent) -> AnalyticsEvent {
+    use lk_protocol::livekit::{TrackInfo, TrackType, VideoLayer};
+    track_event(
+        AnalyticsEventType::TrackPublishedUpdate,
+        &event.room_sid,
+        &event.room_name,
+        &event.participant,
+        None,
+        TrackInfo {
+            sid: event.track.0,
+            r#type: TrackType::Video as i32,
+            layers: vec![VideoLayer {
+                quality: crate::convert::video_quality_to_proto(event.quality),
+                width: event.width,
+                height: event.height,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
     )
 }
 
@@ -103,7 +125,7 @@ pub(super) fn published_update(event: rtc_core::events::TrackSnapshotEvent) -> A
         &event.room_name,
         &event.participant,
         None,
-        &event.track,
+        crate::convert::track_info_to_proto(&event.track),
     )
 }
 
@@ -114,7 +136,7 @@ pub(super) fn publish_request(event: rtc_core::events::TrackPublishRequestEvent)
         &event.room_name,
         &event.participant,
         Some(&event.identity),
-        &event.track,
+        crate::convert::track_info_to_proto(&event.track),
     )
 }
 
@@ -153,7 +175,7 @@ pub(super) fn publication_event(event: &rtc_core::events::EngineEvent) -> Option
         &room.name,
         &participant.sid,
         identity,
-        track,
+        crate::convert::track_info_to_proto(track),
     ))
 }
 

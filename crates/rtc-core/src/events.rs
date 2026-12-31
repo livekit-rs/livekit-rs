@@ -86,6 +86,18 @@ pub struct TrackPublishRequestEvent {
     pub track: TrackInfo,
 }
 
+/// Sparse track snapshot emitted by Go NotifyMaxLayerChange.
+#[derive(Clone, Debug)]
+pub struct MaxLayerEvent {
+    pub room_sid: crate::ids::RoomSid,
+    pub room_name: crate::ids::RoomName,
+    pub participant: crate::ids::ParticipantSid,
+    pub track: crate::ids::TrackSid,
+    pub quality: VideoQuality,
+    pub width: u32,
+    pub height: u32,
+}
+
 pub trait EventSink: Send + Sync + 'static {
     /// Must not block; implementations queue.
     fn emit(&self, event: EngineEvent);
@@ -94,6 +106,7 @@ pub trait EventSink: Send + Sync + 'static {
     /// Accepted declarations, including queued replacements, before media arrives.
     fn track_publish_requested(&self, _event: TrackPublishRequestEvent) {}
     fn track_published_update(&self, _event: TrackSnapshotEvent) {}
+    fn max_layer_changed(&self, _event: MaxLayerEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())
     }
