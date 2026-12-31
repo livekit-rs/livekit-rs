@@ -252,10 +252,11 @@ fn update_media(
 /// matcher already applies, and the first occurrence of a normalized value wins. An empty list is
 /// left alone, which is what keeps a `Remove`-only patch from inventing an empty `Set`.
 pub fn normalize_numbers(numbers: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(numbers.len());
     let mut out = Vec::with_capacity(numbers.len());
     for number in numbers {
         let number = normalize_number(number);
-        if !out.contains(&number) {
+        if seen.insert(number.clone()) {
             out.push(number);
         }
     }
