@@ -170,8 +170,17 @@ impl Room {
                     .and_then(|p| p.subscriptions.get_mut(&track_sid))
                     && sub.requested
                 {
-                    sub.desired_since = None;
-                    if sub.resume_attempt(&mut self.lifecycle, now) {
+                    // Go keeps subStartedAt across automatic receiver retries.
+                    // Only startAttemptAfterUserError restarts it on successful setup.
+                    let started = sub.desired_since.take();
+                    let restarted = sub.resume_attempt(&mut self.lifecycle, now);
+                    if let Some(start) = started
+                        && let Some(watch) = self.subscription_monitors
+                            .get_mut(&(subscriber.clone(), track_sid.clone()))
+                    {
+                        watch.started = if restarted { now } else { start };
+                    }
+                    if restarted {
                         self.effects.push(Effect::subscription(
                             &self.info, &subscriber, &track_sid, crate::events::SubscriptionChange::Requested,
                         ));

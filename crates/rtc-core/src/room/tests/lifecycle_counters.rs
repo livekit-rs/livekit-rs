@@ -820,3 +820,42 @@ fn session_timing_counts_primary_once_and_skips_canceled_start() {
     let active = &total.session_duration[&Some(16)];
     assert_eq!((active.count, active.sum_ms), (1, 1000));
 }
+
+#[test]
+fn receiver_retry_bind_deadline_follows_the_attempt_not_each_media_request() {
+    for timed_out in [true, false] {
+        let (mut room, now) = room();
+        let at = |s| now + Duration::from_secs(s);
+        let owner = room.join(params("pub", 16, true), now).unwrap();
+        let pc = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
+        publish(&mut room, &owner, pc, "v", TrackKind::Video, "0", now);
+        let track = room.participants[&owner.sid].info.tracks[0].sid.clone();
+        let sid = room.join(params("sub", 16, true), now).unwrap().sid;
+        let transport = transport_of(&room.take_effects(), &sid, PcRole::Single);
+        room.handle_media_event(MediaEvent::TransportConnected {
+            participant: sid.clone(),
+            transport,
+        }, now);
+        room.subscribe(&sid, &track, now);
+        room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, now);
+        if timed_out {
+            room.resolve_subscription(&sid, &track, at(16));
+            room.subscription_failed(&sid, &track, SubscriptionError::TrackNotFound, at(16));
+        }
+        let retry = if timed_out { 18 } else { 8 };
+        room.resolve_subscription(&sid, &track, at(retry));
+        room.handle_media_event(MediaEvent::SubscriptionPrepared {
+            subscriber: sid.clone(),
+            track_sid: track.clone(),
+        }, at(retry + 2));
+        room.take_effects();
+        let start = if timed_out { 20 } else { 0 };
+        for (seconds, expected) in [(15, false), (16, true)] {
+            room.supervise_errors(at(start + seconds));
+            let effects = room.take_effects();
+            assert_eq!(signals_to(&effects, &sid).iter().any(|signal| matches!(
+                signal, SignalEvent::SubscriptionResponse { track_sid, .. } if track_sid == &track
+            )), expected, "timed_out={timed_out}, seconds={seconds}");
+        }
+    }
+}
