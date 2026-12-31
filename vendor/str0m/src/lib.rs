@@ -1500,7 +1500,7 @@ impl Rtc {
         self.session.streams.mark_publisher_xr(mid);
     }
 
-    /// Seed current and future receive layers with the participant media RTT.
+    /// Apply a changed participant media RTT to existing receive layers.
     pub fn set_publisher_rtt(&mut self, mid: Mid, ms: u32) {
         self.session.streams.set_publisher_rtt(mid, ms);
     }

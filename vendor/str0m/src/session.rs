@@ -6891,7 +6891,7 @@ mod tests {
     }
 
     #[test]
-    fn publisher_nack_uses_participant_rtt_for_existing_and_late_layers() {
+    fn publisher_nack_applies_changed_rtt_only_to_bound_buffers() {
         let now = Instant::now();
         let first = now + Duration::from_millis(20);
         let mut session = Session::new(&RtcConfig::default());
@@ -6912,9 +6912,11 @@ mod tests {
             session.streams.set_publisher_rtt(mid, 150);
             session.streams.set_publisher_rtt(mid, 0);
             let layer = session.streams.stream_rx(&ssrc.into()).unwrap();
-            assert_eq!(layer.publisher_nack_at(), Some(first + Duration::from_millis(130)));
+            // Only the first buffer existed when the RTT changed.
+            let retry_ms = if ssrc == 101 { 130 } else { 70 };
+            assert_eq!(layer.publisher_nack_at(), Some(first + Duration::from_millis(retry_ms)));
         }
-        // Same RID on a new primary SSRC gets a fresh queue and the cached RTT.
+        // Same RID on a new primary SSRC gets a fresh queue with the default RTT.
         assert!(
             session
                 .streams
@@ -6935,8 +6937,13 @@ mod tests {
         layer.maybe_create_nack(first, 999.into(), &mut session.feedback_tx);
         assert_eq!(
             layer.publisher_nack_at(),
-            Some(first + Duration::from_millis(130))
+            Some(first + Duration::from_millis(70))
         );
+        session.streams.set_publisher_rtt(mid, 350);
+        for ssrc in [102u32, 103] {
+            let layer = session.streams.stream_rx(&ssrc.into()).unwrap();
+            assert_eq!(layer.publisher_nack_at(), Some(first + Duration::from_millis(280)));
+        }
     }
 
     #[test]

@@ -383,13 +383,11 @@ impl Streams {
 
         let registry = self.receive_traffic.clone();
         let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
-            let mut stream = StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
+            // LiveKit calls setupBuffer before Bind creates the NACK queue.
+            // A late layer starts at the queue default until a new RTT report.
+            StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
                 .with_publisher_nack(self.publisher_nack)
-                .with_receive_traffic(registry);
-            if let Some(&ms) = self.publisher_rtt.get(&stream.mid()) {
-                stream.participant_rtt(ms);
-            }
-            stream
+                .with_receive_traffic(registry)
         });
 
         if let Some(rtx) = rtx {
@@ -957,13 +955,8 @@ impl Streams {
         let did_change = maybe_change.change_ssrc(ssrc_to);
 
         if did_change {
-            // Go's ReceiverBase.setupBuffer seeds replacement layers with
-            // the same cached RTT as newly added layers.
-            if let Some(&ms) = self.publisher_rtt.get(&maybe_change.mid()) {
-                maybe_change.participant_rtt(ms);
-            }
-
-            // Unwrap is OK, see above.
+            // change_ssrc created a fresh NACK queue. As with a late
+            // simulcast layer, do not replay a pre-bind RTT observation.
             let to_change = self.streams_rx.remove(&ssrc_from).unwrap();
 
             // Reinsert under new SSRC key.
