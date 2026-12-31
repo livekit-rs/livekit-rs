@@ -210,6 +210,12 @@ fn api(error: rtc_runtime::ApiError) -> RpcError {
 fn error(error: impl std::fmt::Display) -> RpcError {
     RpcError::new("unknown", error.to_string())
 }
+/// The selected owner stores both policies in RoomInternal. Keep the
+/// original protobuf for nested options unknown to the routing node.
+pub(crate) fn needs_create_wire(request: &pb::CreateRoomRequest) -> bool {
+    request.egress.is_some() || !request.agents.is_empty()
+}
+
 fn create_spec(node: &str) -> MethodSpec {
     MethodSpec {
         service: "RoomManager".into(),
@@ -747,7 +753,7 @@ impl RoomControl {
         }
         let create_wire = raw
             .as_deref()
-            .filter(|_| request.egress.is_some() || !request.agents.is_empty())
+            .filter(|_| needs_create_wire(&request))
             .and_then(|bytes| {
                 use prost::Name;
                 crate::sip::wire::PreservedMessage::decode(&pb::CreateRoomRequest::full_name(), bytes)

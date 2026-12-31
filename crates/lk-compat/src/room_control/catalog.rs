@@ -1257,7 +1257,9 @@ fn owner_replaces_dispatch_and_delay_extensions_without_changing_recording() {
     let request = WireValue::<pb::CreateRoomRequest>::decode(&[
         0x38, 30, 0x72, 0, 0x72, 3, 0xa0, 0x1f, 2,
     ]).unwrap();
-    apply_internal_options(&mut stored, &request.message, true, Some(&request.wire));
+    assert!(request.message.egress.is_none());
+    let forwarded = super::needs_create_wire(&request.message).then_some(&request.wire);
+    apply_internal_options(&mut stored, &request.message, true, forwarded);
     let saved = WireValue::<pb::RoomInternal>::decode(&stored.encode()).unwrap();
     let agents = saved.wire.repeated("agent_dispatches");
     assert_eq!(agents.len(), 2);

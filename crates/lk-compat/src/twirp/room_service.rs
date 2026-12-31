@@ -61,7 +61,8 @@ pub async fn call(
     match method {
         "CreateRoom" => {
             let req: pb::CreateRoomRequest = decode(codec, body)?;
-            let raw = (codec == Codec::Protobuf && req.egress.is_some()).then_some(body);
+            let raw = (codec == Codec::Protobuf && crate::room_control::needs_create_wire(&req))
+                .then_some(body);
             let room = create_room_wire(s, auth, req, raw).await?;
             Ok(encode::<pb::Room, tj::Room>(codec, &room))
         }
@@ -371,7 +372,9 @@ async fn create_room_wire(
             .await
             .map_err(crate::twirp::worker_error::failure);
     }
-    create_local_owner_wire(state, req, raw.map(Into::into)).await
+    // Only recording options need a wire copy for a standalone owner.
+    let local_raw = raw.filter(|_| req.egress.is_some()).map(Into::into);
+    create_local_owner_wire(state, req, local_raw).await
 }
 
 /// Internal routing CreateRoom boundary shared by public RoomService and
