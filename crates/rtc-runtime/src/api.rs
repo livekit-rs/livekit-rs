@@ -151,6 +151,8 @@ pub enum AgentWorkEvent {
     DeleteDispatch {
         /// Only launches emitted through this room sequence belong to the deletion.
         through_launch_id: u64,
+        /// Jobs already appended, in the order returned by ListDispatch.
+        job_ids: Vec<String>,
         key: RoomKey,
         room_sid: RoomSid,
         dispatch_id: String,

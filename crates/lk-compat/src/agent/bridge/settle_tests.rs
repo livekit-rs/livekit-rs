@@ -219,6 +219,7 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     };
     let delete = |through_launch_id| AgentWorkEvent::DeleteDispatch {
         through_launch_id,
+        job_ids: vec![],
         key: key.clone(),
         room_sid: room.sid.clone(),
         dispatch_id: "AD_reuse".into(),
@@ -239,6 +240,11 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     unreported.worker.clear();
     assert_eq!(to_proto(&to_record(&unreported.job)).state, None);
     bridge.committed(unreported, Some(2));
+    for (i, status) in [0, 2, 3, 4, 101].into_iter().enumerate() {
+        let mut late = assigned(sibling.clone(), &format!("AJ_status_{status}"));
+        late.job.state.as_mut().unwrap().status = status;
+        bridge.committed(late, Some(i + 3));
+    }
     bridge.reap_tombstones();
     assert!(bridge.cleanup_queue.is_empty(), "wait for the old launch's other worker");
     drop(sibling);
@@ -246,7 +252,11 @@ async fn delete_does_not_cancel_a_recreated_dispatch_with_the_same_id() {
     let (jobs, left) = bridge.cleanup_queue.pop_front()
         .expect("the new dispatch cannot hold up deletion of the old one");
     assert!(!left);
-    assert_eq!(jobs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["AJ_first", "AJ_late", "AJ_no_state"]);
+    assert_eq!(
+        jobs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["AJ_first", "AJ_late", "AJ_no_state", "AJ_status_0", "AJ_status_2",
+         "AJ_status_3", "AJ_status_4", "AJ_status_101"]
+    );
 
     let new = bridge.queue.pop_front().unwrap();
     assert!(!bridge.cancelled(&new));
@@ -553,6 +563,44 @@ async fn participant_left_only_terminates_the_selected_job_even_during_commit() 
     assert!(!bridge.owned.contains_key("AJ_superseded"));
     assert!(bridge.owned.contains_key("AJ_current"));
     assert!(bridge.cleanup_queue.is_empty());
+    state.agents.shutdown().await;
+    state.manager.close_all().await;
+    net.shutdown();
+}
+
+#[tokio::test]
+async fn delete_remote_dispatch_uses_stored_jobs_even_without_live_workers() {
+    use crate::service_bus::{
+        local_transport::LocalTransport, redis_transport::TransportLimits,
+        wire::{CompressionPolicy, WireLimits},
+    };
+    let (state, net) = crate::test_support::state().await;
+    let mut bridge = harness(&state);
+    let bus = LocalTransport::new(TransportLimits {
+        wire: WireLimits { encoded_bytes: 1 << 20, decompressed_bytes: 1 << 20 },
+        compression: CompressionPolicy::default(),
+        inbox_messages: 128,
+        subscriptions: 4096,
+        commands: 4096,
+        io_timeout: Duration::from_secs(3),
+    }).unwrap();
+    let cluster = crate::agent::cluster::Cluster::start(
+        bridge.registry.clone(), state.tokens.clone(), 0.7, bus.into(),
+    ).await.unwrap();
+    let ids = ["AJ_pending", "AJ_finished", "AJ_cancelled"];
+    bridge.runtime_event(AgentWorkEvent::DeleteDispatch {
+        through_launch_id: 3,
+        key: RoomKey::new(ProjectId::local(), "stored"),
+        room_sid: "RM_stored".into(),
+        dispatch_id: "AD_stored".into(),
+        job_ids: ids.map(String::from).to_vec(),
+    });
+    bridge.reap_tombstones();
+    let (batch, left) = bridge.cleanup_queue.pop_front().unwrap();
+    assert!(!left);
+    assert!(batch.iter().all(|(_, job)| job.via_rpc));
+    assert_eq!(batch.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ids);
+    cluster.shutdown().await;
     state.agents.shutdown().await;
     state.manager.close_all().await;
     net.shutdown();

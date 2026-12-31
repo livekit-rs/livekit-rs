@@ -1244,6 +1244,7 @@ impl RoomTask {
                 if let Ok(record) = result.as_ref() {
                     self.emit_agent_work(crate::api::AgentWorkEvent::DeleteDispatch {
                         through_launch_id: self.agent_launch_seq,
+                        job_ids: record.jobs.iter().map(|job| job.id.clone()).collect(),
                         key: self.room.key().clone(),
                         room_sid: self.room.sid().clone(),
                         dispatch_id: id.clone(),

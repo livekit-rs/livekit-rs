@@ -354,12 +354,31 @@ impl Bridge {
                 through_launch_id,
                 room_sid,
                 dispatch_id,
-                ..
+                key,
+                job_ids,
             } => {
                 self.deleted.insert((room_sid.clone(), dispatch_id.clone()), through_launch_id);
                 for ((sid, seq), pending) in &mut self.launch_settle_receipts {
                     if *sid == room_sid && pending.dispatch_id == dispatch_id && *seq <= through_launch_id {
                         pending.deleted_through.get_or_insert(through_launch_id);
+                    }
+                }
+                // Go terminates every job in the deleted dispatch, including
+                // those no longer in the live worker registry. Remote routes
+                // need only a job ID. Reuse the normal ordered drain barrier.
+                if self.registry.cluster().is_some() {
+                    for (position, id) in job_ids.into_iter().enumerate() {
+                        self.owned.entry(id).or_insert_with(|| Owned {
+                            launch_id: through_launch_id,
+                            deleted_through: Some(through_launch_id),
+                            position,
+                            key: key.clone(),
+                            room_sid: room_sid.clone(),
+                            dispatch: dispatch_id.clone(),
+                            worker: String::new(),
+                            via_rpc: true,
+                            identity: String::new(),
+                        });
                     }
                 }
                 for (id, owned) in &mut self.owned {
@@ -419,6 +438,9 @@ impl Bridge {
             WorkerEvent::Ping { .. } => {} // keepalive observation only; Go worker.go:135 mutates no job/worker state
             WorkerEvent::JobState { job_id, state, .. } => {
                 if matches!(state.status, 2 | 3) {
+                    if self.owned.get(&job_id).is_some_and(|o| o.via_rpc && o.deleted_through.is_some()) {
+                        return;
+                    }
                     self.owned.remove(&job_id);
                     self.terminate_after_launch.remove(&job_id);
                     if self.pending.contains_key(&job_id) {
@@ -427,7 +449,7 @@ impl Bridge {
                 }
             }
             WorkerEvent::Disconnected { worker_id, .. } => {
-                self.owned.retain(|_, o| o.worker != worker_id)
+                self.owned.retain(|_, o| o.worker != worker_id || (o.via_rpc && o.deleted_through.is_some()))
             }
         }
     }
@@ -483,14 +505,16 @@ impl Bridge {
                     .registry
                     .job_state(&assigned.worker, &assigned.job.id)
                     .is_ok());
-        if !running {
+        let deleted_through = self.launch_settle_receipts
+            .get(&(assigned.context.room_sid.clone(), assigned.context.launch_id))
+            .and_then(|pending| pending.deleted_through);
+        // Responses arriving after the room snapshot also belong to this deletion.
+        if !running && !(assigned.via_rpc && deleted_through.is_some()) {
             return;
         }
         let owned = Owned {
             launch_id: assigned.context.launch_id,
-            deleted_through: self.launch_settle_receipts
-                .get(&(assigned.context.room_sid.clone(), assigned.context.launch_id))
-                .and_then(|pending| pending.deleted_through),
+            deleted_through,
             position: stored.unwrap_or(usize::MAX),
             key: assigned.context.key.clone(),
             room_sid: assigned.context.room_sid.clone(),
