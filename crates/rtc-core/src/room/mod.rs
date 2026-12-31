@@ -104,6 +104,8 @@ pub(super) enum TrackClose {
     /// (`room.go:841`). `!p.IsClosed()` suppresses the broadcast (`room.go:1215`, data `:1261`) but
     /// the unguarded `onParticipantChanged` still reads (`:1218-1220`, data `:1264-1266`).
     Closing,
+    /// Simulated migration and node failure close with isExpectedToResume.
+    SimulatedResume,
     /// `Room.RemoveParticipant` cleared the participant listener (`room.go:1555`) *before* it drove
     /// `p.Close()` (`:1558`), so `p.listener()` is the null implementation
     /// (`participant.go:528-537`, cleared at `:539`) and the hook never reaches the room at all: no

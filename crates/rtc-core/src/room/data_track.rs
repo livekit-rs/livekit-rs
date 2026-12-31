@@ -231,7 +231,7 @@ impl Room {
         // room-driven removal has already cleared (`room.go:1555`), so on `Evicted` no read happens.
         match route {
             TrackClose::Announce => self.broadcast_participant(sid, false, true, now),
-            TrackClose::Closing => self.remember_participant_change(sid),
+            TrackClose::Closing | TrackClose::SimulatedResume => self.remember_participant_change(sid),
             TrackClose::Evicted => {}
         }
         self.mark_room_dirty(false, now);

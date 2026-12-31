@@ -663,6 +663,24 @@ impl Room {
         send_leave: bool,
         now: Instant,
     ) {
+        let route = match reason {
+            DisconnectReason::ClientInitiated
+            | DisconnectReason::ParticipantRemoved
+            | DisconnectReason::DuplicateIdentity
+            | DisconnectReason::JoinFailure => TrackClose::Evicted,
+            _ => TrackClose::Closing,
+        };
+        self.close_participant(sid, reason, send_leave, route, now);
+    }
+
+    pub(super) fn close_participant(
+        &mut self,
+        sid: &ParticipantSid,
+        reason: DisconnectReason,
+        send_leave: bool,
+        route: TrackClose,
+        now: Instant,
+    ) {
         if !self.participants.contains_key(sid) {
             return;
         }
@@ -678,8 +696,8 @@ impl Room {
                 DisconnectReason::ClientInitiated
                     | DisconnectReason::DuplicateIdentity
                     | DisconnectReason::RoomClosed
-                    | DisconnectReason::Migration
-            ) || (reason == DisconnectReason::SignalClose
+            ) || (reason == DisconnectReason::Migration && route != TrackClose::SimulatedResume)
+                || (reason == DisconnectReason::SignalClose
                 && now.saturating_duration_since(p.session_started_at) < Duration::from_secs(3));
             // A secondary ICE connection does not imply primary activation.
             if let Some(active) = p.active_at {
@@ -799,13 +817,6 @@ impl Room {
         // sticky (`publish.rs:882-883`), so `refresh_room_update` finds the rebuild equal to the cache and
         // publishes nothing (`mod.rs:581-583`). What the departure does decide is the order of the two
         // statements at the end of this function.
-        let route = match reason {
-            DisconnectReason::ClientInitiated
-            | DisconnectReason::ParticipantRemoved
-            | DisconnectReason::DuplicateIdentity
-            | DisconnectReason::JoinFailure => TrackClose::Evicted,
-            _ => TrackClose::Closing,
-        };
         for track in &published {
             self.unpublish_track(sid, track, false, route, now);
         }
@@ -817,7 +828,9 @@ impl Room {
             return;
         };
         for (track, sub) in &p.subscriptions {
-            if sub.bound && let Some(&kind) = self.track_kinds.get(track) {
+            if route != TrackClose::SimulatedResume && sub.bound
+                && let Some(&kind) = self.track_kinds.get(track)
+            {
                 self.effects.push(Effect::subscription(
                     &self.info, sid, track, crate::events::SubscriptionChange::Unsubscribed(kind),
                 ));

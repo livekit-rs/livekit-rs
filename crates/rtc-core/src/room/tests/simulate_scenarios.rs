@@ -227,3 +227,46 @@ fn switch_candidate_protocol_reconfigures_both_pcs_and_remembers_only_an_offered
         ));
     }
 }
+
+#[test]
+fn simulated_resume_suppresses_track_end_events_but_counts_pending_failures() {
+    for (scenario, ending) in [
+        (Simulate::Migration, false),
+        (Simulate::NodeFailure, false),
+        (Simulate::ServerLeave, true),
+    ] {
+        let (mut room, now) = room();
+        let alice = room.join(params("alice", 17, true), now).unwrap();
+        let bob = room.join(params("bob", 17, true), now).unwrap();
+        for (owner, viewer) in [(&alice, &bob), (&bob, &alice)] {
+            let transport = room.participants[&owner.sid].primary;
+            let track = video_owner_track(&mut room, now, owner, transport, TrackKind::Video, true);
+            room.subscribe(&viewer.sid, &track, now);
+            room.subscription_bound(&viewer.sid, &track, now);
+            assert!(room.participants[&viewer.sid].subscriptions[&track].bound);
+        }
+        room.handle_request(
+            &alice.sid,
+            alice.generation,
+            SessionRequest::AddTrack(add_track("pending", TrackKind::Audio, TrackSource::Microphone)),
+            now,
+        );
+        room.take_effects();
+        simulate(&mut room, &alice, scenario, now + Duration::from_secs(1));
+        let effects = room.take_effects();
+        let counters = room.lifecycle_counters();
+        assert_eq!(counters.participant_rtc_canceled, 0);
+        assert_eq!(counters.publish_outcomes.get(&("AUDIO".into(), "failure")), Some(&1));
+        assert_eq!(effects.iter().filter(|e| matches!(e,
+            Effect::Event(crate::events::EngineEvent::TrackUnpublished { .. })
+        )).count(), usize::from(ending));
+        assert_eq!(effects.iter().filter(|e| matches!(e,
+            Effect::Subscription(event) if matches!(
+                event.change, crate::events::SubscriptionChange::Unsubscribed(_)
+            )
+        )).count(), if ending { 2 } else { 0 });
+        assert!(effects.iter().any(|e| matches!(e,
+            Effect::Media(MediaCommand::RemoveParticipant(sid)) if sid == &alice.sid
+        )));
+    }
+}

@@ -516,10 +516,14 @@ impl Room {
             // other participants see it leave and rejoin. Reasons follow ToDisconnectReason:
             // SimulateNodeFailure → SERVER_SHUTDOWN, SimulateMigration → MIGRATION.
             Simulate::NodeFailure => {
-                self.remove_participant(sid, DisconnectReason::ServerShutdown, false, now);
+                self.close_participant(
+                    sid, DisconnectReason::ServerShutdown, false, TrackClose::SimulatedResume, now,
+                );
             }
             Simulate::Migration => {
-                self.remove_participant(sid, DisconnectReason::Migration, false, now);
+                self.close_participant(
+                    sid, DisconnectReason::Migration, false, TrackClose::SimulatedResume, now,
+                );
             }
             Simulate::DisconnectSignalOnResume | Simulate::DisconnectSignalOnResumeNoMessages => {
                 if let Some(p) = self.participants.get(sid) {

@@ -1282,7 +1282,7 @@ impl Room {
         let mut released = Vec::new();
         for (subscriber, p) in &mut self.participants {
             if let Some(sub) = p.subscriptions.get_mut(track_sid) {
-                if sub.bound {
+                if sub.bound && route != TrackClose::SimulatedResume {
                     self.effects.push(Effect::subscription(
                         &self.info, subscriber, track_sid,
                         crate::events::SubscriptionChange::Unsubscribed(track.kind),
@@ -1378,10 +1378,16 @@ impl Room {
         // the `Evicted` route no read happens at all and this mark is spent by the departure row.
         match route {
             TrackClose::Announce => self.broadcast_participant(sid, false, true, now),
-            TrackClose::Closing => self.remember_participant_change(sid),
+            TrackClose::Closing | TrackClose::SimulatedResume => self.remember_participant_change(sid),
             TrackClose::Evicted => {}
         }
         self.mark_room_dirty(false, now);
+
+        // The Go close hook suppresses unpublish telemetry when a resume
+        // is expected. Participant teardown already discarded queued tracks.
+        if route == TrackClose::SimulatedResume {
+            return;
+        }
 
         // Go's telemetry hook carries `p.ID()`, `p.Identity()` and `mt.ToProto()` only
         // (`participant.go:4111-4117`): it never reads the participant proto, so it must not consume
