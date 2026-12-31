@@ -418,7 +418,7 @@ impl Room {
                 {
                     return None;
                 }
-                Some(sp.is_recorder() || pp.allows_subscriber(&track, &subscriber, &sp.info.identity))
+                Some(sp.is_recorder() || pp.allows_subscriber(&track, &sp.info.identity))
             });
             if let (Some(allowed), Some(publisher_sid)) = (permission, publisher.as_ref())
                 && let Some(sub) = self.participants.get_mut(&subscriber)
@@ -673,7 +673,7 @@ impl Room {
         let recipients: Vec<_> = self
             .participants
             .iter()
-            .filter(|(subscriber, p)| {
+            .filter(|(_, p)| {
                 // A fast-start binding can precede ACTIVE. DataDownTrack sends
                 // as soon as bound and lets the transport check channel readiness.
                 !p.is_disconnected()
@@ -681,7 +681,7 @@ impl Room {
                     // Membership of a Go DataTrack's subscribedTracks is what gates
                     // forwarding, and an exempt subscriber is never revoked from it.
                     && (p.is_recorder()
-                        || publisher.allows_subscriber(&track, subscriber, &p.info.identity))
+                        || publisher.allows_subscriber(&track, &p.info.identity))
             })
             .filter_map(|(subscriber, p)| {
                 p.data_subscriptions

@@ -737,7 +737,6 @@ fn actual_go20_permission_public_owner_observable_subscope() {
         );
         let permitted = f.r.participants[&f.publisher.sid].allows_subscriber(
             &f.track,
-            &f.subscriber.sid,
             &Identity::from("subscriber"),
         );
         assert_eq!(

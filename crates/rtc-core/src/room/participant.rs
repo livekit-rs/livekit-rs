@@ -223,7 +223,7 @@ pub(crate) struct Participant {
     /// Bound publications waiting for fixed Go's OnTrack moment (DTLS or first RTP).
     pub deferred_publications: Vec<DeferredPublication>,
 
-    pub subscription_permission: Option<SubscriptionPermission>,
+    pub subscription_permission: Option<HashMap<Identity, TrackPermission>>,
     /// Media and data routes remain members until their downtrack closes.
     pub subscribed_routes: HashMap<TrackSid, ParticipantSid>,
     /// Subscriptions this participant wants (track → state).
@@ -457,22 +457,12 @@ impl Participant {
 
     /// Whether `subscriber` may receive `track` under this publisher's
     /// subscription permission. Never set ⇒ everyone.
-    pub fn allows_subscriber(
-        &self,
-        track: &TrackSid,
-        subscriber_sid: &ParticipantSid,
-        subscriber_identity: &Identity,
-    ) -> bool {
-        let Some(perm) = &self.subscription_permission else {
+    pub fn allows_subscriber(&self, track: &TrackSid, subscriber_identity: &Identity) -> bool {
+        let Some(permissions) = &self.subscription_permission else {
             return true;
         };
-        if perm.all_participants {
-            return true;
-        }
-        perm.track_permissions.iter().any(|tp| {
-            let who = tp.participant_identity.as_ref() == Some(subscriber_identity)
-                || tp.participant_sid.as_ref() == Some(subscriber_sid);
-            who && (tp.all_tracks || tp.track_sids.contains(track))
-        })
+        permissions
+            .get(subscriber_identity)
+            .is_some_and(|rule| rule.all_tracks || rule.track_sids.contains(track))
     }
 }

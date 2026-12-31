@@ -91,7 +91,7 @@ impl Room {
             || self
                 .participants
                 .get(publisher)
-                .is_some_and(|p| p.allows_subscriber(track, subscriber, identity))
+                .is_some_and(|p| p.allows_subscriber(track, identity))
     }
 
     /// Interactive requests retain intent for retries. One-shot signalling must
@@ -639,33 +639,34 @@ impl Room {
         perm: SubscriptionPermission,
         now: Instant,
     ) {
-        let tracks: Vec<TrackSid> = match self.participants.get_mut(publisher) {
-            Some(p) => {
-                p.subscription_permission = Some(perm);
-                p.info.tracks.iter().map(|t| t.sid.clone()).collect()
+        let permissions = if perm.all_participants {
+            None
+        } else {
+            let mut resolved = HashMap::new();
+            for rule in perm.track_permissions {
+                let identity = match rule.participant_identity.as_ref() {
+                    Some(id) if !id.0.is_empty() => id.clone(),
+                    _ => {
+                        let Some(sid) = rule.participant_sid.as_ref().filter(|s| !s.0.is_empty()) else {
+                            // A malformed entry invalidates the entire replacement.
+                            return;
+                        };
+                        let Some(subscriber) = self.participants.get(sid) else {
+                            continue;
+                        };
+                        subscriber.info.identity.clone()
+                    }
+                };
+                // Go keeps only the last rule for each resolved identity.
+                resolved.insert(identity, rule);
             }
-            None => return,
+            Some(resolved)
         };
-        // Resolve sid-only entries to identities (upstream matches by identity).
-        let sid_to_identity: Vec<(ParticipantSid, Identity)> = self
-            .participants
-            .values()
-            .map(|p| (p.info.sid.clone(), p.info.identity.clone()))
-            .collect();
-        if let Some(p) = self.participants.get_mut(publisher)
-            && let Some(perm) = p.subscription_permission.as_mut()
-        {
-            for tp in &mut perm.track_permissions {
-                if tp.participant_identity.is_none()
-                    && let Some(psid) = &tp.participant_sid
-                {
-                    tp.participant_identity = sid_to_identity
-                        .iter()
-                        .find(|(s, _)| s == psid)
-                        .map(|(_, i)| i.clone());
-                }
-            }
-        }
+        let Some(p) = self.participants.get_mut(publisher) else {
+            return;
+        };
+        p.subscription_permission = permissions;
+        let tracks: Vec<_> = p.info.tracks.iter().map(|t| t.sid.clone()).collect();
 
         let subscribers: Vec<(ParticipantSid, Identity)> = self
             .participants

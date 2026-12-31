@@ -195,7 +195,7 @@ impl Room {
                     self.participants.get(owner).is_some_and(|publisher| {
                         publisher.published(track).is_some()
                             && (p.is_recorder()
-                                || publisher.allows_subscriber(track, sid, &p.info.identity))
+                                || publisher.allows_subscriber(track, &p.info.identity))
                     })
                 });
             if !eligible {

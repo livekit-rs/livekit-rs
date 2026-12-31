@@ -4856,6 +4856,54 @@ fn data_track_self_subscription_requires_explicit_request_and_forwards() {
 }
 
 #[test]
+fn subscription_permission_resolves_identity_before_replacing_live_routes() {
+    let (mut room, now) = room();
+    let publisher = room.join(params("publisher", 17, true), now).unwrap();
+    let mut join = params("bob", 17, true);
+    join.auto_subscribe_data_track = true;
+    let bob = room.join(join, now).unwrap();
+    activate_data_participant(&mut room, &bob.sid, now);
+    room.handle_request(
+        &publisher.sid,
+        publisher.generation,
+        SessionRequest::PublishDataTrack(data_publish(500, "position")),
+        now,
+    );
+    let track = room.participants[&publisher.sid].info.data_tracks[0].sid.clone();
+    let bound = |room: &Room| {
+        room.participants[&bob.sid].data_subscriptions[&track].handle.is_some()
+    };
+    assert!(bound(&room));
+    let apply = |room: &mut Room, track_permissions| {
+        room.set_subscription_permission(
+            &publisher.sid,
+            SubscriptionPermission { all_participants: false, track_permissions },
+            now,
+        );
+    };
+    let sid_rule = TrackPermission {
+        participant_sid: Some(bob.sid.clone()),
+        all_tracks: true,
+        ..Default::default()
+    };
+    apply(&mut room, vec![TrackPermission {
+        participant_identity: Some(Identity::from("alice")),
+        ..sid_rule.clone()
+    }]);
+    assert!(!bound(&room));
+    apply(&mut room, vec![sid_rule.clone()]);
+    assert!(bound(&room));
+    apply(&mut room, vec![TrackPermission::default()]);
+    assert!(bound(&room));
+    apply(&mut room, vec![sid_rule, TrackPermission {
+        participant_identity: Some(Identity::from("bob")),
+        track_sids: vec![TrackSid::from("TR_a")],
+        ..Default::default()
+    }]);
+    assert!(!bound(&room));
+}
+
+#[test]
 fn data_track_ingress_counts_only_parsed_packets_for_published_handles() {
     let (mut room, now) = room();
     let publisher = room.join(params("publisher", 17, true), now).unwrap();
