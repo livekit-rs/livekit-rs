@@ -296,7 +296,7 @@ fn failure_classification_leaves_publish_cancel_accounting_untouched() {
 }
 
 #[test]
-fn pending_subscription_retry_is_one_attempt_and_unsubscribe_is_one_cancel() {
+fn pending_subscription_retry_counts_one_attempt_without_async_cancel() {
     let (mut room, now) = room();
     let joined = room.join(params("alice", 16, true), now).unwrap();
     let missing: TrackSid = "TR_missing".into();
@@ -307,7 +307,7 @@ fn pending_subscription_retry_is_one_attempt_and_unsubscribe_is_one_cancel() {
     assert_eq!(room.lifecycle_counters().track_subscribe_success, 0);
     room.unsubscribe(&joined.sid, &missing, now);
     room.unsubscribe(&joined.sid, &missing, now);
-    assert_eq!(room.lifecycle_counters().track_subscribe_cancels, 1);
+    assert_eq!(room.lifecycle_counters().track_subscribe_cancels, 0);
     room.subscribe(&joined.sid, &missing, now);
     assert_eq!(room.lifecycle_counters().track_subscribe_attempts, 2);
     room.subscription_failed(
@@ -319,7 +319,7 @@ fn pending_subscription_retry_is_one_attempt_and_unsubscribe_is_one_cancel() {
     room.unsubscribe(&joined.sid, &missing, now);
     assert_eq!(
         room.lifecycle_counters().track_subscribe_cancels,
-        1,
+        0,
         "reported failure is not relabeled cancellation"
     );
 }

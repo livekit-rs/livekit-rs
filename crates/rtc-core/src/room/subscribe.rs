@@ -238,6 +238,12 @@ impl Room {
                 ));
             }
             sub.subscribe_at = Some(sub.desired_since.unwrap_or(now));
+            // Go recordAttempt(false) starts the resolver timeout at the
+            // first lookup, after pending removals. Keep subscribe_at for
+            // latency and never extend this window on automatic retries.
+            if !synchronous {
+                sub.desired_since = Some(now);
+            }
             sub.attempt_reported = true;
             sub.outcome_recorded = false;
             sub.retry_after_user_error = false;
@@ -478,7 +484,9 @@ impl Room {
                 let Some(sub) = p.subscriptions.get_mut(track_sid) else {
                     return;
                 };
-                if sub.desired && !sub.event_reported {
+                // Go UnsubscribeFromTrack clears desired before isCanceled.
+                // Only unsubscribeSynchronous counts the still-pending intent.
+                if p.capabilities.one_shot && sub.desired && !sub.event_reported {
                     self.lifecycle.track_subscribe_cancels += 1;
                 }
                 if sub.bound && let Some(&kind) = self.track_kinds.get(track_sid) {

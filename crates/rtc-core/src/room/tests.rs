@@ -4032,6 +4032,51 @@ fn subscription_limit_timeout_recovers_as_one_new_attempt() {
 }
 
 #[test]
+fn deferred_subscription_timeout_starts_at_first_resolution() {
+    let (mut room, now) = room();
+    let owner = room.join(params("first", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let first = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let mut join = params("viewer", 17, true);
+    join.auto_subscribe = false;
+    let sid = room.join(join, now).unwrap().sid;
+    room.subscribe(&sid, &first, now);
+    room.subscription_bound(&sid, &first, now);
+    room.unsubscribe(&sid, &first, now);
+    let missing = TrackSid::from("TR_missing");
+    room.subscribe(&sid, &missing, now);
+    let admitted = now + Duration::from_secs(1);
+    room.reconcile_missing_subscriptions(admitted);
+    room.subscription_removed(&sid, &first, admitted);
+    room.take_effects();
+    let boundary = admitted + Duration::from_secs(60);
+    room.resolve_subscription(&sid, &missing, boundary);
+    assert!(room.participants[&sid].subscriptions.contains_key(&missing));
+    room.resolve_subscription(&sid, &missing, boundary + Duration::from_millis(1));
+    assert!(!room.participants[&sid].subscriptions.contains_key(&missing));
+    assert_eq!(signals_to(&room.take_effects(), &sid).iter().filter(|event| matches!(
+        event, SignalEvent::SubscriptionResponse { track_sid, error: SubscriptionError::TrackNotFound }
+        if track_sid == &missing
+    )).count(), 1);
+}
+
+#[test]
+fn one_shot_subscription_cancel_counts_pending_intent_once() {
+    let (mut room, now) = room();
+    let owner = room.join(params("owner", 17, true), now).unwrap();
+    let transport = room.participants[&owner.sid].primary;
+    let track = video_owner_track(&mut room, now, &owner, transport, TrackKind::Video, true);
+    let mut join = params("viewer", 17, true);
+    join.auto_subscribe = false;
+    join.capabilities.one_shot = true;
+    let sid = room.join(join, now).unwrap().sid;
+    room.subscribe(&sid, &track, now);
+    room.unsubscribe(&sid, &track, now);
+    room.unsubscribe(&sid, &track, now);
+    assert_eq!(room.lifecycle_counters().track_subscribe_cancels, 1);
+}
+
+#[test]
 fn pending_unsubscribe_delays_new_subscriptions_for_at_most_one_second() {
     for (release, cancel) in [(true, false), (false, false), (true, true)] {
         let (mut room, now) = room();
