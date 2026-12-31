@@ -209,10 +209,9 @@ impl RemoteFeedbackMeter {
             self.epoch.get_or_insert(now);
             self.stats.packets_primary = self.stats.packets_primary.wrapping_add(1);
             self.stats.bytes_primary += bytes as u64;
-            // Extended sequence identity, not uint16 aliasing across wrap.
-            if self.sent.contains(seq) {
-                return;
-            }
+            // Go sequencer.push replaces the whole slot when a new primary
+            // takes the same extended position. Retransmissions never enter
+            // this branch, even when they reuse the primary SSRC.
             self.sent.push(
                 seq,
                 now,
@@ -369,6 +368,25 @@ mod tests {
             assert_eq!(m.reserve_nack(seq, rtt, source, at(201_999)), None);
             assert_eq!(m.reserve_nack(seq, rtt, source, at(202_100)), Some(true));
         }
+    }
+
+    #[test]
+    fn replaced_primary_gets_new_retry_slots_but_rtx_does_not() {
+        let start = Instant::now();
+        let mut meter = RemoteFeedbackMeter::new(Mid::new(), 8);
+        let rtt = Duration::from_millis(70);
+        for offset in [0, 500] {
+            let source = start + Duration::from_millis(offset);
+            meter.sent(100, 120, true, false, source);
+            for (i, expected) in [Some(false), Some(true), Some(true), None].into_iter().enumerate() {
+                let now = source + Duration::from_millis(110 * (i as u64 + 1));
+                assert_eq!(meter.reserve_nack(100, rtt, source, now), expected);
+                if expected.is_some() {
+                    meter.sent(100, 120, false, false, now);
+                }
+            }
+        }
+        assert_eq!(meter.stats.packets_seen, 1);
     }
 
     #[test]
