@@ -105,11 +105,16 @@ const OPEN: u8 = 0;
 const DRAINING: u8 = 1;
 const DROPPING: u8 = 2;
 
+// The first live destination encodes the event. LazyLock drops the captured
+// protobuf after encoding, leaving only the shared bytes for slower queues.
+type EncodeBody = Box<dyn FnOnce() -> Result<Bytes, String> + Send + Sync>;
+type QueuedBody = std::sync::LazyLock<Result<Bytes, String>, EncodeBody>;
+
 struct Item {
     url: String,
     api_key: String,
     event: String,
-    body: Bytes,
+    body: Arc<QueuedBody>,
     enqueued: Instant,
     /// Wall-clock enqueue time, which is what Go reports as `QueuedAt`.
     queued_at: SystemTime,
@@ -528,42 +533,42 @@ impl Inner {
 
     async fn send_with(&self, queue_duration: Duration, item: Item) {
         let url = &item.url;
-        // Upstream stamps `sentAt` before it mints the token, so the reported send
-        // duration covers signing plus every POST attempt
-        // (`resource_url_notifier.go:329-331`, the mint is at `:373`).
+        // ResourceURLNotifier.Process times encoding, signing and delivery
+        // together, and never serializes a dropped or expired event.
         let sent_at = SystemTime::now();
         let send_started = Instant::now();
-        let jwt =
-            match self
-                .minter
-                .webhook_token(&item.api_key, &item.body, rtc_core::util::unix_s())
-            {
-                Ok(t) => t,
-                Err(_) => {
-                    // Go hands this error back from `send` to `Process`, which counts
-                    // a failed dispatch rather than a drop (`resource_url_notifier.go
-                    // :336-338`), and the reason label stays empty.
-                    const NO_KEY: &str = "no singing key or secret was provided";
-                    self.note_drop(url, &item.event, NO_KEY);
-                    self.stats.inc_send_outcome(false);
-                    self.report(
-                        &item,
-                        analytics::Report::attempted(
-                            queue_duration,
-                            sent_at,
-                            send_started.elapsed(),
-                            Some(NO_KEY),
-                        ),
-                    );
-                    return;
-                }
-            };
+        let prepared = QueuedBody::force(&item.body)
+            .as_ref()
+            .map_err(String::as_str)
+            .and_then(|body| {
+                self.minter
+                    .webhook_token(&item.api_key, body, rtc_core::util::unix_s())
+                    .map(|jwt| (body.clone(), jwt))
+                    .map_err(|_| "no singing key or secret was provided")
+            });
+        let (body, jwt) = match prepared {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.note_drop(url, &item.event, reason);
+                self.stats.inc_send_outcome(false);
+                self.report(
+                    &item,
+                    analytics::Report::attempted(
+                        queue_duration,
+                        sent_at,
+                        send_started.elapsed(),
+                        Some(reason),
+                    ),
+                );
+                return;
+            }
+        };
         match delivery::deliver_with_https(
             &self.client,
             &self.https_client,
             url,
             &jwt,
-            item.body.clone(),
+            body,
             self.guard.clone(),
         )
         .await
@@ -668,18 +673,20 @@ impl WebhookNotifier {
         }
         ev.id = rtc_core::ids::new_sid("EV_");
         ev.created_at = rtc_core::util::unix_s();
-        let body = Bytes::from(
-            lk_protocol::json::encode_default(&ev)
-                .map_err(|e| WebhookError::Encoding(e.to_string()))?,
-        );
         let key = events::event_key(&ev);
         let seed = Arc::new(analytics::seed_info(&ev));
+        let event = ev.event.clone();
+        let body = Arc::new(QueuedBody::new(Box::new(move || {
+            lk_protocol::json::encode_default(&ev)
+                .map(Bytes::from)
+                .map_err(|error| error.to_string())
+        })));
         if static_allowed {
             for urlq in &inner.urls {
                 inner.enqueue(urlq, &key, || Item {
                     url: urlq.url.clone(),
                     api_key: inner.api_key.clone(),
-                    event: ev.event.clone(),
+                    event: event.clone(),
                     body: body.clone(),
                     enqueued: Instant::now(),
                     queued_at: SystemTime::now(),
@@ -712,7 +719,7 @@ impl WebhookNotifier {
             inner.enqueue(&inner.extra, &key, || Item {
                 url: extra.url.clone(),
                 api_key: api_key.clone(),
-                event: ev.event.clone(),
+                event: event.clone(),
                 body: body.clone(),
                 enqueued: Instant::now(),
                 queued_at: SystemTime::now(),
@@ -1867,30 +1874,21 @@ mod extra_tests {
             key.into(),
             QueueEntry {
                 id: 77,
-                tx: tx.clone(),
+                tx,
                 worker: tokio::spawn(async {}),
             },
         );
-        assert!(
-            tx.try_send(Item {
-                url: "http://fixture.invalid/".into(),
-                api_key: "key".into(),
-                event: "egress_started".into(),
-                body: Bytes::new(),
-                enqueued: Instant::now(),
-                queued_at: SystemTime::now(),
-                reports: false,
-                seed: Arc::new(analytics::seed_info(
-                    &lk_protocol::livekit::WebhookEvent::default(),
-                )),
-            })
-            .is_ok()
-        );
+        n.notify_webhook_with_extras(
+            event("egress_started"),
+            &[extra("http://fixture.invalid/".into(), "key")],
+        )
+        .unwrap();
         let item = n
             .inner
             .retire_or_take(&n.inner.extra, key, 77, &mut rx)
             .unwrap();
         assert_eq!(item.api_key, "key");
+        assert!(std::sync::LazyLock::get(&item.body).is_none());
         assert_eq!(n.inner.extra.queues.lock().unwrap().len(), 1);
         assert!(
             n.inner
