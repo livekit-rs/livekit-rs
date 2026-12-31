@@ -5592,6 +5592,41 @@ fn subscription_regrant_waits_for_removal_and_discards_old_bind_deadline() {
 }
 
 #[test]
+fn subscription_grant_cleans_expired_settings_before_next_periodic_retry() {
+    let (mut room, now) = room();
+    let mut join = params("viewer", 17, true);
+    join.grants.video.can_subscribe = Some(false);
+    let sid = room.join(join, now).unwrap().sid;
+    activate_data_participant(&mut room, &sid, now);
+    for (suffix, elapsed) in [("expired", 1), ("fresh", 2)] {
+        let at = now + Duration::from_secs(elapsed);
+        room.update_track_settings(&sid, vec![TrackSid::from(suffix)], TrackSettings::default(), at);
+        room.update_data_subscriptions(&sid, vec![DataTrackSubscriptionUpdate {
+            track_sid: TrackSid(format!("DTR_{suffix}")),
+            subscribe: false,
+            target_fps: None,
+        }], at);
+    }
+    room.reconcile_missing_subscriptions(now + Duration::from_secs(60));
+    assert_eq!(room.participants[&sid].data_subscriptions.len(), 2);
+    room.take_effects();
+    room.api_update_participant(
+        &Identity::from("viewer"), "", "", &BTreeMap::new(),
+        Some(crate::permission::ParticipantPermission::default()),
+        now + Duration::from_secs(61),
+    ).unwrap();
+    let p = &room.participants[&sid];
+    assert_eq!(p.subscriptions.len(), 1);
+    assert_eq!(p.track_settings.len(), 1);
+    assert!(p.track_settings.contains_key(&TrackSid::from("fresh")));
+    assert_eq!(p.data_subscriptions.len(), 1);
+    assert!(p.data_subscriptions.contains_key(&TrackSid::from("DTR_fresh")));
+    assert_eq!(signals_to(&room.take_effects(), &sid).iter().filter(|event|
+        matches!(event, SignalEvent::DataTrackSubscriberHandles(map) if map.is_empty())
+    ).count(), 1);
+}
+
+#[test]
 fn subscription_grant_retries_only_desired_media() {
     let (mut room, now) = room();
     let owner = room.join(params("owner", 17, true), now).unwrap();

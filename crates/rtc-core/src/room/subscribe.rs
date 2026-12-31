@@ -8,6 +8,34 @@ use crate::session::SubscriptionError;
 
 use crate::events::{SubscriptionChange, SubscriptionEvent};
 
+impl participant::Participant {
+    /// Settings share the subscription budget. A grant triggers Go ReconcileAll
+    /// between periodic passes, but must resolve desired data tracks before
+    /// deciding whether their missing-source deadline applies.
+    fn cleanup_subscription_entries(
+        &mut self,
+        now: Instant,
+        expire_missing: impl Fn(&participant::DataSubscription, bool) -> bool,
+    ) -> usize {
+        let before = self.data_subscriptions.len();
+        let can_subscribe = self.info.permission.can_subscribe;
+        self.data_subscriptions.retain(|_, sub| match sub.keep_until {
+            Some(until) => now < until,
+            None => !expire_missing(sub, can_subscribe),
+        });
+        self.subscriptions.retain(|track, sub| {
+            if sub.desired || sub.closing || sub.requested
+                || sub.keep_until.is_some_and(|until| now < until)
+            {
+                return true;
+            }
+            self.track_settings.remove(track);
+            false
+        });
+        before - self.data_subscriptions.len()
+    }
+}
+
 impl Effect {
     pub(super) fn subscription(
         room: &RoomInfo,
@@ -391,6 +419,18 @@ impl Room {
         self.next_subscription_retry
     }
 
+    pub(super) fn cleanup_on_subscription_grant(&mut self, sid: &ParticipantSid, now: Instant) {
+        let Some(p) = self.participants.get_mut(sid) else { return };
+        if p.is_disconnected() {
+            return;
+        }
+        // reconcile_data_subscriptions checks for a publisher after the grant.
+        let removed = p.cleanup_subscription_entries(now, |_, _| false);
+        for _ in 0..removed {
+            self.send_data_handles(sid);
+        }
+    }
+
     /// Fixed subscriptionmanager.reconcileWorker: retry the current resolver cause,
     /// and only abandon missing tracks after strictly more than one minute.
     pub(super) fn reconcile_missing_subscriptions(&mut self, now: Instant) {
@@ -419,34 +459,11 @@ impl Room {
             if participant.info.state == ParticipantState::Disconnected {
                 continue;
             }
-            // Settings-only entries expire even while CanSubscribe is false.
-            // Desired subscriptions retry permission failures indefinitely.
-            let before = participant.data_subscriptions.len();
-            let can_subscribe = participant.info.permission.can_subscribe;
-            participant.data_subscriptions.retain(|_, sub| {
-                if let Some(until) = sub.keep_until {
-                    return now < until;
-                }
-                !sub.missing_expired(can_subscribe, now)
+            let removed = participant.cleanup_subscription_entries(now, |sub, can_subscribe| {
+                sub.missing_expired(can_subscribe, now)
             });
-            let removed = before - participant.data_subscriptions.len();
             if removed > 0 {
                 expired_data.push((sid.clone(), removed));
-            }
-            let expired: Vec<_> = participant
-                .subscriptions
-                .iter()
-                .filter(|(_, sub)| {
-                    !sub.desired
-                        && !sub.closing
-                        && !sub.requested
-                        && sub.keep_until.is_none_or(|until| now >= until)
-                })
-                .map(|(track, _)| track.clone())
-                .collect();
-            for track in expired {
-                participant.subscriptions.remove(&track);
-                participant.track_settings.remove(&track);
             }
             // One-shot admission rejects missing tracks before storing intent.
             // Once admitted, Go's periodic worker retries receiver setup too.

@@ -312,6 +312,7 @@ impl Room {
                 } else {
                     // Go SetPermission calls ReconcileAll even when CanSubscribe
                     // stays true. A new recorder grant can unblock a denied track.
+                    self.cleanup_on_subscription_grant(&sid, now);
                     let requested: Vec<_> = self.participants[&sid]
                         .subscriptions
                         .iter()
