@@ -20,9 +20,8 @@
 //! * legacy group wire types are refused outright (`wire.go:201`). This is why Go answers a
 //!   mis-aligned protobuf stream with the complexity message instead of a decode error.
 //!
-//! Allocation accounting currently covers the JoinRequest root, metadata, participant SID
-//! and the repeated AddTrackRequest structs and pointer array. Other message layouts,
-//! maps and nested payloads still need separate allocation models.
+//! Binary allocation accounting models 64-bit generated Go structs, payloads,
+//! merged messages, oneofs and container growth. JSON uses the structural walk.
 //!
 //! Well-known types are the one JSON asymmetry that is approximated: protojson walks `Struct`,
 //! `ListValue` and `Value` as their oneof/map contents (`protojson_wkt.go:105/121`), which charges
@@ -31,6 +30,7 @@
 //! also walks as an opaque value — so the approximation cannot be exercised through the API.
 
 use prost_reflect::{FieldDescriptor, Kind, MessageDescriptor};
+use std::collections::HashMap;
 
 use super::codec::Codec;
 use super::error::TwirpError;
@@ -96,7 +96,8 @@ pub fn check(
     }
     let mut walk = Walk {
         max_fields: (size_limit / BYTES_PER_FIELD) as i64,
-        fields: 0,
+        limit: usize::try_from(size_limit.saturating_mul(16)).unwrap_or(usize::MAX),
+        ..Default::default()
     };
     let outcome = match codec {
         Codec::Protobuf => walk.wire(input, body, 1),
@@ -143,56 +144,185 @@ pub(crate) fn exceeded(
 
 // Go's generated decoder on 64-bit targets. These are allocation costs from
 // protocol/decodebudget.Proto.Estimate, not Rust struct sizes.
-struct JoinCost {
-    bytes: usize,
-    tracks: usize,
-    capacity: usize,
+fn allocation(n: usize) -> usize {
+    const CLASSES: &[usize] = &[
+        0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288,
+        320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536,
+        1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192,
+        9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576,
+        27264, 28672, 32768,
+    ];
+    if n > 32768 {
+        return n.next_multiple_of(8192);
+    }
+    CLASSES[CLASSES.partition_point(|&size| size < n)]
 }
 
-impl JoinCost {
-    fn allocation(n: usize) -> usize {
-        const CLASSES: &[usize] = &[
-            0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
-            288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280,
-            1408, 1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528,
-            6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432,
-            19072, 20480, 21760, 24576, 27264, 28672, 32768,
-        ];
-        if n > 32768 {
-            return n.next_multiple_of(8192);
+#[derive(Default)]
+struct MessageCost {
+    unknown: FieldCost,
+    fields: HashMap<u32, FieldCost>,
+    variants: HashMap<i32, u32>,
+}
+
+#[derive(Default)]
+struct FieldCost {
+    len: usize,
+    capacity: usize,
+    map_allocated: bool,
+    child: Option<Box<MessageCost>>,
+}
+
+fn width(kind: &Kind) -> usize {
+    match kind {
+        Kind::Bool => 1,
+        Kind::Int32
+        | Kind::Sint32
+        | Kind::Uint32
+        | Kind::Float
+        | Kind::Fixed32
+        | Kind::Sfixed32
+        | Kind::Enum(_) => 4,
+        Kind::String => 16,
+        Kind::Bytes => 24,
+        _ => 8,
+    }
+}
+
+fn pointers(kind: &Kind) -> bool {
+    matches!(kind, Kind::String | Kind::Bytes | Kind::Message(_))
+}
+
+fn variant(field: &FieldDescriptor) -> Option<i32> {
+    let raw = field.field_descriptor_proto();
+    raw.oneof_index.filter(|_| !raw.proto3_optional())
+}
+
+// Generated Go open structs lay out fields in declaration order between
+// MessageState and the unknown-fields slice plus size cache.
+fn layout(desc: &MessageDescriptor) -> usize {
+    let mut size = 8usize;
+    let mut variants = Vec::new();
+    for raw in &desc.descriptor_proto().field {
+        let Some(field) = desc.get_field(raw.number() as u32) else {
+            continue;
+        };
+        let bytes = if let Some(index) = variant(&field) {
+            if variants.contains(&index) {
+                continue;
+            }
+            variants.push(index);
+            16
+        } else if field.is_map() {
+            8
+        } else if field.is_list() || matches!(field.kind(), Kind::Bytes) {
+            24
+        } else if field.supports_presence() {
+            8
+        } else {
+            width(&field.kind())
+        };
+        size = size.next_multiple_of(bytes.min(8)) + bytes;
+    }
+    allocation(size.next_multiple_of(8) + 32)
+}
+
+fn array_cost(bytes: usize, scanned: bool) -> (usize, usize) {
+    let header = if scanned && (513..=32760).contains(&bytes) {
+        8
+    } else {
+        0
+    };
+    let cost = allocation(bytes + header);
+    (cost, cost - header)
+}
+
+impl FieldCost {
+    fn append(&mut self, count: usize, elem: usize, scanned: bool) -> usize {
+        self.len += count;
+        if self.len <= self.capacity {
+            return 0;
         }
-        CLASSES[CLASSES.partition_point(|&size| size < n)]
+        let mut next = self.capacity;
+        if self.len > 2 * next {
+            next = self.len;
+        } else if next < 256 {
+            next *= 2;
+        } else {
+            while next < self.len {
+                next += (next + 768) / 4;
+            }
+        }
+        let (cost, usable) = array_cost(next * elem, scanned);
+        self.capacity = usable / elem;
+        cost
     }
 
-    fn charge(&mut self, number: u32, len: usize, limit: usize) -> R<()> {
-        match number {
-            3 | 9 => self.bytes += Self::allocation(len),
-            5 => {
-                self.bytes += 240;
-                if self.tracks == self.capacity {
-                    // runtime.growslice for one more pointer, including malloc
-                    // headers on scanned small objects above 512 bytes.
-                    let cap = self.capacity;
-                    let next = if cap < 256 { (2 * cap).max(1) } else { cap + (cap + 768) / 4 };
-                    let requested = next * 8;
-                    let header = if (513..=32760).contains(&requested) { 8 } else { 0 };
-                    let allocated = Self::allocation(requested + header);
-                    self.bytes += allocated;
-                    self.capacity = (allocated - header) / 8;
-                }
-                self.tracks += 1;
+    fn element(&mut self, kind: &Kind, packed: Option<usize>) -> usize {
+        match packed {
+            None => self.append(1, width(kind), pointers(kind)),
+            Some(0) => 0,
+            Some(count) => {
+                self.len += count;
+                self.capacity = self.len;
+                allocation(self.len * width(kind))
             }
-            _ => return Ok(()),
         }
-        // decodebudget.tally adds a five percent margin.
-        if self.bytes + self.bytes / 20 > limit {
+    }
+}
+
+// Go's generated map decoder boxes non-message keys and values and
+// charges each entry as a new insertion, including duplicate keys.
+fn map_cost(n: usize, key: &Kind, value: &Kind) -> usize {
+    let slot = (width(key) + width(value)).next_multiple_of(8);
+    let group = 8 * (1 + slot);
+    let groups = |count| array_cost(count * group, pointers(key) || pointers(value)).0;
+    let table = |slots| 32 + groups(slots / 8);
+    let growth = match n {
+        0 => groups(1),
+        8 => table(16) + 8,
+        14..896 if n % 7 == 0 && (n / 7).is_power_of_two() => table(n / 7 * 16),
+        896 => 2 * table(1024) + allocation(16),
+        1536.. if n % 768 == 0 && (n / 768).is_power_of_two() => {
+            let tables = 2 * (n / 768);
+            tables * table(1024) + allocation(tables * 8)
+        }
+        _ => 0,
+    };
+    let boxed = |kind: &Kind| {
+        if matches!(kind, Kind::Message(_)) {
+            0
+        } else {
+            2 * allocation(width(kind))
+        }
+    };
+    growth + boxed(key) + boxed(value)
+}
+
+impl Walk {
+    fn charge(&mut self, bytes: usize) -> R<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes.saturating_add(self.bytes / 20) > self.limit {
             return Err(Bail::Over);
         }
         Ok(())
     }
+
+    fn message_cost(&mut self, desc: &MessageDescriptor) -> usize {
+        if let Some(cost) = self.layouts.get(desc.full_name()) {
+            return *cost;
+        }
+        let cost = layout(desc);
+        self.layouts.insert(desc.full_name().to_owned(), cost);
+        cost
+    }
 }
 
+#[derive(Default)]
 struct Walk {
+    limit: usize,
+    bytes: usize,
+    layouts: HashMap<String, usize>,
     max_fields: i64,
     fields: i64,
 }
@@ -210,13 +340,24 @@ impl Walk {
 
     // ---------------------------------------------------------------- protobuf
 
-    fn wire(&mut self, desc: &MessageDescriptor, mut data: &[u8], depth: i32) -> R<()> {
+    fn wire(&mut self, desc: &MessageDescriptor, data: &[u8], depth: i32) -> R<()> {
+        let root = self.message_cost(desc);
+        self.charge(root)?;
+        self.message(desc, data, depth, &mut MessageCost::default())
+    }
+
+    fn message(
+        &mut self,
+        desc: &MessageDescriptor,
+        mut data: &[u8],
+        depth: i32,
+        state: &mut MessageCost,
+    ) -> R<()> {
         if depth > MAX_DEPTH {
             return Err(Bail::Over);
         }
-        let mut join = (depth == 1 && desc.full_name() == "livekit.JoinRequest")
-            .then_some(JoinCost { bytes: 160, tracks: 0, capacity: 0 });
         while !data.is_empty() {
+            let start = data.len();
             self.count()?;
             let Some((number, wt, consumed)) = read_tag(data) else {
                 return Ok(());
@@ -233,24 +374,94 @@ impl Walk {
             data = &data[consumed..];
             // A field the descriptor does not have, or has with another wire type, is kept as unknown:
             // counted once and never walked (`wire.go:227-238`).
-            let Some(field) = field else { continue };
-            let packable = is_packable(&field);
-            let expected = wire_type(&field.kind());
-            if wt != expected && !(wt == WT_BYTES && packable) {
+            let Some(field) = field
+                .as_ref()
+                .filter(|f| wt == wire_type(&f.kind()) || (wt == WT_BYTES && is_packable(f)))
+            else {
+                if let Some(f) = field {
+                    if f.is_map() {
+                        let fs = state.fields.entry(number).or_default();
+                        if !std::mem::replace(&mut fs.map_allocated, true) {
+                            self.charge(48)?;
+                        }
+                    } else if let Some(index) = variant(&f)
+                        && state.variants.get(&index) != Some(&number)
+                    {
+                        self.charge(allocation(width(&f.kind())))?;
+                    }
+                }
+                self.charge(state.unknown.append(start - data.len(), 1, false))?;
                 continue;
+            };
+            let kind = field.kind();
+            let oneof = variant(field);
+            if let Some(index) = oneof
+                && let Some(old) = state.variants.insert(index, number)
+                && old != number
+            {
+                state.fields.remove(&old);
             }
-            if wt != WT_BYTES {
-                continue;
+            if matches!(kind, Kind::String | Kind::Bytes) {
+                self.charge(allocation(payload.len()))?;
             }
-            if let Some(cost) = &mut join {
-                cost.charge(number, payload.len(), (self.max_fields as usize).saturating_mul(128))?;
-            }
-            match field.kind() {
-                // A message field recurses; a map recurses into its synthetic entry message, whose key
-                // and value are ordinary fields, which is exactly how Go prices the same bytes.
-                Kind::Message(child) => self.wire(&child, payload, depth + 1)?,
-                _ if packable => self.packed(expected, payload)?,
-                _ => {}
+            if field.is_map() {
+                let Kind::Message(entry) = kind else {
+                    unreachable!()
+                };
+                let value = entry.map_entry_value_field().kind();
+                let fs = state.fields.entry(number).or_default();
+                if !std::mem::replace(&mut fs.map_allocated, true) {
+                    self.charge(48)?;
+                }
+                self.charge(map_cost(
+                    fs.len,
+                    &entry.map_entry_key_field().kind(),
+                    &value,
+                ))?;
+                fs.len += 1;
+                if let Kind::Message(child) = value {
+                    let cost = self.message_cost(&child);
+                    self.charge(cost)?;
+                }
+                self.message(&entry, payload, depth + 1, &mut MessageCost::default())?;
+            } else if field.is_list() {
+                let packed = if wt == WT_BYTES && is_packable(field) {
+                    let before = self.fields;
+                    self.packed(wire_type(&kind), payload)?;
+                    Some((self.fields - before) as usize)
+                } else {
+                    None
+                };
+                self.charge(
+                    state
+                        .fields
+                        .entry(number)
+                        .or_default()
+                        .element(&kind, packed),
+                )?;
+                if let Kind::Message(child) = kind {
+                    let cost = self.message_cost(&child);
+                    self.charge(cost)?;
+                    self.message(&child, payload, depth + 1, &mut MessageCost::default())?;
+                }
+            } else if let Kind::Message(child) = kind {
+                let fs = state.fields.entry(number).or_default();
+                if fs.child.is_none() && !desc.is_map_entry() {
+                    let cost = self.message_cost(&child);
+                    self.charge(cost + if oneof.is_some() { 8 } else { 0 })?;
+                }
+                self.message(
+                    &child,
+                    payload,
+                    depth + 1,
+                    fs.child.get_or_insert_with(Default::default),
+                )?;
+            } else if oneof.is_some()
+                || (field.supports_presence()
+                    && !desc.is_map_entry()
+                    && state.fields.insert(number, FieldCost::default()).is_none())
+            {
+                self.charge(allocation(width(&kind)))?;
             }
         }
         Ok(())
@@ -803,11 +1014,42 @@ mod tests {
             .expect("pinned descriptor must exist")
     }
 
+    #[test]
+    fn generated_wire_costs_match_go_estimate() {
+        // protocol/utils/decodebudget.Proto.Estimate with 16 empty submessages.
+        for (name, number, expected) in [
+            ("CreateRoomRequest", 14, 2595),
+            ("CreateRoomRequest", 15, 3502),
+            ("JoinRequest", 4, 3486),
+            ("CreateRoomRequest", 6, 285),
+            ("UpdateSubscriptionsRequest", 5, 1738),
+            ("JoinRequest", 5, 4460),
+            ("SignalRequest", 4, 327),
+            ("TrackCompositeEgressRequest", 13, 2662),
+        ] {
+            let desc = input(&format!("livekit.{name}"));
+            let body = [(number << 3) | 2, 0].repeat(16);
+            let mut walk = budget(100);
+            walk.wire(&desc, &body, 1).unwrap();
+            assert_eq!(
+                walk.bytes + walk.bytes / 20,
+                expected,
+                "{name} field {number}"
+            );
+            let limit = (expected as u64).div_ceil(16);
+            assert!(check(Codec::Protobuf, &desc, &body, limit.max(128)).is_none());
+            if limit > 128 {
+                assert!(check(Codec::Protobuf, &desc, &body, limit - 1).is_some());
+            }
+        }
+    }
+
     /// A `Walk` with a hand-sized budget, so counts are asserted exactly.
     fn budget(max_fields: i64) -> Walk {
         Walk {
             max_fields,
-            fields: 0,
+            limit: usize::MAX,
+            ..Default::default()
         }
     }
 
