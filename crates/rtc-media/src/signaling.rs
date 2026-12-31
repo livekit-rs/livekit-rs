@@ -2552,6 +2552,7 @@ impl MediaEngine {
             || !t.rtc.media(mid).is_some_and(|m| !m.disabled() && m.direction().is_sending())
             || !self.ups.get(d.up).is_some_and(|up| sender_can_bind(t, mid, up))
         {
+            t.retire_fec_send(mid);
             match t.role() {
                 PcRole::Subscriber => {
                     t.pending_stops.push(mid);
@@ -2648,17 +2649,18 @@ impl MediaEngine {
         let Some(t) = self.transports.get_mut(&tid) else {
             return;
         };
-        // Retire before negotiation can replace the sender. Codec fallback
-        // detaches the old MID without calling remove_down.
-        if let Some(mid) = mid {
-            t.retire_fec_send(mid);
-        }
         t.pending_adds.retain(|x| *x != di);
         t.pending_single.retain(|x| *x != di);
         if resume && let Some(sender) = d.cache_sender() {
             t.assigned.retain(|(_, index)| *index != di);
+            t.suspend_fec_send(sender.mid);
             t.cached_senders.insert(d.spec.track_sid.clone(), sender);
             return;
+        }
+        // Retire before negotiation can replace the sender. Codec fallback
+        // detaches the old MID without calling remove_down.
+        if let Some(mid) = mid {
+            t.retire_fec_send(mid);
         }
         match (t.role(), mid) {
             (PcRole::Subscriber, Some(mid)) => {

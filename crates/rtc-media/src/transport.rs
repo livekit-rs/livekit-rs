@@ -1160,6 +1160,19 @@ impl Transport {
         );
     }
 
+    /// Go seeds the next DownTrack with the encoder sequence, but creates
+    /// a fresh loss window. Stop watching reports while the sender is idle.
+    pub(crate) fn suspend_fec_send(&mut self, mid: Mid) {
+        self.close_fec_send(mid);
+        let saved = self.take_paused_fec(mid);
+        if saved.seed.is_some() {
+            self.fec_send_states.insert(mid, PausedFecSend {
+                seed: saved.seed,
+                ..Default::default()
+            });
+        }
+    }
+
     /// A detached sender cannot resume, including when its last answer declined FEC.
     pub(crate) fn retire_fec_send(&mut self, mid: Mid) {
         self.close_fec_send(mid);

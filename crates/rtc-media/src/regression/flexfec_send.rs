@@ -1075,6 +1075,43 @@ fn fec_loss_before_first_repair_offer_seeds_the_first_encoder() {
     assert_eq!(t.fec_send[&media].loss().update(120, 3), Some(38));
 }
 
+#[test]
+fn simulated_resume_keeps_negotiated_fec_sequence_until_final_detach() {
+    let now = Instant::now();
+    let mut e = engine(now);
+    e.cfg.rtc.flexfec.downstream_enabled = true;
+    let (mut e, tid, active, mut peer, _) =
+        video_bind_with_engine(e, now, false, |_, _| {}, |_, _| {});
+    let down = e.downs.get(active).unwrap();
+    let mid = down.mid.unwrap();
+    let source = e.ups.get(down.up).unwrap().mid;
+    let spec = down.spec.clone();
+    let mut change = peer.sdp_api();
+    change.ice_restart(true);
+    let (offer, _) = change.apply().unwrap();
+    let offered = map_sections(&offer.to_sdp_string(), |id, section| {
+        (id == Some(mid.to_string().as_str())).then(|| offer_names_flexfec(section, CLIENT_FEC_PT))
+    });
+    e.on_remote_description(tid, SdpType::Offer, offered, 2, now);
+    let t = &e.transports[&tid];
+    let decl = t.fec_send_offers[&mid];
+    let seed = t.fec_send[&decl.media].state();
+    e.retire_publication(&spec.track_sid, false, now);
+    let t = &e.transports[&tid];
+    assert!(!t.fec_send.contains_key(&decl.media));
+    assert_eq!(t.fec_send_offers.get(&mid), Some(&decl));
+    let at = now + Duration::from_millis(100);
+    e.bind_track(tid, &source.to_string(), spec.track_sid.clone(), at);
+    e.subscribe(spec.clone(), at);
+    assert_eq!(e.transports[&tid].fec_send[&decl.media].state(), seed);
+    let di = e.down_by_key[&(spec.subscriber, spec.track_sid)];
+    e.remove_down(di, at);
+    let t = &e.transports[&tid];
+    assert!(!t.fec_send.contains_key(&decl.media));
+    assert!(!t.fec_send_offers.contains_key(&mid));
+    assert!(!t.fec_send_answered.contains_key(&mid));
+}
+
 /// Rewrite a receiving video section of a client offer so it names flexfec-03, which is what a browser
 /// does and what str0m cannot do for itself (it has no slot for the codec). Any line already on that
 /// payload type goes first, so the section states the type once.
