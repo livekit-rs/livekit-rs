@@ -270,9 +270,7 @@ impl Room {
                             .find(|d| d.info.sid == track_sid)
                     });
                     if let Some(deferred) = deferred {
-                        if update_receiver_metadata(&mut deferred.info, &mime_type, layers, one_shot) {
-                            deferred.info.version.advance();
-                        }
+                        update_receiver_metadata(&mut deferred.info, &mime_type, layers, one_shot);
                         // An SDP receiver belongs in the join snapshot. An early packet
                         // can enrich its metadata but must not announce it before DTLS.
                         if !deferred.needs_rtp {
@@ -304,9 +302,8 @@ impl Room {
                                     .iter_mut()
                                     .find(|d| d.info.sid == track_sid)
                             })
-                            && update_receiver_metadata(&mut deferred.info, &mime_type, Vec::new(), false)
                         {
-                            deferred.info.version.advance();
+                            update_receiver_metadata(&mut deferred.info, &mime_type, Vec::new(), false);
                         }
                         return;
                     }
@@ -452,9 +449,7 @@ impl Room {
                         self.release_unknown_codec(&owner, &track_sid, &mime_type, now);
                         return;
                     }
-                    if update_receiver_metadata(&mut deferred.info, &mime_type, layers, one_shot) {
-                        deferred.info.version.advance();
-                    }
+                    update_receiver_metadata(&mut deferred.info, &mime_type, layers, one_shot);
                     // A complete frame may also precede the transport notification.
                     if deferred.needs_rtp {
                         self.release_deferred_publications(&owner, Some(&track_sid), now);
@@ -639,7 +634,6 @@ impl Room {
             }
             let changed = update_receiver_metadata(track, &mime_type, layers, one_shot);
             if changed {
-                track.version.advance();
                 p.mark_dirty();
             }
             changed
@@ -798,6 +792,8 @@ fn undeclared_video_codec(track: &TrackInfo, mime_type: &str) -> bool {
             .any(|codec| codec.mime_type.eq_ignore_ascii_case(mime_type))
 }
 
+// Go assigns TrackInfo.Version once on publication. Receiver observations
+// enrich the same publication, even when a backup codec binds later.
 fn update_receiver_metadata(
     track: &mut TrackInfo,
     mime_type: &str,

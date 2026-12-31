@@ -9647,6 +9647,7 @@ fn check_codec_binding(
     assert_eq!(info.layers[0].repair_ssrc, 0);
     assert_eq!(info.codecs[1].layers[0].ssrc, 31);
     assert_eq!(info.codecs[1].layers[0].repair_ssrc, 0);
+    let publication_version = info.version;
     let primary_layers = vec![VideoLayer {
         quality: VideoQuality::High,
         width: 1280,
@@ -9686,6 +9687,7 @@ fn check_codec_binding(
     );
     let info = &room.participants[&owner.sid].info.tracks[0];
     assert_eq!(info.mime_type, "video/vp9");
+    assert_eq!(info.version, publication_version);
     assert_eq!(info.layers, primary_layers);
     assert_eq!(info.mid, "0");
     assert_eq!(info.codecs[0], primary);

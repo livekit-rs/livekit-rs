@@ -990,7 +990,6 @@ fn raw_rid_registration_publishes_complete_metadata_and_completes_supervision() 
         if !backup {
             complete.layers = expected.clone();
         }
-        complete.version.advance();
         assert_eq!(tracks[0], complete);
         assert_eq!(room.participants[&alice.sid].info.tracks, tracks);
         let observer_tracks = signals_to(&effects, &bob.sid)
