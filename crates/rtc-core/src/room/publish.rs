@@ -13,6 +13,17 @@ impl Room {
     pub(super) fn add_track(&mut self, sid: &ParticipantSid, req: AddTrack, now: Instant) {
         self.add_track_with_info(sid, req, now, None);
     }
+    fn record_publish_request(&mut self, sid: &ParticipantSid, info: &TrackInfo) {
+        let event = crate::events::TrackPublishRequestEvent {
+            room_sid: self.info.sid.clone(),
+            room_name: self.info.name.clone(),
+            participant: sid.clone(),
+            identity: self.participants[sid].info.identity.clone(),
+            track: info.clone(),
+        };
+        self.effects.push(Effect::TrackPublishRequested(event));
+    }
+
     fn add_track_with_info(
         &mut self,
         sid: &ParticipantSid,
@@ -230,6 +241,7 @@ impl Room {
             // Go registers even a queued AddTrack with the supervisor.
             if new_attempt {
                 self.publication_pending(sid, &info.sid, info.muted, now);
+                self.record_publish_request(sid, &info);
             }
             self.participants
                 .get_mut(sid)
@@ -258,6 +270,10 @@ impl Room {
                 self.participants[sid].codec_restrictions,
             )
         });
+        // A queued declaration already emitted its request at admission.
+        if new_attempt {
+            self.record_publish_request(sid, &info);
+        }
         let spec = published_spec(&info, &req.cid);
         let transport = {
             let p = self.participants.get_mut(sid).expect("checked");

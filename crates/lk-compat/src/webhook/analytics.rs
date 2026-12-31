@@ -50,31 +50,100 @@ pub struct AnalyticsSlot {
     sink: Mutex<Option<Arc<dyn AnalyticsSink>>>,
 }
 
-pub(super) fn track_mute_event(event: rtc_core::events::TrackMuteEvent) -> AnalyticsEvent {
+fn track_event(
+    kind: AnalyticsEventType,
+    room_sid: &rtc_core::ids::RoomSid,
+    room_name: &rtc_core::ids::RoomName,
+    participant: &rtc_core::ids::ParticipantSid,
+    identity: Option<&rtc_core::ids::Identity>,
+    track: &rtc_core::model::TrackInfo,
+) -> AnalyticsEvent {
     use lk_protocol::livekit::{ParticipantInfo, Room};
+    AnalyticsEvent {
+        r#type: kind as i32,
+        timestamp: Some(to_timestamp(SystemTime::now())),
+        room_id: room_sid.0.clone(),
+        room: Some(Room {
+            sid: room_sid.0.clone(),
+            name: room_name.0.clone(),
+            ..Default::default()
+        }),
+        participant_id: participant.0.clone(),
+        participant: Some(ParticipantInfo {
+            sid: participant.0.clone(),
+            identity: identity.map(|i| i.0.clone()).unwrap_or_default(),
+            ..Default::default()
+        }),
+        track_id: track.sid.0.clone(),
+        track: Some(crate::convert::track_info_to_proto(track)),
+        ..Default::default()
+    }
+}
+
+pub(super) fn track_mute_event(event: rtc_core::events::TrackMuteEvent) -> AnalyticsEvent {
     let kind = if event.track.muted {
         AnalyticsEventType::TrackMuted
     } else {
         AnalyticsEventType::TrackUnmuted
     };
-    AnalyticsEvent {
-        r#type: kind as i32,
-        timestamp: Some(to_timestamp(SystemTime::now())),
-        room_id: event.room_sid.0.clone(),
-        room: Some(Room {
-            sid: event.room_sid.0,
-            name: event.room_name.0,
-            ..Default::default()
-        }),
-        participant_id: event.participant.0.clone(),
-        participant: Some(ParticipantInfo {
-            sid: event.participant.0,
-            ..Default::default()
-        }),
-        track_id: event.track.sid.0.clone(),
-        track: Some(crate::convert::track_info_to_proto(&event.track)),
-        ..Default::default()
-    }
+    track_event(
+        kind,
+        &event.room_sid,
+        &event.room_name,
+        &event.participant,
+        None,
+        &event.track,
+    )
+}
+
+pub(super) fn publish_request(event: rtc_core::events::TrackPublishRequestEvent) -> AnalyticsEvent {
+    track_event(
+        AnalyticsEventType::TrackPublishRequested,
+        &event.room_sid,
+        &event.room_name,
+        &event.participant,
+        Some(&event.identity),
+        &event.track,
+    )
+}
+
+pub(super) fn publication_event(event: &rtc_core::events::EngineEvent) -> Option<AnalyticsEvent> {
+    use rtc_core::events::EngineEvent;
+    // Go augments TRACK_PUBLISHED with the publisher identity. TRACK_UNPUBLISHED
+    // uses newTrackEvent unchanged, even though its webhook includes identity.
+    let (kind, room, participant, identity, track) = match event {
+        EngineEvent::TrackPublished {
+            room,
+            participant,
+            track,
+        } => (
+            AnalyticsEventType::TrackPublished,
+            room,
+            participant,
+            Some(&participant.identity),
+            track,
+        ),
+        EngineEvent::TrackUnpublished {
+            room,
+            participant,
+            track,
+        } => (
+            AnalyticsEventType::TrackUnpublished,
+            room,
+            participant,
+            None,
+            track,
+        ),
+        _ => return None,
+    };
+    Some(track_event(
+        kind,
+        &room.sid,
+        &room.name,
+        &participant.sid,
+        identity,
+        track,
+    ))
 }
 
 impl AnalyticsSlot {

@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn track_mute_analytics_reach_the_sink_without_webhook_urls() {
+    fn track_mute_and_publication_analytics_reach_the_sink_without_webhook_urls() {
         use crate::auth::KeyStore;
         use crate::room_control::events::RoutingEvents;
         use crate::webhook::{WebhookNotifier, analytics::AnalyticsSink};
@@ -316,10 +316,33 @@ mod tests {
                 track: TrackInfo { muted, ..track() },
             });
         }
+        router.track_publish_requested(rtc_core::events::TrackPublishRequestEvent {
+            room_sid: room().sid,
+            room_name: room().name,
+            participant: participant().sid,
+            identity: participant().identity,
+            track: track(),
+        });
+        router.emit(EngineEvent::TrackPublished {
+            room: room(),
+            participant: participant(),
+            track: track(),
+        });
+        router.emit(EngineEvent::TrackUnpublished {
+            room: room(),
+            participant: participant(),
+            track: track(),
+        });
         let events = capture.0.lock().unwrap();
-        assert_eq!(events.len(), 2);
-        for (event, muted) in events.iter().zip([true, false]) {
-            assert_eq!(event.r#type, if muted { 23 } else { 24 });
+        assert_eq!(events.len(), 5);
+        for (event, (kind, muted, identity)) in events.iter().zip([
+            (23, true, ""),
+            (24, false, ""),
+            (20, false, "alice"),
+            (4, false, "alice"),
+            (5, false, ""),
+        ]) {
+            assert_eq!(event.r#type, kind);
             assert!(event.timestamp.is_some());
             assert_eq!(event.room_id, "RM_a");
             assert_eq!(event.room, Some(minimal_room_proto(&room())));
@@ -328,6 +351,7 @@ mod tests {
                 event.participant,
                 Some(pb::ParticipantInfo {
                     sid: "PA_a".into(),
+                    identity: identity.into(),
                     ..Default::default()
                 })
             );

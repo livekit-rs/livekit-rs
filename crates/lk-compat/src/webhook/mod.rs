@@ -734,6 +734,12 @@ impl WebhookNotifier {
 }
 
 impl EventSink for WebhookNotifier {
+    fn track_publish_requested(&self, event: rtc_core::events::TrackPublishRequestEvent) {
+        if !self.inner.analytics.detached() {
+            self.inner.analytics.emit(analytics::publish_request(event));
+        }
+    }
+
     fn track_mute_changed(&self, event: rtc_core::events::TrackMuteEvent) {
         if !self.inner.analytics.detached() {
             self.inner.analytics.emit(analytics::track_mute_event(event));
@@ -742,6 +748,11 @@ impl EventSink for WebhookNotifier {
 
     fn emit(&self, event: EngineEvent) {
         self.notify_webhook(events::to_webhook_event(&event, self.inner.full_room));
+        if !self.inner.analytics.detached()
+            && let Some(record) = analytics::publication_event(&event)
+        {
+            self.inner.analytics.emit(record);
+        }
     }
 }
 

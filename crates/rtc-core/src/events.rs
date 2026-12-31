@@ -75,11 +75,22 @@ pub struct TrackMuteEvent {
     pub track: TrackInfo,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackPublishRequestEvent {
+    pub room_sid: crate::ids::RoomSid,
+    pub room_name: crate::ids::RoomName,
+    pub participant: crate::ids::ParticipantSid,
+    pub identity: crate::ids::Identity,
+    pub track: TrackInfo,
+}
+
 pub trait EventSink: Send + Sync + 'static {
     /// Must not block; implementations queue.
     fn emit(&self, event: EngineEvent);
     /// Analytics only. Mute transitions do not produce webhooks.
     fn track_mute_changed(&self, _event: TrackMuteEvent) {}
+    /// Accepted declarations, including queued replacements, before media arrives.
+    fn track_publish_requested(&self, _event: TrackPublishRequestEvent) {}
     fn reserve_room(&self, _room: &RoomInfo) -> Result<(), String> {
         Ok(())
     }

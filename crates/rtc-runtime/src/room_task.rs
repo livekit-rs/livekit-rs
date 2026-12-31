@@ -1590,6 +1590,7 @@ impl RoomTask {
                     });
                 }
             }
+            Effect::TrackPublishRequested(event) => self.events.track_publish_requested(event),
             Effect::TrackMuteChanged(event) => self.events.track_mute_changed(event),
             Effect::Event(ev) => {
                 match &ev {

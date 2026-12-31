@@ -1601,6 +1601,11 @@ fn add_track_publishes_immediately_and_binds_on_media() {
             _ => None,
         })
         .expect("track_published sent before media");
+    assert!(effects.iter().any(|effect| matches!(
+        effect, Effect::TrackPublishRequested(event)
+            if event.track.sid == track_sid && event.participant == alice.sid
+                && event.identity.0 == "alice"
+    )));
     assert!(track_sid.0.starts_with("TR_AM"));
     assert_eq!(track_sid.0.len(), "TR_AM".len() + 12);
 

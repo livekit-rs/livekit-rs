@@ -132,6 +132,7 @@ pub enum Effect {
     },
     Media(MediaCommand),
     Event(EngineEvent),
+    TrackPublishRequested(crate::events::TrackPublishRequestEvent),
     TrackMuteChanged(crate::events::TrackMuteEvent),
 }
 

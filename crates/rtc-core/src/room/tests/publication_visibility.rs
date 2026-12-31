@@ -1903,9 +1903,15 @@ fn check_queued_replacement(restore: bool) {
         )
         .unwrap();
     }
-    room.take_effects();
+    let requests = room.take_effects().into_iter().filter(|effect| matches!(
+        effect, Effect::TrackPublishRequested(event) if event.track.sid == next
+    )).count();
+    assert_eq!(requests, 1);
     room.unpublish_track(&alice.sid, &live, false, TrackClose::Announce, now);
     let effects = room.take_effects();
+    assert!(!effects.iter().any(|effect| matches!(
+        effect, Effect::TrackPublishRequested(_)
+    )));
     assert!(signals_to(&effects, &alice.sid).iter().any(|e| matches!(
         e, SignalEvent::TrackPublished { track, .. } if track.sid == next
     )));
