@@ -912,6 +912,9 @@ impl Transport {
             let Some(flow) = self.fec_flows.get_mut(&media) else {
                 continue;
             };
+            if let Some(rx) = self.rtc.direct_api().stream_rx(&input.ssrc()) {
+                flow.set_media_capacity(rx.video_source_capacity());
+            }
             let recovered = flow.ingest(input, &mut self.fec_stats);
             for wire in recovered {
                 if self.rtc.inject_fec_recovered(now, &wire) {

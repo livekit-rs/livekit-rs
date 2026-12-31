@@ -11,18 +11,14 @@
 //!
 //! [`crate::flexfec`] deliberately stays free of str0m types, so the wiring lives here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use str0m::FecInput;
 
 use crate::flexfec::{FecStats, FlexFecDecoder, MediaPacketLookup, split_recovered};
 
-/// Media packets retained per protected stream for the recovery XOR. Go's bucket capacity is the
-/// configured `PacketBufferSize`, which defaults to 500 for video
-/// (`pkg/rtc/config.go:83-89` -> `Receiver.PacketBufferSizeVideo` -> `room.go:300` ->
-/// `buffer.NewBuffer`). The decoder itself never looks further back than its retained repair
-/// windows (100 packets, `decoder.go:60`), so this bound is never the limiting factor.
-const MAX_TRACKED_MEDIA_PACKETS: usize = 500;
+// BufferBase starts with one video allocation before the first rate estimate.
+const INITIAL_MEDIA_PACKETS: usize = 300;
 
 /// What a declared pair says about its protected stream, resolved from the offer's media section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +35,7 @@ pub(crate) struct FecFlowCfg {
     pub(crate) mutable_ext_ids: Vec<u8>,
 }
 
-/// The complete wire packets of the media stream, in arrival order, oldest dropped first.
+/// The complete wire packets of the media stream, ordered by extended publisher sequence.
 ///
 /// A sequence number is only readable once its packet has actually arrived, and an RTX-repaired
 /// hole never enters the store at all — str0m reports media arrivals only, never the un-RTX'd
@@ -49,62 +45,82 @@ pub(crate) struct FecFlowCfg {
 /// RTX packet's header, which is not the header FlexFEC protected.
 #[derive(Debug, Default)]
 struct MediaStore {
-    packets: HashMap<u16, Vec<u8>>,
-    head: Option<u16>,
-    // Publisher sequence numbers in bucket order, including unfilled holes.
-    slots: VecDeque<u16>,
+    packets: BTreeMap<u64, Vec<u8>>,
+    head: Option<u64>,
+    capacity: usize,
+    bucket_head: u64,
+    // Start, end and cumulative number of excluded padding packets.
+    padding: VecDeque<(u64, u64, u64)>,
+    retired: Option<(u64, u64)>,
 }
 
 impl MediaStore {
+    fn extend(&self, seq: u16) -> Option<u64> {
+        let Some(head) = self.head else { return Some(u64::from(seq)) };
+        head.checked_add_signed(i64::from(seq.wrapping_sub(head as u16) as i16))
+    }
+
+    fn ordinal(&self, sn: u64) -> Option<u64> {
+        if self.retired.is_some_and(|(end, _)| sn <= end) {
+            return None;
+        }
+        let skipped = match self.padding.iter().rev().find(|&&(start, _, _)| start <= sn) {
+            Some(&(_, end, _)) if sn <= end => return None,
+            Some(&(_, _, count)) => count,
+            None => self.retired.map_or(0, |(_, count)| count),
+        };
+        sn.checked_sub(skipped)
+    }
+
     fn insert(&mut self, seq: u16, wire: Vec<u8>) {
         self.observe(seq, Some(wire));
     }
 
     fn observe(&mut self, seq: u16, wire: Option<Vec<u8>>) {
-        const WINDOW: u16 = MAX_TRACKED_MEDIA_PACKETS as u16;
-        let advance = self.head.map_or(WINDOW, |head| seq.wrapping_sub(head));
-        if advance == 0 || advance >= 0x8000 {
-            // A late fill must belong to a slot that has not expired or
-            // been excluded as in-order padding.
-            if let Some(raw) = wire
-                && self.slots.contains(&seq)
-            {
-                self.packets.entry(seq).or_insert(raw);
+        let Some(sn) = self.extend(seq) else { return };
+        if self.head.is_none_or(|head| sn > head) {
+            self.head = Some(sn);
+            if wire.is_none() {
+                // RangeMap holds 100 closed ranges plus the current open one.
+                if let Some((_, end, count)) = self.padding.back_mut()
+                    && *end + 1 == sn
+                {
+                    *end = sn;
+                    *count += 1;
+                } else {
+                    let count = self.padding.back().map_or(1, |run| run.2 + 1);
+                    self.padding.push_back((sn, sn, count));
+                    if self.padding.len() > 100 {
+                        let (_, end, count) = self.padding.pop_front().unwrap();
+                        self.retired = Some((end, count));
+                    }
+                }
             }
-            return;
         }
-        self.head = Some(seq);
-        // Keep the raw sequence space for FlexFEC masks, but skip in-order
-        // padding just like BufferBase.snRangeMap. Missing packets still count.
-        let skip = u16::from(wire.is_none());
-        for offset in (skip..advance.min(WINDOW + skip)).rev() {
-            if self.slots.len() == MAX_TRACKED_MEDIA_PACKETS
-                && let Some(old) = self.slots.pop_front()
-            {
-                self.packets.remove(&old);
-            }
-            self.slots.push_back(seq.wrapping_sub(offset));
-        }
-        // A long padding burst can advance the publisher past half a cycle
-        // without advancing the bucket. Never alias a previous cycle.
-        while self
-            .slots
-            .front()
-            .is_some_and(|old| seq.wrapping_sub(*old) >= 0x8000)
+        if let Some(raw) = wire
+            && let Some(index) = self.ordinal(sn)
         {
-            if let Some(old) = self.slots.pop_front() {
-                self.packets.remove(&old);
-            }
+            self.bucket_head = self.bucket_head.max(index);
+            self.packets.entry(sn).or_insert(raw);
         }
-        if let Some(raw) = wire {
-            self.packets.insert(seq, raw);
+        // Only inserted packets advance the bucket. A gap followed by padding
+        // can leave the publisher head ahead of the last occupied slot.
+        let capacity = self.capacity.max(INITIAL_MEDIA_PACKETS) as u64;
+        let head = self.head.unwrap();
+        while let Some((&old, _)) = self.packets.first_key_value() {
+            if head - old < 0x8000
+                && self.ordinal(old).is_some_and(|index| self.bucket_head - index < capacity)
+            {
+                break;
+            }
+            self.packets.pop_first();
         }
     }
 }
 
 impl MediaPacketLookup for MediaStore {
     fn lookup(&mut self, seq: u16, dst: &mut [u8]) -> Option<usize> {
-        let raw = self.packets.get(&seq)?;
+        let raw = self.packets.get(&self.extend(seq)?)?;
         if raw.len() > dst.len() {
             return None;
         }
@@ -136,6 +152,10 @@ impl FecFlow {
         }
     }
 
+    pub(crate) fn set_media_capacity(&mut self, capacity: usize) {
+        self.media.capacity = capacity;
+    }
+
     pub(crate) fn cfg(&self) -> &FecFlowCfg {
         &self.cfg
     }
@@ -161,7 +181,9 @@ impl FecFlow {
             // Go drops the decoder and runs creation again, which keeps the negotiated payload
             // type and mutable ids but discards every retained repair packet.
             let cfg = self.cfg.clone();
+            let capacity = self.media.capacity;
             *self = Self::new(cfg);
+            self.media.capacity = capacity;
             return Vec::new();
         }
         let wire = input.wire();
@@ -197,7 +219,7 @@ impl FecFlow {
             let late = self
                 .media
                 .head
-                .is_some_and(|head| seq.wrapping_sub(head) >= 0x8000);
+                .is_some_and(|head| seq.wrapping_sub(head as u16) >= 0x8000);
             self.media
                 .observe(seq, (late || !payload.is_empty()).then(|| wire.to_vec()));
         }
@@ -248,7 +270,7 @@ mod tests {
     fn sparse_sequence_window_expires_across_wrap_and_accepts_late_holes() {
         let mut store = MediaStore::default();
         let first = 65530u16;
-        let head = first.wrapping_add(MAX_TRACKED_MEDIA_PACKETS as u16);
+        let head = first.wrapping_add(INITIAL_MEDIA_PACKETS as u16);
         store.insert(first, media_packet(first, b"old"));
         store.insert(head, media_packet(head, b"new"));
         assert!(store.lookup(first, &mut [0; 1500]).is_none());
@@ -263,12 +285,12 @@ mod tests {
     #[test]
     fn media_store_keeps_the_first_copy_of_a_sequence_number() {
         let mut store = MediaStore::default();
-        for seq in 0..(MAX_TRACKED_MEDIA_PACKETS as u16 + 5) {
+        for seq in 0..(INITIAL_MEDIA_PACKETS as u16 + 5) {
             store.insert(seq, media_packet(seq, b"x"));
         }
         assert_eq!(
             store.packets.len(),
-            MAX_TRACKED_MEDIA_PACKETS,
+            INITIAL_MEDIA_PACKETS,
             "the store grew past the bucket-equivalent bound"
         );
         assert!(
@@ -277,7 +299,7 @@ mod tests {
         );
         assert!(
             store
-                .lookup(MAX_TRACKED_MEDIA_PACKETS as u16 + 4, &mut [0u8; 1500])
+                .lookup(INITIAL_MEDIA_PACKETS as u16 + 4, &mut [0u8; 1500])
                 .is_some(),
             "the newest arrival is missing"
         );
@@ -326,6 +348,32 @@ mod tests {
             "retained repair state survived the source restart"
         );
         assert_eq!(totals.fec_packets_received, 1, "a reset moved the counters");
+    }
+
+    #[test]
+    fn recovery_uses_the_publisher_bucket_and_bounded_padding_map() {
+        for capacity in [300, 600] {
+            let mut f = flow();
+            f.set_media_capacity(capacity);
+            let store = &mut f.media;
+            let mut dst = [0; 1500];
+            store.insert(100, media_packet(100, b"first"));
+            store.insert(400, media_packet(400, b"next"));
+            assert_eq!(store.lookup(100, &mut dst).is_some(), capacity == 600);
+            store.capacity = 600;
+            assert_eq!(store.lookup(100, &mut dst).is_some(), capacity == 600);
+            store.insert(100, media_packet(100, b"late"));
+            assert!(store.lookup(100, &mut dst).is_some());
+            for seq in (401..601).step_by(2) {
+                store.observe(seq, None);
+                store.insert(seq + 1, media_packet(seq + 1, b"x"));
+            }
+            assert!(store.lookup(400, &mut dst).is_some());
+            store.observe(601, None);
+            store.insert(400, media_packet(400, b"expired"));
+            assert!(store.lookup(400, &mut dst).is_none());
+            assert!(store.lookup(402, &mut dst).is_some());
+        }
     }
 
     #[test]

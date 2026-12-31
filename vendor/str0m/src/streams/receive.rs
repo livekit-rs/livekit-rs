@@ -1017,6 +1017,12 @@ impl StreamRx {
         self.history.observe(now, *packet.seq_no, packet.payload.is_empty());
     }
 
+    /// Current publisher bucket allocation for the FlexFEC media cache.
+    /// The forwarding policy selects the initial bitrate on the first frame.
+    pub fn video_source_capacity(&self) -> usize {
+        self.history.slots.max(300) as usize
+    }
+
     /// Tag forwarded audio with the lifetime of its publisher cache entry.
     pub fn audio_source_window(
         &mut self,
