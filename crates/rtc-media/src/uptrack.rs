@@ -1300,6 +1300,19 @@ impl UpTrack {
         temporal_layer_for_spatial_fps(self.temporal_rates(0), fps)
     }
 
+    pub(crate) fn emit_microphone_change(
+        &mut self,
+        events: &mut Vec<rtc_core::media_api::MediaEvent>,
+        now: Instant,
+    ) {
+        if let Some(level) = self.audio_level.as_mut().and_then(|a| a.probe_change(now)) {
+            events.push(rtc_core::media_api::MediaEvent::MicrophoneLevel {
+                track_sid: self.sid.clone(),
+                level,
+            });
+        }
+    }
+
     /// Audio level observation from the RFC 6464 extension (`audio_level` is the
     /// str0m value: negative dBov).
     pub(crate) fn on_audio_level(

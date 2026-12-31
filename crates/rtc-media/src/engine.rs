@@ -1230,7 +1230,12 @@ impl MediaEngine {
         for group in self.codec_receivers.values() {
             take(group.dynacast_commit.deadline);
         }
-        for (_, u) in self.ups.iter() {
+        for (ui, u) in self.ups.iter() {
+            if let Some(deadline) = u.audio_level.as_ref().and_then(|a| a.probe_deadline())
+                && self.up_by_sid.get(&u.sid) == Some(&ui)
+            {
+                take(Some(deadline));
+            }
             take(u.dynacast.as_ref().and_then(|d| d.next_deadline()));
             take(u.next_bitrate_report());
             take(u.next_temporal_sample());

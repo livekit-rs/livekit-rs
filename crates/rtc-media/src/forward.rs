@@ -1250,10 +1250,8 @@ impl MediaEngine {
                 // Go timestamps RFC 6464 observations at ingress. Waiting in
                 // the depacketizer must not renew stale speech.
                 up.on_audio_level(data.ext_vals.audio_level, data.time, data.network_time);
-                if self.up_by_sid.get(&up.sid) == Some(&ui)
-                    && let Some(level) = up.audio_level.as_mut().and_then(|a| a.probe_change(now))
-                {
-                    events.push(MediaEvent::MicrophoneLevel { track_sid: up.sid.clone(), level });
+                if self.up_by_sid.get(&up.sid) == Some(&ui) {
+                    up.emit_microphone_change(events, now);
                 }
             }
             // Go's Simulcast.Select and DownTrack both consume ExtPacket.IsKeyFrame.
@@ -2154,7 +2152,12 @@ impl MediaEngine {
     /// Feed the fixed Go packet stream trackers from each layer's received media
     /// packet count (counted on arrival, like Go's buffer, not on frame completion).
     pub(crate) fn poll_stream_trackers(&mut self, now: Instant) {
-        for (_, up) in self.ups.iter_mut() {
+        for (ui, up) in self.ups.iter_mut() {
+            if up.audio_level.as_ref().and_then(|a| a.probe_deadline()).is_some_and(|due| due <= now)
+                && self.up_by_sid.get(&up.sid) == Some(&ui)
+            {
+                up.emit_microphone_change(&mut self.events, now);
+            }
             up.poll_layer_quality(now);
             if up.wants_packet_tracking(now)
                 && let Some(t) = self.transports.get_mut(&up.transport)
@@ -3894,9 +3897,7 @@ impl MediaEngine {
                 continue;
             };
             let (level, active) = al.level(now);
-            if let Some(level) = al.probe_change(now) {
-                self.events.push(MediaEvent::MicrophoneLevel { track_sid: u.sid.clone(), level });
-            }
+            u.emit_microphone_change(&mut self.events, now);
             let level = if active { level } else { 0.0 };
             match out.iter_mut().find(|e| e.participant == u.publisher) {
                 Some(e) => {

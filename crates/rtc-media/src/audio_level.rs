@@ -131,6 +131,15 @@ impl AudioLevel {
         (self.last_probe_level.replace(level) != Some(level)).then_some(level)
     }
 
+    // A new subscriber reads Go GetLevel between room broadcasts. Wake
+    // only for a previously active probe, relative to the last accepted RTP.
+    pub(crate) fn probe_deadline(&self) -> Option<Instant> {
+        if self.last_probe_level? <= 0.0 {
+            return None;
+        }
+        self.last_observed?.checked_add(Duration::from_millis(self.update_interval_ms.checked_mul(2)?))
+    }
+
     fn stale(&self, now: Instant) -> bool {
         self.last_observed.is_none_or(|t| {
             now.saturating_duration_since(t).as_millis() >= 2 * u128::from(self.update_interval_ms)

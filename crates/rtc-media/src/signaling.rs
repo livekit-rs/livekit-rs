@@ -2489,6 +2489,9 @@ impl MediaEngine {
                 let receiver_changed = old_key != (tid, mid) || codec_changed;
                 u.rebind_source(tid, mid, rids, &mime, spec, now);
                 if receiver_changed {
+                    if self.up_by_sid.get(&track_sid) == Some(&ui) {
+                        u.emit_microphone_change(&mut self.events, now);
+                    }
                     self.restart_receiver_subscribers(ui, codec_changed);
                 }
                 if old_key != (tid, mid) && self.up_by_mid.get(&old_key) == Some(&ui) {

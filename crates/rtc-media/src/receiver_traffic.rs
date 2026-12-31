@@ -181,6 +181,9 @@ impl MediaEngine {
                                 .map(|layer| str0m::media::Rid::from(layer.rid.as_str()))
                         });
                         up.detected_source_restart(rid, &self.audio_params, now);
+                        if self.up_by_sid.get(&up.sid) == Some(&ui) {
+                            up.emit_microphone_change(&mut self.events, now);
+                        }
                         up.subscribers.clone()
                     };
                     for di in subscribers {

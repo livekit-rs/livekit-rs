@@ -134,6 +134,22 @@ fn source_audio_rtp_first_sample_has_zero_age_and_short_windows_emit_unclipped_l
         engine.on_media_data(tid, make_frame(5, 48_000, processed), processed);
         assert_eq!(observed(&mut engine, processed), previous);
         let stale = arrival + Duration::from_millis(2 * interval_ms);
+        // A listener can subscribe between periodic ticks. Expire the raw
+        // probe at the ingress deadline without broadcasting early.
+        engine.events.clear();
+        engine.next_level_at = stale + Duration::from_millis(5);
+        engine.handle_timeout(stale - Duration::from_micros(1));
+        assert!(!engine.events.iter().any(|event| matches!(
+            event, MediaEvent::MicrophoneLevel { level, .. } if *level == 0.0
+        )));
+        assert!(engine.poll_timeout().is_some_and(|due| due <= stale));
+        engine.handle_timeout(stale);
+        assert!(engine.events.iter().any(|event| matches!(
+            event, MediaEvent::MicrophoneLevel { track_sid, level }
+                if track_sid == &sid && *level == 0.0
+        )));
+        assert!(!engine.events.iter().any(|event| matches!(event, MediaEvent::AudioLevels(_))));
+        assert_eq!(engine.next_level_at, stale + Duration::from_millis(5));
         assert_eq!(observed(&mut engine, stale), (0.0, false));
         engine.handle_command(MediaCommand::CloseTransport(tid), stale);
         assert!(engine.transports.is_empty());
