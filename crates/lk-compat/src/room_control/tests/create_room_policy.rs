@@ -1447,6 +1447,11 @@ async fn public_create_room_cross_node_reads_are_whole_snapshots() {
         .unwrap();
 
     let now = rtc_core::util::unix_ms();
+    let mut probe = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
     for round in 0..20 {
         let name = rtc_core::ids::new_sid(&format!("whole-{round}-"));
         let sid = rtc_core::ids::new_sid("RM_");
@@ -1476,8 +1481,20 @@ async fn public_create_room_cross_node_reads_are_whole_snapshots() {
             })
             .await
             .unwrap();
+        // A live owner already holds its recording configuration. Neither
+        // RoomExists nor the owner's update and close need to decode it again.
+        if round == 0 {
+            redis::cmd("HSET")
+                .arg("room_internal")
+                .arg(&name)
+                .arg(vec![0xffu8])
+                .query_async::<usize>(&mut probe)
+                .await
+                .unwrap();
+            assert!(owner.allocator.catalog.load(&name).await.is_err());
+        }
         let metadata = format!("changed-{round}");
-        let reply = owner
+        let reply = reader
             .update_metadata(pb::UpdateRoomMetadataRequest {
                 room: name.clone(),
                 metadata: metadata.clone(),
@@ -1533,9 +1550,20 @@ async fn public_create_room_cross_node_reads_are_whole_snapshots() {
             (now / 1000, now)
         );
         owner
-            .delete_room(pb::DeleteRoomRequest { room: name })
+            .delete_room(pb::DeleteRoomRequest { room: name.clone() })
             .await
             .unwrap();
+        if round == 0 {
+            for key in ["rooms", "room_internal"] {
+                let exists: bool = redis::cmd("HEXISTS")
+                    .arg(key)
+                    .arg(&name)
+                    .query_async(&mut probe)
+                    .await
+                    .unwrap();
+                assert!(!exists, "{key} retained a deleted room");
+            }
+        }
     }
 
     owner.shutdown().await.unwrap();

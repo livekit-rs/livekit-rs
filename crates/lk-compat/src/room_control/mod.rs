@@ -976,11 +976,11 @@ impl RoomControl {
                                     let stored = control
                                         .allocator
                                         .catalog
-                                        .load(&request.message.room)
+                                        .load_public_room(&request.message.room)
                                         .await
                                         .map_err(RpcError::from)?;
                                     let mut result = convert::room_info_to_proto(&updated);
-                                    result.turn_password = stored.room.message.turn_password;
+                                    result.turn_password = stored.turn_password;
                                     // The reply is the live object and so is the durable value:
                                     // upstream stores `room.ToProto()` whole
                                     // (`roommanager.go:715`, `redisstore.go:134-140`). The owner's
@@ -1117,10 +1117,10 @@ impl RoomControl {
             let stored = self
                 .allocator
                 .catalog
-                .load(&owner.key().name.0)
+                .load_public_room(&owner.key().name.0)
                 .await
                 .map_err(RpcError::from)?;
-            if stored.room.message.sid != owner.sid().0 {
+            if stored.sid != owner.sid().0 {
                 return Err(RpcError::new(
                     "failed_precondition",
                     "shared room generation does not match local owner",
@@ -1211,11 +1211,8 @@ impl RoomControl {
         &self,
         request: pb::UpdateRoomMetadataRequest,
     ) -> Result<pb::Room, RpcError> {
-        self.allocator
-            .catalog
-            .load(&request.room)
-            .await
-            .map_err(RpcError::from)?;
+        // RoomService checks RoomExists before routing to the live owner.
+        self.allocator.catalog.load_public_room(&request.room).await?;
         self.configured(&room_spec(&request.room, "UpdateRoomMetadata"), &request)
             .await
     }

@@ -14,11 +14,7 @@ pub(super) fn participant_spec(room: &str, identity: &str, method: &str) -> Meth
 }
 impl RoomControl {
     pub async fn worker_room_sid(&self, name: &str) -> Result<String, RpcError> {
-        self.allocator
-            .catalog
-            .public_room_sid(name)
-            .await?
-            .ok_or_else(|| RpcError::from(catalog::CatalogError::NotFound))
+        Ok(self.allocator.catalog.load_public_room(name).await?.sid)
     }
     pub async fn update_participant(
         &self,
