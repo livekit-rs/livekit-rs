@@ -820,6 +820,21 @@ impl DownTrack {
         if self.overshoot_locked {
             return None;
         }
+        // Go Simulcast.Select keeps climbing toward GetTarget after a
+        // lower keyframe locks GetRequestSpatial. The PLI can still point
+        // at the only active RID until the next allocation.
+        let grant = self.last_grant.spatial;
+        if self.current >= 0
+            && self.target >= 0
+            && grant > self.target
+            && grant <= self.alloc_cap
+            && self.allow_opportunistic_start
+            && !self.allocation_deficient
+            && self.start_layers.get(grant as usize) == Some(&true)
+        {
+            return switch_on_keyframe(self.current, grant, layer, key)
+                .filter(|&next| self.start_layers.get(next as usize) == Some(&true));
+        }
         switch_on_keyframe(self.current, self.target, layer, key)
     }
 
@@ -4035,6 +4050,32 @@ mod tests {
             assert_eq!(d.on_frame(seen as i32, true, now), Forward::Send { resumed: true });
             assert_eq!(d.target, request);
         }
+    }
+
+    #[test]
+    fn simulcast_climbs_published_layers_while_pli_requests_base() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.max_spatial = 2;
+        d.last_grant = crate::allocator::LayerGrant { spatial: 2, temporal: 2 };
+        let active = [true, false, false];
+        d.acquire_simulcast(active, [true; 3], 2);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: true });
+        assert!(!d.wants_keyframe());
+        for (layer, key, expected) in [
+            (1, false, Forward::Drop),
+            (1, true, Forward::Send { resumed: false }),
+            (0, true, Forward::Drop),
+            (2, true, Forward::Send { resumed: false }),
+        ] {
+            d.refresh_target(active, [true; 3]);
+            assert_eq!(d.on_frame(layer, key, now), expected);
+            assert_eq!(d.target, 0);
+        }
+        assert!(d.wants_keyframe());
+        d.last_grant.spatial = 0;
+        d.refresh_target(active, [true; 3]);
+        assert_eq!(d.on_frame(0, true, now), Forward::Send { resumed: false });
     }
 
     #[test]
