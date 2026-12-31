@@ -508,8 +508,9 @@ impl Vp8Packetizer {
             for (index, chunk) in payload[start..end].chunks(mtu - len).enumerate() {
                 let mut packet = Vec::with_capacity(len + chunk.len());
                 packet.extend_from_slice(&header[..len]);
-                // X follows the rewritten fields. Only the first piece can start a partition.
-                packet[0] = (header[0] & 0x80) | (descriptor & 0x37);
+                // Like VP8.MarshalTo, only rebuild X on the original octet.
+                // A new continuation must also clear the partition start bit.
+                packet[0] = (header[0] & 0x80) | (descriptor & 0x7f);
                 if index != 0 {
                     packet[0] &= !0x10;
                 }

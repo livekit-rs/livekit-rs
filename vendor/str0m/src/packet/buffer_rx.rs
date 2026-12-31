@@ -767,7 +767,7 @@ impl DepacketizingBuffer {
                     vp8_head = Some(hint);
                 }
                 // A single packet normally needs no fragment layout. Keep one
-                // when a missing PictureID still carries a nonzero wrap epoch.
+                // for implicit picture epochs or bits the merged hint cannot carry.
                 if meta.is_empty() || meta.len() == stop - start {
                     let id = if vp8.i == 0 {
                         vp8.implicit_picture_id()
@@ -778,7 +778,10 @@ impl DepacketizingBuffer {
                         picture_bounds[0] = id;
                     }
                     picture_bounds[1] = id;
-                    if vp8.i == 0 && id != 0 && fragments.is_none() {
+                    if fragments.is_none()
+                        && ((vp8.i == 0 && id != 0)
+                            || entry.remaining().first().is_some_and(|b| b & 0x48 != 0))
+                    {
                         fragments = Some(Vec::with_capacity(1));
                     }
                 }
@@ -2636,6 +2639,30 @@ mod keyframe_skip_boundaries {
         assert_eq!(arrivals, [(late, 1), (late, 1), (late, 1), (now, 0), (now, 0)]);
         assert_eq!(split, [[0x10, 0], [0, 0xaa], [0, 0xaa], [0x11, 0xcc], [1, 0xcc]]);
         assert!(buf.pop(now, TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn vp8_forwarding_preserves_first_octet_on_single_and_split_packets() {
+        let now = Instant::now();
+        for fragmented in [false, true] {
+            let mut buf = vp8();
+            buf.push(meta(now, 1, 100, !fragmented), [0xd8, 0x8f, 42, 0, 0x55]);
+            if fragmented {
+                buf.push(meta(now, 2, 100, true), [0xc9, 0x80, 42, 0xaa]);
+            }
+            let frame = buf.pop(now, TIMEOUT).unwrap().unwrap();
+            let ext = frame.ext_vals();
+            let mut hint = *ext.user_values.get::<crate::media::Vp8Forwarding>().unwrap();
+            hint.picture_id = Some(128);
+            let parts = ext.user_values.get::<crate::media::Vp8Fragments>();
+            let mut tx = crate::packet::Vp8Packetizer::default();
+            let packets = tx.packetize_forwarding(5, &frame.data, hint, parts, &mut Vec::new()).unwrap();
+            assert_eq!(packets[0], [0xd8, 0x80, 0x80, 0x80, 0]);
+            assert_eq!(packets[1], [0xc8, 0x80, 0x80, 0x80, 0x55]);
+            if fragmented {
+                assert_eq!(packets[2], [0xc9, 0x80, 0x80, 0x80, 0xaa]);
+            }
+        }
     }
 
     #[test]
