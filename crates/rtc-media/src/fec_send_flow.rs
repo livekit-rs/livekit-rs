@@ -219,7 +219,20 @@ impl FecSendFlow {
                 wire.get(6).copied().unwrap_or(0),
                 wire.get(7).copied().unwrap_or(0),
             ]);
-            let key = self.key_frames.get(&timestamp).copied().unwrap_or(false);
+            // Go carries the key flag on the packet. Retire our timestamp
+            // correlation on the marker so a later frame cannot inherit it.
+            let key = if wire[1] & 0x80 != 0 {
+                let key = self.key_frames.remove(&timestamp);
+                if key.is_some()
+                    && let Some(index) = self.key_order.iter().position(|&ts| ts == timestamp)
+                {
+                    self.key_order.remove(index);
+                }
+                key
+            } else {
+                self.key_frames.get(&timestamp).copied()
+            }
+            .unwrap_or(false);
             for repair in self.encoder.encode_at(now_ns, &wire, key) {
                 let stamped = reserve_extensions(&repair.wire, &timing);
                 out.push(stamped);
@@ -559,6 +572,19 @@ mod tests {
             let _ = flow.encode(&[media(seq, timestamp, true, &[1; 400])], 0);
             assert_eq!(flow.encoder.frame(), (timestamp, false));
         }
+    }
+
+    #[test]
+    fn completed_key_frame_does_not_mark_a_later_packet_with_reused_timestamp() {
+        let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
+        fixed(&mut flow);
+        for (seq, timestamp, key) in [(1, 1000, true), (2, 4000, false), (3, 1000, false)] {
+            flow.note_frame(timestamp, key);
+            let _ = flow.encode(&[media(seq, timestamp, true, &[1; 400])], 0);
+            assert_eq!(flow.encoder.frame(), (timestamp, key));
+        }
+        assert!(flow.key_order.is_empty());
+        assert!(flow.key_frames.is_empty());
     }
 
     #[test]
