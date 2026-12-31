@@ -1048,6 +1048,9 @@ fn apply_answer(
     Ok(())
 }
 
+const VIDEO_DD_URI: &str =
+    "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension";
+
 fn ensure_stream_tx(session: &mut Session) {
     for media in &session.medias {
         // Only make send streams when we have to.
@@ -1106,17 +1109,23 @@ fn ensure_stream_tx(session: &mut Session) {
     }
     // Pion RTPSender.GetParameters shares video extension negotiation
     // across senders. Do not start waiting for playout ACKs with no ID.
-    let shared = [
-        Extension::PlayoutDelay,
-        Extension::TransportSequenceNumber,
-        Extension::AbsoluteSendTime,
-    ].map(|ext| {
-        let mut ids = session.medias.iter()
-            .filter(|m| m.kind().is_video() && !m.disabled())
-            .filter_map(|m| m.remote_extmap().id_of(ext.clone()));
-        let id = ids.next().filter(|id| ids.all(|other| other == *id));
-        (ext, id)
-    });
+    // Take DD from the configured map so sibling senders use the same
+    // packet serializer. Other custom extensions stay local to their MID.
+    let shared: Vec<_> = session.exts.iter_video()
+        .filter(|(_, ext)| match ext {
+            Extension::PlayoutDelay | Extension::TransportSequenceNumber
+            | Extension::AbsoluteSendTime | Extension::AbsoluteCaptureTime => true,
+            Extension::UnknownUri(uri, _) => uri == VIDEO_DD_URI,
+            _ => false,
+        })
+        .map(|(_, ext)| {
+            let mut ids = session.medias.iter()
+                .filter(|m| m.kind().is_video() && !m.disabled())
+                .filter_map(|m| m.remote_extmap().id_of(ext.clone()));
+            let id = ids.next().filter(|id| ids.all(|other| other == *id));
+            (ext.clone(), id)
+        })
+        .collect();
     let mut enabled = std::collections::HashSet::new();
     for media in &mut session.medias {
         media.share_video_extensions(&shared);
@@ -2100,11 +2109,30 @@ mod test {
 
     #[test]
     fn video_sender_timing_matches_pion_across_sibling_mids() {
+        use crate::rtp::{AbsCaptureTime, ExtensionSerializer, ExtensionValues};
+        #[derive(Debug)]
+        struct Descriptor;
+        impl ExtensionSerializer for Descriptor {
+            fn is_video(&self) -> bool { true }
+            fn is_audio(&self) -> bool { false }
+            fn write_to(&self, out: &mut [u8], _: &ExtensionValues) -> usize {
+                out[..3].copy_from_slice(&[0xc0, 0x02, 0x17]);
+                3
+            }
+            fn parse_value(&self, data: &[u8], _: &mut ExtensionValues) -> bool {
+                data == [0xc0, 0x02, 0x17]
+            }
+        }
         crate::init_crypto_default();
+        let names = ["transport-wide", "abs-send-time", "dependency-descriptor", "abs-capture-time"];
         for keep in 0..=2 {
             let now = Instant::now();
-            let mut client = Rtc::builder().build(now);
-            let mut server = Rtc::builder().build(now);
+            let peer = || Rtc::builder()
+                .set_extension(6, Extension::with_serializer(VIDEO_DD_URI, Descriptor))
+                .set_extension(7, Extension::AbsoluteCaptureTime)
+                .build(now);
+            let mut client = peer();
+            let mut server = peer();
             let mut change = client.sdp_api();
             for _ in 0..2 {
                 change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
@@ -2115,20 +2143,26 @@ mod test {
                 if line.starts_with("m=") {
                     section += 1;
                 }
-                section == keep || (!line.contains("transport-wide") && !line.contains("abs-send-time"))
+                section == keep || !names.iter().any(|name| line.contains(name))
             }).collect();
             let offer = SdpOffer::from_sdp_string(&text).unwrap();
             let answer = server.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
-            for name in ["transport-wide", "abs-send-time"] {
+            for name in names {
                 assert_eq!(answer.matches(name).count(), usize::from(keep != 0));
             }
             let mut header = crate::rtp_::RtpHeader::default();
+            header.ext_vals.abs_capture_time = Some(AbsCaptureTime {
+                capture_time: std::time::SystemTime::now(),
+                clock_offset: None,
+            });
             header.ext_vals.transport_cc = Some(522);
             header.ext_vals.abs_send_time = Some(now);
             for (index, media) in server.session.medias.iter().enumerate() {
                 let mut wire = [0; 128];
                 let len = header.write_to(&mut wire, media.send_extmap());
                 let rx = crate::rtp_::RtpHeader::parse(&wire[..len], &server.session.exts).unwrap();
+                assert_eq!(wire[..len].windows(4).any(|w| w == [0x62, 0xc0, 0x02, 0x17]), keep != 0);
+                assert_eq!(rx.ext_vals.abs_capture_time.is_some(), keep != 0);
                 assert_eq!(rx.ext_vals.transport_cc, (keep != 0).then_some(522));
                 assert_eq!(rx.ext_vals.abs_send_time.is_some(), keep != 0);
                 assert_eq!(media.remote_extmap().id_of(Extension::TransportSequenceNumber).is_some(),
