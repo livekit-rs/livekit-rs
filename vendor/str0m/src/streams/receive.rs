@@ -207,7 +207,7 @@ struct SourceHistory {
     padding: VecDeque<(u64, u64, u64)>,
     prior_padding: u64,
     retired_through: Option<u64>,
-    received: u64,
+    sample_padding: u64,
     bucket_head: u64,
     slots: u64,
     audio: bool,
@@ -249,6 +249,11 @@ impl SourceHistory {
         if advances {
             self.head = Some(sn);
         }
+        // Only unique packets reach this point. Late padding counts in the
+        // current stats interval even when it does not advance the head.
+        if blank && self.sample.is_some() {
+            self.sample_padding += 1;
+        }
         if blank && advances {
             let skipped = self.padding.back().map_or(0, |run| run.2);
             if let Some(run) = self.padding.back_mut()
@@ -285,16 +290,24 @@ impl SourceHistory {
         if blank {
             return;
         }
-        self.received += 1;
         if self.slots > 0 && self.slots >= self.limit {
             return;
         }
-        let (at, count) = *self.sample.get_or_insert((now, self.received));
+        // RTPStatsReceiver.DeltaInfo counts the expected sequence span,
+        // including losses, less padding. A late repair adds no new span.
+        let (at, start) = *self.sample.get_or_insert((now, sn));
         let elapsed = now.saturating_duration_since(at);
         if elapsed >= Duration::from_secs(1) && self.slots > 0 {
-            let pps = u128::from(self.received - count) * 1_000_000_000 / elapsed.as_nanos();
-            self.grow(pps as u64);
-            self.sample = Some((now, self.received));
+            let next = self.head.unwrap().saturating_add(1);
+            let expected = next.saturating_sub(start);
+            // Go discards an ambiguous snapshot beyond one full RTP cycle.
+            if expected <= 1 << 16 {
+                let media = expected.saturating_sub(self.sample_padding);
+                let pps = u128::from(media) * 1_000_000_000 / elapsed.as_nanos();
+                self.grow(pps as u64);
+            }
+            self.sample = Some((now, next));
+            self.sample_padding = 0;
         }
     }
 
@@ -464,29 +477,52 @@ mod source_history_tests {
     }
 
     #[test]
+    fn source_history_estimates_loss_from_sequence_span_without_padding() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        for padding in [false, true] {
+            let mut history = SourceHistory::default();
+            history.observe(now, 100, false);
+            let first = history.window(500, 0, 100);
+            if padding {
+                for sn in 101..=200 {
+                    history.observe(now, sn, true);
+                }
+            }
+            history.observe(later, 480, false);
+            // The Go receiver reports 381 expected packets or 281 after padding.
+            assert_eq!(history.slots, if padding { 300 } else { 600 });
+            assert_eq!(first.readable(), padding);
+            let recent = history.window(500, 0, 480);
+            history.observe(later, 780, false);
+            assert_eq!(recent.readable(), !padding);
+        }
+    }
+
+    #[test]
     fn growth_preserves_survivors_only() {
         let now = Instant::now();
         let mut history = SourceHistory::default();
-        history.observe(now, history.received + 1, false);
-        let first = history.window(500, 0, history.received);
-        history.observe(now, history.received + 1, false);
-        let second = history.window(500, 0, history.received);
-        for _ in 2..300 {
-            history.observe(now, history.received + 1, false);
+        history.observe(now, 1, false);
+        let first = history.window(500, 0, 1);
+        history.observe(now, 2, false);
+        let second = history.window(500, 0, 2);
+        for sn in 3..=300 {
+            history.observe(now, sn, false);
         }
         assert!(first.readable());
-        history.observe(now, history.received + 1, false);
+        history.observe(now, 301, false);
         assert!(!first.readable());
         assert!(second.readable());
         history.observe(now + Duration::from_secs(1), 302, false);
         assert_eq!(history.slots, 600);
         assert!(!second.readable());
-        let recent = history.window(500, 0, history.received);
-        for _ in 0..599 {
-            history.observe(now + Duration::from_secs(2), history.received + 1, false);
+        let recent = history.window(500, 0, 302);
+        for sn in 303..=901 {
+            history.observe(now + Duration::from_secs(2), sn, false);
         }
         assert!(recent.readable());
-        history.observe(now + Duration::from_secs(2), history.received + 1, false);
+        history.observe(now + Duration::from_secs(2), 902, false);
         assert!(!recent.readable());
     }
 
