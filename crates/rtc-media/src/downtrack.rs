@@ -1411,7 +1411,10 @@ impl DownTrack {
         self.one_dd.disabled = true;
         let before = self.current;
         let verdict = self.on_frame(spatial, frame.is_keyframe, now);
-        if verdict == Forward::Drop {
+        // Go runs translateCodecHeader on the selected RID before applying
+        // FlagPauseOnDowngrade. Other RIDs and paused targets never reach it.
+        let held = self.target >= 0 && spatial == self.current && self.hold_for_downgrade(spatial);
+        if verdict == Forward::Drop && !held {
             return verdict;
         }
         // Only the spatially selected stream can change the active source.
@@ -1464,6 +1467,12 @@ impl DownTrack {
         let [id, tail] = bounds.unwrap_or([frame.picture_id.unwrap_or_default(); 2]);
         let previous = self.vp8_previous_picture.replace(tail);
         if selected || vp8_gap_exempt(&mut self.vp8_exempt, id, source_gap) {
+            if held && let Some(input) = input {
+                // The send path will skip this frame. Advance the codec
+                // counters once, leaving the RTP clock and drop verdict alone.
+                self.vp8_frame_forwarding_wire(input.hint, input.bounds, input.wire);
+                self.vp8_rebased = self.resync;
+            }
             return verdict;
         }
         // Go calls UpdateOffsets before temporal filtering. RTP resync
@@ -2278,6 +2287,46 @@ mod tests {
         assert!(!down.select_vp8_temporal(1, true, false, 0));
         assert!(down.select_vp8_temporal(0, false, true, 2));
         assert!(down.select_vp8_temporal(2, false, false, 2));
+    }
+
+    #[test]
+    fn vp8_deficient_downgrade_advances_codec_state_without_sending() {
+        let now = Instant::now();
+        let mut d = video(now);
+        d.target = 1;
+        d.current = 1;
+        d.resync = false;
+        d.one_dd.temporal = 2;
+        for id in [10, 11, 14, 15] {
+            d.allocation_deficient = matches!(id, 11 | 14);
+            let cap = if id == 10 { 2 } else { 0 };
+            if id == 11 {
+                d.target = 0;
+            }
+            let frame = str0m::format::Vp8CodecExtra {
+                picture_id: Some(id),
+                tl0_picture_id: None,
+                layer_index: 0,
+                sync: false,
+                discardable: false,
+                is_keyframe: false,
+            };
+            let hint = str0m::media::Vp8Forwarding {
+                picture_id: Some(id as u16),
+                temporal: Some((0, false)),
+                ..Default::default()
+            };
+            let input = Vp8FrameInput { hint, bounds: None, wire: None };
+            let verdict = d.on_vp8_frame_with_bounds(
+                1, frame, None, Some(input), Some(1), id == 14, cap, now,
+            );
+            assert_eq!(verdict == Forward::Drop, d.allocation_deficient);
+            if verdict != Forward::Drop {
+                d.vp8_forwarding(hint);
+            }
+            assert_eq!(d.one_dd.temporal, cap, "picture {id}");
+            assert_eq!(d.vp8_ids.picture.last, Some(id as u16));
+        }
     }
 
     #[test]
