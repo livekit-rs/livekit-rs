@@ -273,15 +273,18 @@ pub fn participant_kind_from_claim(s: &str) -> ParticipantKind {
 /// [`participant_kind_from_claim`], which falls back to STANDARD, because a repeated
 /// field has no default to fall back to.
 pub fn kind_detail_from_claim(s: &str) -> Option<i32> {
-    match s.to_ascii_uppercase().as_str() {
-        "CLOUD_AGENT" => Some(0),
-        "FORWARDED" => Some(1),
-        "CONNECTOR_WHATSAPP" => Some(2),
-        "CONNECTOR_TWILIO" => Some(3),
-        "BRIDGE_RTSP" => Some(4),
-        "SIMULATION" => Some(5),
-        _ => None,
+    // Go strings.ToUpper maps one rune at a time. Enum names are ASCII,
+    // so a multi-character expansion must never synthesize a valid name.
+    let mut name = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mut upper = ch.to_uppercase();
+        let first = upper.next()?;
+        if !first.is_ascii() || upper.next().is_some() {
+            return None;
+        }
+        name.push(first);
     }
+    pb::participant_info::KindDetail::from_str_name(&name).map(|kind| kind as i32)
 }
 
 /// Lowercase `TrackSource` name as used in `canPublishSources` (`grants.go:805-807`).

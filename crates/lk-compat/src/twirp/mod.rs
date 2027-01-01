@@ -322,15 +322,11 @@ async fn serve(
         ));
     }
 
-    // `Header.Get("Content-Type")`; non-UTF-8 values cannot match either type.
-    let content_type = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-        .unwrap_or_default();
-    let Some(codec) = Codec::from_content_type(&content_type) else {
+    let content_type = req.headers().get(header::CONTENT_TYPE)
+        .map_or(&[][..], |value| value.as_bytes());
+    let Some(codec) = Codec::from_content_type(&String::from_utf8_lossy(content_type)) else {
         return Err(TwirpError::bad_route(
-            format!("unexpected Content-Type: {}", go_quote(&content_type)),
+            format!("unexpected Content-Type: {}", error::go_quote_bytes(content_type)),
             method.as_str(),
             path,
         ));
@@ -468,6 +464,21 @@ mod request_metrics {
                 .to_string(),
             &key.1,
         )
+    }
+
+    #[tokio::test]
+    async fn route_error_quotes_original_content_type_bytes() {
+        let (state, net) = crate::test_support::state().await;
+        let request = Request::post("/twirp/livekit.RoomService/ListRooms")
+            .header("content-type", &b"text/\xff\xe2\x82\xe2\x80\xa8"[..])
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = ask(&state, request, None).await;
+        assert_eq!(status, 404);
+        let error: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["msg"], r#"unexpected Content-Type: "text/\xff\xe2\x82\u2028""#);
+        state.manager().close_all().await;
+        net.shutdown();
     }
 
     async fn ask(state: &AppState, builder: Request<Body>, token: Option<&str>) -> (u16, String) {

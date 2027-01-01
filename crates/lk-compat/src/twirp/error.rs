@@ -207,25 +207,37 @@ impl From<RpcFailure> for TwirpError {
     }
 }
 
-/// Go `%q` for the ASCII/UTF-8 strings used in route errors.
+/// The generated Twirp handlers and Worker.authorizeJobToken use Go %q.
 pub fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    go_quote_bytes(s.as_bytes())
+}
+
+/// A header can contain invalid UTF-8. Go escapes each invalid byte and
+/// preserves a genuine U+FFFD, so quote before any lossy conversion.
+pub(super) fn go_quote_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{07}' => out.push_str("\\a"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\u{0B}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{07}' => out.push_str("\\a"),
+                '\u{08}' => out.push_str("\\b"),
+                '\u{0C}' => out.push_str("\\f"),
+                '\u{0B}' => out.push_str("\\v"),
+                c if c < ' ' || c == '\x7f' => write!(out, "\\x{:02x}", c as u32).unwrap(),
+                c if crate::sip::domain::is_go_print(c) => out.push(c),
+                c if c <= '\u{ffff}' => write!(out, "\\u{:04x}", c as u32).unwrap(),
+                c => write!(out, "\\U{:08x}", c as u32).unwrap(),
             }
-            c => out.push(c),
+        }
+        for byte in chunk.invalid() {
+            write!(out, "\\x{byte:02x}").unwrap();
         }
     }
     out.push('"');

@@ -6,6 +6,7 @@
 //! `refusedJobTokenClaim`). A refusal answers in the response's `error` field and leaves
 //! the connection open; it never closes the worker.
 use crate::convert::kind_detail_from_claim;
+use crate::twirp::error::go_quote;
 use lk_protocol::livekit as pb;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -471,29 +472,20 @@ fn build_job_token(
         .map_err(|e| JobTokenError::Mint(e.to_string()))
 }
 
-/// Go's `%q` for the ASCII range: printable bytes as-is, `"`,`\` and the C0 controls
-/// escaped. Claim values reaching this path are participant identities and enum names.
-fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_kind_errors_keep_go_claim_quoting() {
+        for (raw, expected) in [
+            (r#"{"kind":"a\u0000\u0007\u200b\u00a0中"}"#, r#"kind "a\x00\a\u200b\u00a0中""#),
+            (r#"{"kindDetails":["\udb40\udc01\u007f"]}"#, r#"kindDetails "\U000e0001\x7f""#),
+        ] {
+            let err = authorize_job_token(&claims(raw), &[]).unwrap_err();
+            assert_eq!(err.to_string(), format!("claim not allowed: {expected}"));
+        }
+    }
 
     fn claims(json: &str) -> JobTokenGrants {
         parse_job_token_claims(json).expect("parse")
@@ -643,6 +635,12 @@ mod tests {
 
     #[test]
     fn authorize_confines_kind_details_to_the_worker_own_set() {
+        let details = claims(r#"{"kindDetails":["ſımulation","bridge_rtſp","connector_twılıo"]}"#);
+        assert!(authorize_job_token(&details, &[3, 4, 5]).is_ok());
+        assert_eq!(
+            authorize_job_token(&details, &[3, 4]).unwrap_err().to_string(),
+            "claim not allowed: kindDetails \"ſımulation\""
+        );
         // CLOUD_AGENT is 0, SIMULATION is 5; a name is read upper-case.
         let g = claims(r#"{"kindDetails":["cloud_agent","SIMULATION"]}"#);
         assert!(authorize_job_token(&g, &[0, 5]).is_ok());
