@@ -124,8 +124,9 @@ fn global_flag_rows(verbose: bool, include_version: bool) -> Vec<FlagLine> {
             );
             if s.kind.takes_value() {
                 let display_kind = match s.kind {
-                    Kind::Float => "float",
-                    Kind::Uint64 => "uint",
+                    Kind::Int32 => "int",
+                    Kind::Float | Kind::Float32 => "float",
+                    Kind::Uint8 | Kind::Uint16 | Kind::Uint32 | Kind::Uint64 => "uint",
                     _ => s.kind.go_name(),
                 };
                 row.left = row.left.replace(" string", &format!(" {display_kind}"));

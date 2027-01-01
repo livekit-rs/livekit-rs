@@ -145,7 +145,7 @@ impl Frame {
         }
         Ok(false)
     }
-    fn container_done(&self) -> bool {
+    fn complete(&self) -> bool {
         matches!(self.kind, Kind::Complete)
     }
 }
@@ -168,14 +168,12 @@ impl std::io::Read for AvailablePrefix<'_> {
     }
 }
 
-/// Read only the first raw JSON value. A completed object/array does not need a
-/// subsequent read; strings/literals/numbers require real lookahead or EOF, as
-/// Go readValue does. No buffer-boundary or parseable-number-prefix EOF is made.
+/// Only numbers need a delimiter or EOF. A complete string, literal, array or
+/// object ends the first read even when the next transport read would block.
 pub(super) async fn json(body: Body, limit: usize) -> Result<Vec<u8>, ReadError> {
     let mut source = body.into_data_stream();
     let mut frame = Frame::new();
     let mut bytes = Vec::new();
-    let mut compound = None;
     let mut consumed = 0;
     while let Some(chunk) = source.next().await {
         let chunk = chunk.map_err(ReadError::Transport)?;
@@ -194,10 +192,7 @@ pub(super) async fn json(body: Body, limit: usize) -> Result<Vec<u8>, ReadError>
             if !leading_space {
                 bytes.push(byte);
             }
-            if compound.is_none() && !byte.is_ascii_whitespace() {
-                compound = Some(matches!(byte, b'{' | b'['));
-            }
-            if compound == Some(true) && frame.container_done() {
+            if frame.complete() {
                 return Ok(bytes);
             }
         }
@@ -272,12 +267,18 @@ mod tests {
         assert_eq!(json(Body::from("01"), 20).await.unwrap(), b"0");
     }
     #[tokio::test]
-    async fn primitive_and_string_need_lookahead_while_compounds_do_not() {
-        for raw in [b"true".as_slice(), b"null", b"\"x\""] {
-            assert!(matches!(
-                json(chunks(&[raw], true), 100).await,
-                Err(ReadError::Transport(_))
-            ));
+    async fn complete_strings_and_literals_stop_before_another_read() {
+        for raw in [b"true".as_slice(), b"false", b"null", b"\"x\""] {
+            assert_eq!(json(chunks(&[raw], true), 100).await.unwrap(), raw);
+            assert_eq!(json(chunks(&[raw, b"X"], true), raw.len()).await.unwrap(), raw);
+            for split in 1..raw.len() {
+                let parts = [&raw[..split], &raw[split..]];
+                assert_eq!(json(chunks(&parts, true), 100).await.unwrap(), raw);
+                assert!(matches!(
+                    json(chunks(&[parts[0]], true), 100).await,
+                    Err(ReadError::Transport(_))
+                ));
+            }
             assert_eq!(json(chunks(&[raw, b"X"], true), 100).await.unwrap(), raw);
             assert_eq!(json(chunks(&[raw], false), 100).await.unwrap(), raw);
         }

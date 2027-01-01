@@ -12,9 +12,9 @@ pub(super) fn invalid_value(kind: crate::generated::Kind, raw: &[u8]) -> String 
     let quoted = quote::quote_bytes(raw);
     match kind {
         Kind::Bool => "parse error".to_owned(),
-        Kind::Int => format!("strconv.ParseInt: parsing {quoted}: invalid syntax"),
-        Kind::Uint | Kind::Uint64 => format!("strconv.ParseUint: parsing {quoted}: invalid syntax"),
-        Kind::Float => format!("strconv.ParseFloat: parsing {quoted}: invalid syntax"),
+        Kind::Int | Kind::Int32 => format!("strconv.ParseInt: parsing {quoted}: invalid syntax"),
+        Kind::Uint | Kind::Uint8 | Kind::Uint16 | Kind::Uint32 | Kind::Uint64 => format!("strconv.ParseUint: parsing {quoted}: invalid syntax"),
+        Kind::Float | Kind::Float32 => format!("strconv.ParseFloat: parsing {quoted}: invalid syntax"),
         Kind::Duration => format!("time: invalid duration {quoted}"),
         Kind::Str => "non-Unicode generated string projection is not implemented".to_owned(),
     }

@@ -238,7 +238,16 @@ fn a_conflicting_shared_parameter_and_an_unrelated_repair_codec_are_rejected() {
     engine.drain_events(&mut events);
     let section = answer_section(&events, &mid);
     assert!(!section.contains("flexfec"), "{section}");
-    assert!(!section.contains(&format!(" {FEC_PT}")), "{section}");
+    // A DTLS fingerprint can also start with " 53:". Check the entire negotiated
+    // payload list and reject orphan attributes even without a codec name.
+    let media = section.lines().next().expect("video media line");
+    assert_eq!(media, "m=video 9 UDP/TLS/RTP/SAVPF 96 97", "{section}");
+    for attr in ["rtpmap", "fmtp"] {
+        assert!(
+            !section.contains(&format!("a={attr}:{FEC_PT}")),
+            "{section}"
+        );
+    }
     assert!(
         !section.contains(&format!("a=rtcp-fb:{FEC_PT}")),
         "no half-negotiated attribute block either"

@@ -1,4 +1,4 @@
-// Source-derived from displaywidth v0.11.0 and tablewriter v1.1.4. See NOTICE.
+// Source-derived from displaywidth v0.11.0 and tablewriter v1.1.5. See NOTICE.
 // Only list-nodes measurement. Never use the measured/stripped value as output text.
 #[path = "go_width_data.rs"]
 mod data;
@@ -95,8 +95,8 @@ pub(crate) fn width_with_options(value: &str, opts: Options) -> usize {
 /// Actual source Width includes its distinct one-byte ASCII fast path.
 /// Its existing cache does not change width for the immutable source-init options.
 pub(crate) fn width(value: &str, opts: Options) -> usize {
-    if value.len() == 1 && value.as_bytes()[0].is_ascii() {
-        return if value == "\t" { opts.tab_width } else { 1 };
+    if matches!(value.as_bytes(), [b' '..=b'~']) {
+        return 1;
     }
     width_with_options(value, opts)
 }
@@ -104,6 +104,25 @@ pub(crate) fn width(value: &str, opts: Options) -> usize {
 #[cfg(test)]
 mod source_tests {
     use super::*;
+    #[test]
+    fn single_ascii_controls_use_the_same_width_as_in_longer_cells() {
+        let opts = Options {
+            east_asian_width: false,
+            force_narrow_borders: false,
+            tab_width: 4,
+        };
+        for byte in 0..=127u8 {
+            let text = char::from(byte).to_string();
+            assert_eq!(
+                width(&text, opts),
+                width_with_options(&text, opts),
+                "{byte}"
+            );
+        }
+        assert_eq!(width("\0", opts), 0);
+        assert_eq!(width("\t", opts), 4);
+    }
+
     #[test]
     #[ignore = "requires actual original Go raw scalar planes via NODE_RUNE_GO_PLANES"]
     fn every_legal_scalar_matches_actual_original_go_planes() {
@@ -140,11 +159,9 @@ mod source_tests {
         let mut observed = BTreeMap::new();
         for line in result.lines() {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(
-                observed
-                    .insert(row["id"].as_str().unwrap().to_owned(), row)
-                    .is_none()
-            );
+            assert!(observed
+                .insert(row["id"].as_str().unwrap().to_owned(), row)
+                .is_none());
         }
         assert_eq!(observed.len(), cases.as_array().unwrap().len());
         assert_eq!(observed.len(), 72);

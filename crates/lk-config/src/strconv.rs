@@ -94,7 +94,7 @@ fn underscore_ok(s: &str) -> bool {
 }
 
 /// Core of `strconv.ParseUint(s, 0, 64)` without the function name.
-fn parse_uint_base0(s: &str) -> Result<u64, NumErr> {
+fn parse_uint_base0(s: &str, max: u64) -> Result<u64, NumErr> {
     if s.is_empty() {
         return Err(NumErr::Syntax);
     }
@@ -114,7 +114,6 @@ fn parse_uint_base0(s: &str) -> Result<u64, NumErr> {
     };
     let mut underscores = false;
     let mut n: u64 = 0;
-    let mut overflow = false;
     for &c in digits {
         let d = match c {
             b'_' => {
@@ -129,26 +128,24 @@ fn parse_uint_base0(s: &str) -> Result<u64, NumErr> {
         if d >= base {
             return Err(NumErr::Syntax);
         }
-        if overflow {
-            continue;
-        }
-        match n.checked_mul(base).and_then(|v| v.checked_add(d)) {
-            Some(v) => n = v,
-            None => overflow = true,
-        }
+        n = n.checked_mul(base)
+            .and_then(|v| v.checked_add(d))
+            .filter(|v| *v <= max)
+            .ok_or(NumErr::Range)?;
     }
     if underscores && !underscore_ok(s) {
         return Err(NumErr::Syntax);
-    }
-    if overflow {
-        return Err(NumErr::Range);
     }
     Ok(n)
 }
 
 /// `strconv.ParseUint(s, 0, 64)`.
 pub(crate) fn parse_uint(s: &str) -> Result<u64, String> {
-    parse_uint_base0(s).map_err(|e| num_error("ParseUint", s, e))
+    parse_uint_max(s, u64::MAX)
+}
+
+pub(crate) fn parse_uint_max(s: &str, max: u64) -> Result<u64, String> {
+    parse_uint_base0(s, max).map_err(|e| num_error("ParseUint", s, e))
 }
 
 /// `strconv.ParseInt(s, 0, 64)`.
@@ -161,7 +158,7 @@ pub(crate) fn parse_int(s: &str) -> Result<i64, String> {
         b'-' => (true, &s[1..]),
         _ => (false, s),
     };
-    let un = parse_uint_base0(rest).map_err(|e| num_error("ParseInt", s, e))?;
+    let un = parse_uint_base0(rest, u64::MAX).map_err(|e| num_error("ParseInt", s, e))?;
     const CUTOFF: u64 = 1u64 << 63;
     if !neg && un >= CUTOFF {
         return Err(num_error("ParseInt", s, NumErr::Range));
@@ -174,6 +171,21 @@ pub(crate) fn parse_int(s: &str) -> Result<i64, String> {
     } else {
         un as i64
     })
+}
+
+pub(crate) fn parse_int32(s: &str) -> Result<i64, String> {
+    i32::try_from(parse_int(s)?)
+        .map(i64::from)
+        .map_err(|_| num_error("ParseInt", s, NumErr::Range))
+}
+
+pub(crate) fn parse_float32(s: &str) -> Result<f64, String> {
+    let v = s.parse::<f32>().map_err(|_| num_error("ParseFloat", s, NumErr::Syntax))?;
+    let magnitude = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if v.is_infinite() && !magnitude.eq_ignore_ascii_case("inf") && !magnitude.eq_ignore_ascii_case("infinity") {
+        return Err(num_error("ParseFloat", s, NumErr::Range));
+    }
+    Ok(v.into())
 }
 
 /// `strconv.ParseFloat(s, 64)` (Rust's grammar is close enough: it accepts

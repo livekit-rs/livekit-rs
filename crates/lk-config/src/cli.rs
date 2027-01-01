@@ -1200,7 +1200,7 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => panic!("expected error"),
         };
-        assert!(err.starts_with("could not parse \"abc\" as uint value from environment variable \"LIVEKIT_PORT\" for flag port: "), "{err}");
+        assert!(err.starts_with("could not parse \"abc\" as uint32 value from environment variable \"LIVEKIT_PORT\" for flag port: "), "{err}");
     }
 
     #[test]

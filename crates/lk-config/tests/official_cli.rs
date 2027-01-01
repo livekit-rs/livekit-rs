@@ -18,10 +18,19 @@ struct Observation {
 }
 
 fn rust(args: &[&str], env: &[(&str, &str)]) -> Observation {
+    // Match the executable under test while still comparing every byte of help.
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        let observed = official(&["--version"], &[]);
+        assert_eq!(observed.code, 0);
+        let value = observed.stdout.trim().strip_prefix("livekit-server version ").unwrap();
+        assert!(!value.is_empty());
+        value.to_owned()
+    });
     let info = ProgramInfo {
         binary_name: "livekit-server".into(),
-        product_version: "1.13.10".into(),
-        compat_version: "1.13.10",
+        product_version: version.clone(),
+        compat_version: version,
     };
     let argv = std::iter::once("livekit-server")
         .chain(args.iter().copied())
@@ -195,6 +204,14 @@ fn pinned_cli_behavior() {
         ("subcommand_invalid_bool", &["ports", "--dev=invalid"], &[]),
         ("subcommand_missing_value", &["ports", "--config"], &[]),
         ("invalid_generated_bool", &["--rtc.use_ice_lite=abc"], &[]),
+        ("uint8_overflow", &["--audio.active_level", "256", "ports"], &[]),
+        ("uint16_overflow", &["--turn.relay_range_start", "70000", "ports"], &[]),
+        ("uint32_overflow", &["--port", "4294967296", "ports"], &[]),
+        ("int32_underflow", &["--limit.num_tracks", "-2147483649", "ports"], &[]),
+        ("float32_overflow", &["--node_selector.cpu_load_limit", "1e40", "ports"], &[]),
+        ("uint8_env", &["ports"], &[("LIVEKIT_AUDIO_ACTIVE_LEVEL", "256")]),
+        ("uint16_env", &["ports"], &[("LIVEKIT_TURN_RELAY_RANGE_START", "65536")]),
+        ("uint32_env", &["ports"], &[("LIVEKIT_PORT", "4294967296")]),
         ("invalid_generated_uint", &["--rtc.tcp_port", "abc"], &[]),
         ("negative_generated_uint", &["--port", "-1"], &[]),
         (

@@ -302,10 +302,10 @@ async fn old_public_permission_numeric_source_materializes_raw_but_public_projec
     state.agents.shutdown().await;
     net.shutdown_and_wait().await;
 }
-// Recorded against the v1.13.10 pin (`retained == allowed.then_some(number)`), so a re-record against
-// v1.14.1 must carry the bounded source instead; left untouched as historical evidence.
+// The protocol oracle sees the original enum. ParticipantImpl bounds it before
+// authorization. Compare each at its own boundary, before and after SetPermission.
 #[tokio::test]
-#[ignore = "requires independent actual Go source12; runtime owner and signed refresh, no RTP claim"]
+#[ignore = "requires OPEN_SOURCE_GO_CASES, OPEN_SOURCE_GO_RESULTS and OPEN_SOURCE_PARTICIPANT_RESULTS"]
 async fn actual_go_open_numeric_source12_all_columns() {
     let cases: Vec<serde_json::Value> = serde_json::from_str(
         &std::fs::read_to_string(std::env::var_os("OPEN_SOURCE_GO_CASES").unwrap()).unwrap(),
@@ -318,6 +318,13 @@ async fn actual_go_open_numeric_source12_all_columns() {
         .collect();
     assert_eq!(cases.len(), 12);
     assert_eq!(rows.len(), 12);
+    let owner_raw = std::fs::read_to_string(
+        std::env::var_os("OPEN_SOURCE_PARTICIPANT_RESULTS").unwrap(),
+    ).unwrap();
+    let owners: Vec<serde_json::Value> = owner_raw.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(owners.len(), cases.len());
     let (state, net) = crate::test_support::state().await;
     let mut seen = std::collections::BTreeSet::new();
     for (index, (input, row)) in cases.iter().zip(rows).enumerate() {
@@ -337,6 +344,13 @@ async fn actual_go_open_numeric_source12_all_columns() {
             convert::track_source_to_proto(convert::track_source_from_proto(number)),
             row["request_source"].as_i64().unwrap() as i32
         );
+        let raw_source = convert::track_source_from_proto(number);
+        let raw_allowed = decoded.video.can_publish_source(raw_source);
+        assert_eq!(serde_json::json!(raw_allowed), row["allowed"]);
+        assert_eq!(serde_json::json!(raw_allowed.then_some(number)), row["track_source"]);
+        let owner = &owners[index];
+        assert_eq!(owner["id"], input["id"]);
+        assert_eq!(owner.as_object().unwrap().len(), 4);
         let initial = Grants {
             identity: "reader".into(),
             video: decoded.video,
@@ -355,8 +369,8 @@ async fn actual_go_open_numeric_source12_all_columns() {
             "reader-open",
         )
         .await;
-        assert_eq!(serde_json::json!(accepted), row["allowed"]);
-        assert_eq!(serde_json::json!(source), row["track_source"]);
+        assert_eq!(accepted, !owner.get("before").unwrap().is_null());
+        assert_eq!(serde_json::json!(source), owner["before"]);
         assert_eq!(
             rtc_core::permission::canonical_source(convert::track_source_from_proto(number))
                 .as_ref(),
@@ -381,6 +395,7 @@ async fn actual_go_open_numeric_source12_all_columns() {
             )
             .await
             .unwrap();
+        assert_eq!(changed.version != before.version, owner["changed"].as_bool().unwrap());
         assert_eq!(
             serde_json::json!(changed.version == before.version),
             row["api_matches"]
@@ -420,8 +435,12 @@ async fn actual_go_open_numeric_source12_all_columns() {
             "reader-after-admin",
         )
         .await;
-        assert_eq!(serde_json::json!(allowed), row["api_allowed"]);
-        assert_eq!(retained, allowed.then_some(number));
+        assert_eq!(
+            serde_json::json!(actual.video.can_publish_source(raw_source)),
+            row["api_allowed"]
+        );
+        assert_eq!(allowed, !owner.get("after").unwrap().is_null());
+        assert_eq!(serde_json::json!(retained), owner["after"]);
         let current = state
             .manager
             .get_participant(&key, &handle.identity)

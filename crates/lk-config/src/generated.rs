@@ -26,11 +26,15 @@ use crate::strconv::{format_float, parse_bool, parse_float, parse_int, parse_uin
 pub enum Kind {
     Bool,
     Str,
-    /// Go int / int32 / int64: `ParseInt(s, 0, 64)`, converted (wrapping) to the field.
+    /// Machine-width integer flags are distinct from fixed-width leaves.
     Int,
-    /// Go uint8/16/32: `ParseUint(s, 0, 64)`, converted (truncating) to the field.
+    Int32,
     Uint,
+    Uint8,
+    Uint16,
+    Uint32,
     Uint64,
+    Float32,
     Float,
     Duration,
 }
@@ -43,6 +47,11 @@ impl Kind {
             Kind::Str => "string",
             Kind::Int => "int",
             Kind::Uint => "uint",
+            Kind::Int32 => "int32",
+            Kind::Uint8 => "uint8",
+            Kind::Uint16 => "uint16",
+            Kind::Uint32 => "uint32",
+            Kind::Float32 => "float32",
             Kind::Uint64 => "uint64",
             Kind::Float => "float64",
             Kind::Duration => "duration",
@@ -82,6 +91,11 @@ pub(crate) fn parse_value(kind: Kind, s: &str) -> Result<Value, String> {
         Kind::Bool => Value::Bool(parse_bool(s)?),
         Kind::Str => Value::Str(s.to_string()),
         Kind::Int => Value::Int(parse_int(s)?),
+        Kind::Int32 => Value::Int(crate::strconv::parse_int32(s)?),
+        Kind::Uint8 => Value::Uint(crate::strconv::parse_uint_max(s, u8::MAX.into())?),
+        Kind::Uint16 => Value::Uint(crate::strconv::parse_uint_max(s, u16::MAX.into())?),
+        Kind::Uint32 => Value::Uint(crate::strconv::parse_uint_max(s, u32::MAX.into())?),
+        Kind::Float32 => Value::Float(crate::strconv::parse_float32(s)?),
         Kind::Uint | Kind::Uint64 => Value::Uint(parse_uint(s)?),
         Kind::Float => Value::Float(parse_float(s)?),
         Kind::Duration => Value::Duration(parse_go_duration(s)?),
@@ -95,9 +109,9 @@ pub(crate) fn parse_env_value(kind: Kind, s: &str) -> Result<Value, String> {
         return Ok(match kind {
             Kind::Bool => Value::Bool(false),
             Kind::Str => Value::Str(String::new()),
-            Kind::Int => Value::Int(0),
-            Kind::Uint | Kind::Uint64 => Value::Uint(0),
-            Kind::Float => Value::Float(0.0),
+            Kind::Int | Kind::Int32 => Value::Int(0),
+            Kind::Uint | Kind::Uint8 | Kind::Uint16 | Kind::Uint32 | Kind::Uint64 => Value::Uint(0),
+            Kind::Float | Kind::Float32 => Value::Float(0.0),
             Kind::Duration => Value::Duration(GoDuration::ZERO),
         });
     }
@@ -146,11 +160,11 @@ macro_rules! leaf_int {
 }
 
 leaf_int!(
-    i32 => Kind::Int,
+    i32 => Kind::Int32,
     i64 => Kind::Int,
-    u8 => Kind::Uint,
-    u16 => Kind::Uint,
-    u32 => Kind::Uint,
+    u8 => Kind::Uint8,
+    u16 => Kind::Uint16,
+    u32 => Kind::Uint32,
     u64 => Kind::Uint64,
 );
 
@@ -184,7 +198,7 @@ impl Leaf for String {
 
 impl Leaf for f32 {
     fn kind(&self) -> Kind {
-        Kind::Float
+        Kind::Float32
     }
     fn default_text(&self) -> String {
         format_float(*self as f64)
@@ -429,7 +443,25 @@ mod tests {
     }
 
     #[test]
-    fn uint_truncates_like_go() {
+    fn generated_numbers_reject_overflow_before_applying_to_config() {
+        for (path, valid, overflow) in [
+            ("audio.active_level", "255", "256"),
+            ("turn.relay_range_start", "0xffff", "0x1_0000"),
+            ("port", "4294967295", "4294967296"),
+            ("limit.num_tracks", "-2147483648", "-2147483649"),
+            ("limit.num_tracks", "2147483647", "2147483648"),
+            ("node_selector.cpu_load_limit", "3.4e38", "1e40"),
+        ] {
+            let kind = spec(path).unwrap().kind;
+            parse_value(kind, valid).unwrap();
+            let err = parse_value(kind, overflow).unwrap_err();
+            assert!(err.ends_with("value out of range"), "{path}: {err}");
+            assert_eq!(parse_env_value(kind, overflow).unwrap_err(), err);
+        }
+    }
+
+    #[test]
+    fn explicit_wide_value_still_uses_reflect_conversion() {
         let mut cfg = Config::default();
         let s = spec("turn.relay_range_start").unwrap();
         apply(&mut cfg, &[(s, parse_value(Kind::Uint, "70000").unwrap())]);
