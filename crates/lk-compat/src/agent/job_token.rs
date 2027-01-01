@@ -153,22 +153,42 @@ impl GrantField for Vec<String> {
     }
 }
 
-impl GrantField for BTreeMap<String, String> {
-    fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()> {
-        if !raw.get().starts_with('{') && raw.get() != "null" {
-            return Err(grant_type_error(raw, path, "map[string]string"));
-        }
-        let entries: Option<BTreeMap<String, Option<String>>> = decode_text(raw.get().as_bytes())?;
-        if let Some(entries) = entries {
-            self.extend(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, value.unwrap_or_default())),
-            );
-        } else {
-            self.clear();
+// Read in wire order so a duplicate key cannot hide an earlier type error.
+impl<'de> serde::de::Visitor<'de> for GrantVisitor<'_, &mut BTreeMap<String, String>> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string attribute map")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        use serde::de::Error;
+        while let Some((key, raw)) = map.next_entry::<&Raw, &Raw>()? {
+            let key: String = decode_text(key.get().as_bytes()).map_err(M::Error::custom)?;
+            let value: Option<String> = decode_text(raw.get().as_bytes()).map_err(|_| {
+                M::Error::custom(grant_type_error(
+                    raw,
+                    &format!("{}.{key}", self.1),
+                    "string",
+                ))
+            })?;
+            self.0.insert(key, value.unwrap_or_default());
         }
         Ok(())
+    }
+}
+
+impl GrantField for BTreeMap<String, String> {
+    fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()> {
+        use serde::Deserializer;
+        if raw.get() == "null" {
+            self.clear();
+            return Ok(());
+        }
+        if !raw.get().starts_with('{') {
+            return Err(grant_type_error(raw, path, "map[string]string"));
+        }
+        serde_json::Deserializer::from_str(raw.get()).deserialize_map(GrantVisitor(self, path))
     }
 }
 
@@ -572,6 +592,29 @@ fn build_job_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_token_attributes_report_first_invalid_entry_in_wire_order() {
+        for (raw, expected) in [
+            (
+                r#"{"Attributes":{"z":1,"a":true,"z":"x"}}"#,
+                "json: cannot unmarshal number into Go struct field ClaimGrants.Attributes.z of type string",
+            ),
+            (
+                r#"{"attributes":{"a.b":[]}}"#,
+                "json: cannot unmarshal array into Go struct field ClaimGrants.attributes.a.b of type string",
+            ),
+        ] {
+            assert_eq!(
+                parse_job_token_claims(raw).unwrap_err(),
+                JobTokenError::InvalidClaims(expected.into())
+            );
+        }
+        let g = parse_job_token_claims(r#"{"attributes":{"a":"foo","a":null,"\ud800":"\udc00"}}"#)
+            .unwrap();
+        assert_eq!(g.attributes["a"], "");
+        assert_eq!(g.attributes["�"], "�");
+    }
 
     #[test]
     fn denied_kind_errors_keep_go_claim_quoting() {
