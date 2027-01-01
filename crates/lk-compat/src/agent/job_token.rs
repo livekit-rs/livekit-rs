@@ -73,16 +73,45 @@ fn grant_name_matches(key: &str, field: &str) -> bool {
 
 type Raw = serde_json::value::RawValue;
 
+// Worker-visible errors use the original JSON spelling, including mixed case.
+fn grant_type_error(raw: &Raw, target: &str, ty: &str) -> serde_json::Error {
+    use serde::de::Error;
+    let kind = match raw.get().as_bytes()[0] {
+        b'{' => "object",
+        b'[' => "array",
+        b'"' => "string",
+        b't' | b'f' => "bool",
+        _ => "number",
+    };
+    serde_json::Error::custom(format!(
+        "json: cannot unmarshal {kind} into {target} of type {ty}"
+    ))
+}
+
+fn grant_error_message(e: serde_json::Error) -> String {
+    let msg = e.to_string();
+    if msg.starts_with("json: cannot unmarshal ") {
+        if let Some(detail) =
+            msg.strip_suffix(&format!(" at line {} column {}", e.line(), e.column()))
+        {
+            return detail.to_owned();
+        }
+    }
+    msg
+}
+
 trait GrantField {
-    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()>;
+    fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()>;
 }
 
 // A null leaves non-pointer scalars untouched, including on repeated keys.
 macro_rules! scalar {
-    ($ty:ty) => {
+    ($ty:ty,$go:literal) => {
         impl GrantField for $ty {
-            fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
-                if let Some(value) = decode_text::<Option<$ty>>(raw.get().as_bytes())? {
+            fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()> {
+                if let Some(value) = decode_text::<Option<$ty>>(raw.get().as_bytes())
+                    .map_err(|_| grant_type_error(raw, path, $go))?
+                {
                     *self = value;
                 }
                 Ok(())
@@ -90,19 +119,31 @@ macro_rules! scalar {
         }
     };
 }
-scalar!(String);
-scalar!(bool);
+scalar!(String, "string");
+scalar!(bool, "bool");
 
 impl GrantField for Option<bool> {
-    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
-        *self = serde_json::from_str(raw.get())?;
+    fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()> {
+        *self = serde_json::from_str(raw.get()).map_err(|_| grant_type_error(raw, path, "bool"))?;
         Ok(())
     }
 }
 
 impl GrantField for Vec<String> {
-    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
-        let values: Option<Vec<Option<String>>> = decode_text(raw.get().as_bytes())?;
+    fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()> {
+        let values: Option<Vec<Option<String>>> =
+            decode_text(raw.get().as_bytes()).map_err(|e| {
+                let Ok(items) = serde_json::from_str::<Vec<&Raw>>(raw.get()) else {
+                    return grant_type_error(raw, path, "[]string");
+                };
+                for (i, item) in items.into_iter().enumerate() {
+                    if !item.get().starts_with('"') && item.get() != "null" {
+                        let field = path.trim_start_matches("Go struct field ");
+                        return grant_type_error(item, &format!("{field}.{i}"), "string");
+                    }
+                }
+                e
+            })?;
         *self = values
             .unwrap_or_default()
             .into_iter()
@@ -113,7 +154,10 @@ impl GrantField for Vec<String> {
 }
 
 impl GrantField for BTreeMap<String, String> {
-    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+    fn apply(&mut self, raw: &Raw, path: &str) -> serde_json::Result<()> {
+        if !raw.get().starts_with('{') && raw.get() != "null" {
+            return Err(grant_type_error(raw, path, "map[string]string"));
+        }
         let entries: Option<BTreeMap<String, Option<String>>> = decode_text(raw.get().as_bytes())?;
         if let Some(entries) = entries {
             self.extend(
@@ -129,7 +173,7 @@ impl GrantField for BTreeMap<String, String> {
 }
 
 impl GrantField for Option<pb::RoomConfiguration> {
-    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+    fn apply(&mut self, raw: &Raw, _path: &str) -> serde_json::Result<()> {
         use serde::de::Error;
         let value: Value = serde_json::from_str(raw.get())?;
         *self = if value.is_null() {
@@ -147,11 +191,11 @@ impl GrantField for Option<pb::RoomConfiguration> {
 // Go processes repeated fields in input order, merging an object into an
 // existing grant pointer. Decode each occurrence before reading the next
 // so an invalid earlier value cannot disappear in a JSON map.
-struct GrantVisitor<T>(T);
+struct GrantVisitor<'a, T>(T, &'a str);
 
 macro_rules! read_grants {
     ($name:ident, $($field:ident),* $(,)?) => {
-        impl<'de> serde::de::Visitor<'de> for GrantVisitor<$name> {
+        impl<'de> serde::de::Visitor<'de> for GrantVisitor<'_,$name> {
             type Value = $name;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a grant object")
@@ -162,7 +206,7 @@ macro_rules! read_grants {
                     let raw = map.next_value::<&Raw>()?;
                     $(
                         if grant_name_matches(&key, stringify!($field)) {
-                            self.0.$field.apply(raw).map_err(M::Error::custom)?;
+                            self.0.$field.apply(raw,&format!("{}.{}",self.1,key)).map_err(|e|M::Error::custom(grant_error_message(e)))?;
                             continue;
                         }
                     )*
@@ -172,7 +216,7 @@ macro_rules! read_grants {
         }
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                d.deserialize_map(GrantVisitor(Self::default()))
+                d.deserialize_map(GrantVisitor(Self::default(),"Go struct field ClaimGrants"))
             }
         }
     };
@@ -214,13 +258,20 @@ macro_rules! claims {
         }
         read_grants!($name, $($field),*);
         impl GrantField for Option<$name> {
-            fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+            fn apply(&mut self, raw: &Raw,path:&str) -> serde_json::Result<()> {
                 use serde::Deserializer;
                 *self = if raw.get() == "null" {
                     None
                 } else {
+                    if !raw.get().starts_with('{') {
+                        let grant=match stringify!($name) {
+                            "SipClaims"=>"SIP",
+                            name=>name.trim_end_matches("Claims"),
+                        };
+                        return Err(grant_type_error(raw,path,&format!("auth.{grant}Grant")));
+                    }
                     let mut d = serde_json::Deserializer::from_str(raw.get());
-                    Some(d.deserialize_map(GrantVisitor(self.take().unwrap_or_default()))?)
+                    Some(d.deserialize_map(GrantVisitor(self.take().unwrap_or_default(),path))?)
                 };
                 Ok(())
             }
@@ -340,7 +391,7 @@ pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenEr
     let grants = match top.get().as_bytes()[0] {
         b'n' => JobTokenGrants::default(),
         b'{' => serde_json::from_str(top.get())
-            .map_err(|e| JobTokenError::InvalidClaims(e.to_string()))?,
+            .map_err(|e| JobTokenError::InvalidClaims(grant_error_message(e)))?,
         other => {
             let kind = match other {
                 b'[' => "array",
@@ -579,6 +630,22 @@ mod tests {
         assert_eq!(g.video.unwrap().can_publish_sources, ["�", "camera"]);
         for (raw, expected) in [
             ("", "EOF"),
+            (
+                r#"{"Video":[]}"#,
+                "json: cannot unmarshal array into Go struct field ClaimGrants.Video of type auth.VideoGrant",
+            ),
+            (
+                r#"{"video":{"rOoMjOiN":[]}}"#,
+                "json: cannot unmarshal array into Go struct field ClaimGrants.video.rOoMjOiN of type bool",
+            ),
+            (
+                r#"{"video":{"canPublishSources":[false]}}"#,
+                "json: cannot unmarshal bool into ClaimGrants.video.canPublishSources.0 of type string",
+            ),
+            (
+                r#"{"identity":0}{}"#,
+                "json: cannot unmarshal number into Go struct field ClaimGrants.identity of type string",
+            ),
             ("{", "unexpected EOF"),
             (
                 "[]",
