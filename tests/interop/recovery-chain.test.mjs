@@ -696,3 +696,24 @@ test('Go publisher probes describe downlink only on the same single-PC RTC sessi
   tracker.ingest([cut, probe('PA_0', 'INCONCLUSIVE')]);
   assert.deepEqual(records.commits.slice(-2).map(row => row.committedBps), [200000, 900000]);
 });
+
+test('Go session and capacity survive the baseline cutoff without importing old evidence', () => {
+  const start = Date.parse('2026-12-29T15:52:20.101Z');
+  const opts = { atLeastMs: start, participantToClient: new Map([['client-0', 0]]), goSessions: new Map() };
+  const line = (offset, message, fields) => [
+    new Date(start + offset).toISOString(), 'DEBUG', 'livekit', 'fixture', message,
+    JSON.stringify({ roomID: 'RM_0', participantID: 'PA_0', participant: 'client-0', transport: 'PUBLISHER', ...fields }),
+  ].join('\t');
+  const session = line(-90000, 'starting RTC session', { participantInit: { UseSinglePeerConnection: true } });
+  const probe = (offset, channelCapacity) => line(offset, 'stream allocator: probe result',
+    { probeSignal: 'NOT_CONGESTING', activeProbeClusterId: offset + 10000, channelCapacity });
+  const old = parseServerRecords([session, probe(-1000, 800000)], opts);
+  assert.deepEqual(old.completions, []);
+  assert.deepEqual(old.commits, []);
+  assert.deepEqual(old.census, {});
+  const current = parseServerRecords([probe(0, 600000), probe(1, 900000)], opts);
+  assert.deepEqual(current.completions.map(row => row.client), [0, 0]);
+  assert.deepEqual(current.commits.map(row => row.committedBps), [900000]);
+  const fresh = parseServerRecords([session, probe(0, 600000)], { ...opts, goSessions: new Map() });
+  assert.deepEqual(fresh.commits.map(row => row.committedBps), [600000]);
+});

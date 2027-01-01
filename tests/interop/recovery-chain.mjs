@@ -64,8 +64,13 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
   const rtxToSsrc = new Map();
   for (const line of lines) {
     const atMs = TS(line);
-    if (!Number.isFinite(atMs) || atMs < atLeastMs) continue;
+    if (!Number.isFinite(atMs)) continue;
+    const historical = atMs < atLeastMs;
     const message = (line.split('\t')[4] ?? '').trim();
+    // A long precondition can put the RTC handshake and previous allocator commits outside
+    // the evidence window. Replay only Go session state there, never observations or counts.
+    const goCapacity = message === GO_CUT || message === 'stream allocator: probe result';
+    if (historical && message !== 'starting RTC session' && !goCapacity) continue;
     if (!RELEVANT.some(key => message.includes(key))) continue;
     const payload = /\{.*\}$/.exec(line)?.[0];
     if (!payload) continue;
@@ -78,11 +83,11 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
     const sessionKey = record.roomID && record.participantID && record.participant
       ? JSON.stringify([record.roomID, record.participantID, record.participant]) : null;
     if (message === 'starting RTC session') {
-      if (sessionKey) goSessions.set(sessionKey, { single: record.participantInit?.UseSinglePeerConnection === true });
+      if (sessionKey) goSessions.set(sessionKey, { single: record.participantInit?.UseSinglePeerConnection === true, capacity: 0 });
       continue;
     }
     const engine = message.startsWith('stream ') ? 'go' : 'rust';
-    census[`${engine} ${message}`] = (census[`${engine} ${message}`] ?? 0) + 1;
+    if (!historical) census[`${engine} ${message}`] = (census[`${engine} ${message}`] ?? 0) + 1;
     for (const tuple of tuples(record.streams ?? record.inventory)) if (tuple.rtx) rtxToSsrc.set(tuple.rtx, tuple.ssrc);
     const clientOfSsrc = ssrc => ssrcToClient.get(rtxToSsrc.get(ssrc) ?? ssrc);
     if (message.includes('remote probe receiver policy settled')) {
@@ -123,12 +128,12 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
         client: clientOfSsrc(owner) ?? null });
       continue;
     }
-    if (message === GO_CUT || message === 'stream allocator: probe result') {
+    if (goCapacity) {
       const session = goSessions.get(sessionKey);
       const client = participantToClient.get(record.participant) ?? null;
       const downlink = record.transport === 'SUBSCRIBER' || (record.transport === 'PUBLISHER' && session?.single === true);
       const capacity = message === GO_CUT ? record['new(bps)'] : record.channelCapacity;
-      if (message !== GO_CUT) {
+      if (!historical && message !== GO_CUT) {
         completions.push({ atMs, engine, probeId: record.activeProbeClusterId, signal: record.probeSignal,
           capacityBps: int(capacity), transport: record.transport, sessionKey, downlink, client: downlink ? client : null,
           participant: record.participant });
@@ -139,6 +144,7 @@ export function parseServerRecords(lines, { atLeastMs = 0, ssrcToClient = new Ma
       if (message !== GO_CUT && !(['NOT_CONGESTING', 'INCONCLUSIVE'].includes(record.probeSignal)
           && capacity > session.capacity)) continue;
       session.capacity = capacity;
+      if (historical) continue;
       commits.push({ atMs, engine, client, sessionKey, transport: record.transport, committedBps: capacity });
       continue;
     }
