@@ -171,6 +171,9 @@ fn port(value: &str) -> bool {
 }
 fn parse_host(scheme: &str, host: &str, s: &UrlSupport) -> Result<Vec<u8>, String> {
     if let Some(open) = host.rfind('[') {
+        if open != 0 {
+            return Err("invalid IP-literal".into());
+        }
         let close = host.rfind(']').ok_or("missing ']' in host")?;
         let p = &host[close + 1..];
         if !port(p) {
@@ -288,5 +291,23 @@ impl FixedGoUrl {
         parse(raw, &support).map(|_| ()).map_err(|(scope, error)| {
             format!("parse {}: {}", support.quote(scope.as_bytes()), error)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_literal_brackets_must_start_the_host_and_cannot_repeat() {
+        for raw in ["http://a[b::1]/p", "http://]x[/", "http://[::1]x[/"] {
+            let expected = format!("parse \"{raw}\": invalid IP-literal");
+            let error = FixedGoUrl.parse(raw).err().expect("malformed host");
+            assert_eq!(error.code, "invalid_argument");
+            assert_eq!(error.message, expected);
+            assert_eq!(FixedGoUrl::validate_sdp_uri(raw), Err(expected));
+        }
+        let valid = "http://user@[::1]:8080/p";
+        assert_eq!(FixedGoUrl.parse(valid).unwrap().normalized, valid);
     }
 }
