@@ -5,6 +5,7 @@
 //! `JobTokenValidFor`) and `pkg/agent/jobtoken.go` (`authorizeJobToken`,
 //! `refusedJobTokenClaim`). A refusal answers in the response's `error` field and leaves
 //! the connection open; it never closes the worker.
+use crate::auth::gojson::{decode_text, fold_tag};
 use crate::convert::kind_detail_from_claim;
 use crate::twirp::error::go_quote;
 use lk_protocol::livekit as pb;
@@ -64,14 +65,9 @@ pub struct JobTokenGrants {
 
 // encoding/json folds only struct field names. Map keys, values and the
 // embedded protojson room configuration retain their own decoding rules.
-// The only non-ASCII characters in an ASCII SimpleFold orbit are ſ and K.
 fn grant_name_matches(key: &str, field: &str) -> bool {
     key.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
+        .map(fold_tag)
         .eq(field.chars().filter(|&c| c != '_'))
 }
 
@@ -86,7 +82,7 @@ macro_rules! scalar {
     ($ty:ty) => {
         impl GrantField for $ty {
             fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
-                if let Some(value) = serde_json::from_str::<Option<$ty>>(raw.get())? {
+                if let Some(value) = decode_text::<Option<$ty>>(raw.get().as_bytes())? {
                     *self = value;
                 }
                 Ok(())
@@ -106,7 +102,7 @@ impl GrantField for Option<bool> {
 
 impl GrantField for Vec<String> {
     fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
-        let values: Option<Vec<Option<String>>> = serde_json::from_str(raw.get())?;
+        let values: Option<Vec<Option<String>>> = decode_text(raw.get().as_bytes())?;
         *self = values
             .unwrap_or_default()
             .into_iter()
@@ -118,7 +114,7 @@ impl GrantField for Vec<String> {
 
 impl GrantField for BTreeMap<String, String> {
     fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
-        let entries: Option<BTreeMap<String, Option<String>>> = serde_json::from_str(raw.get())?;
+        let entries: Option<BTreeMap<String, Option<String>>> = decode_text(raw.get().as_bytes())?;
         if let Some(entries) = entries {
             self.extend(
                 entries
@@ -328,9 +324,14 @@ impl std::error::Error for JobTokenError {}
 pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenError> {
     // Preserve object order and skip unknown numeric claims without first
     // forcing every literal into a serde_json::Number.
-    let top: &Raw = serde_json::from_str(claims).map_err(|e| {
-        let message = if e.to_string().starts_with("trailing characters") {
-            "unexpected data after claims".to_string()
+    let mut decoder = serde_json::Deserializer::from_str(claims);
+    let top = <&Raw>::deserialize(&mut decoder).map_err(|e| {
+        let message = if e.is_eof() {
+            if claims.trim_matches([' ', '\n', '\r', '\t']).is_empty() {
+                "EOF".to_owned()
+            } else {
+                "unexpected EOF".to_owned()
+            }
         } else {
             e.to_string()
         };
@@ -348,10 +349,15 @@ pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenEr
                 _ => "number",
             };
             return Err(JobTokenError::InvalidClaims(format!(
-                "cannot unmarshal {kind} into Go value of type auth.ClaimGrants"
+                "json: cannot unmarshal {kind} into Go value of type auth.ClaimGrants"
             )));
         }
     };
+    if decoder.end().is_err() {
+        return Err(JobTokenError::InvalidClaims(
+            "unexpected data after claims".into(),
+        ));
+    }
     check_job_token_grants(&grants)?;
     Ok(grants)
 }
@@ -561,6 +567,31 @@ mod tests {
                 .video
                 .is_none()
         );
+    }
+
+    #[test]
+    fn worker_claims_preserve_repaired_values_and_go_decode_order() {
+        let g = claims(
+            r#"{"identity":"\ud800","attributes":{"x":"\udc00"},"video":{"canPublishSources":["\ud800","camera"]}}"#,
+        );
+        assert_eq!(g.identity, "�");
+        assert_eq!(g.attributes["x"], "�");
+        assert_eq!(g.video.unwrap().can_publish_sources, ["�", "camera"]);
+        for (raw, expected) in [
+            ("", "EOF"),
+            ("{", "unexpected EOF"),
+            (
+                "[]",
+                "json: cannot unmarshal array into Go value of type auth.ClaimGrants",
+            ),
+            (r#"{"sha256":"x"}{}"#, "unexpected data after claims"),
+        ] {
+            assert_eq!(
+                parse_job_token_claims(raw).unwrap_err(),
+                JobTokenError::InvalidClaims(expected.into())
+            );
+        }
+        assert!(parse_job_token_claims(r#"{"roomConfig":{"name":"\ud800"}}"#).is_err());
     }
 
     fn claims(json: &str) -> JobTokenGrants {

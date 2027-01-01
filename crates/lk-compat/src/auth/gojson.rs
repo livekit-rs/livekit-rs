@@ -9,9 +9,7 @@
 //! Deviation: when an object holds several keys that differ only in case, Go
 //! keeps the one that appears last in the document; `serde_json::Map` does not
 //! preserve document order, so the exact-case key wins, else the first
-//! case-insensitive match in key order. Case folding uses Unicode lowercase
-//! comparison rather than Go's simple-fold table (differs only for exotic
-//! characters such as `ſ`).
+//! case-insensitive match in key order.
 
 use serde_json::{Map, Value};
 
@@ -46,19 +44,72 @@ fn type_error(v: &Value, path: &str, go_type: &str) -> DecodeError {
     ))
 }
 
-fn fold_eq(a: &str, b: &str) -> bool {
-    if a.len() == b.len() && a.eq_ignore_ascii_case(b) {
-        return true;
+// The only non-ASCII members of ASCII SimpleFold orbits. Go uses
+// SimpleFold for struct field names, never for user-provided map keys.
+pub(crate) fn fold_tag(c: char) -> char {
+    match c {
+        'ſ' => 's',
+        'K' => 'k',
+        _ => c.to_ascii_lowercase(),
     }
-    let mut ai = a.chars().flat_map(char::to_lowercase);
-    let mut bi = b.chars().flat_map(char::to_lowercase);
-    loop {
-        match (ai.next(), bi.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x == y => continue,
-            _ => return false,
+}
+
+fn fold_eq(key: &str, tag: &str) -> bool {
+    key.eq_ignore_ascii_case(tag)
+        || (!key.is_ascii() && key.chars().map(fold_tag).eq(tag.chars().map(fold_tag)))
+}
+
+/// For ordinary encoding/json strings and collections only. Embedded
+/// protobuf messages use their own stricter Unicode decoder.
+pub(crate) fn decode_text<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(bytes).or_else(|error| {
+        if bytes.is_ascii() && !bytes.contains(&b'\\') {
+            return Err(error);
+        }
+        serde_json::from_slice(&repair_text(bytes))
+    })
+}
+
+// Go encoding/json replaces each malformed UTF-8 byte and unpaired UTF-16
+// escape in a string. Keep syntax and type validation in the normal decoder.
+fn repair_text(bytes: &[u8]) -> Vec<u8> {
+    fn code_unit(bytes: &[u8]) -> Option<u16> {
+        let hex = bytes.strip_prefix(br"\u")?.get(..4)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+
+    let mut repaired = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        repaired.extend_from_slice(chunk.valid().as_bytes());
+        for _ in chunk.invalid() {
+            repaired.extend_from_slice("�".as_bytes());
         }
     }
+    let mut pos = 0;
+    while pos < repaired.len() {
+        if repaired[pos] != b'\\' {
+            pos += 1;
+            continue;
+        }
+        match code_unit(&repaired[pos..]) {
+            Some(0xd800..=0xdbff)
+                if matches!(code_unit(&repaired[pos + 6..]), Some(0xdc00..=0xdfff)) =>
+            {
+                pos += 12;
+            }
+            Some(0xd800..=0xdfff) => {
+                repaired[pos + 2..pos + 6].copy_from_slice(b"fffd");
+                pos += 6;
+            }
+            Some(_) => pos += 6,
+            // Includes a literal escaped backslash before a uXXXX sequence.
+            None => pos += 2,
+        }
+    }
+    repaired
 }
 
 /// A JSON object viewed as a Go struct with path information for errors.
@@ -202,6 +253,15 @@ mod tests {
         assert!(!o.bool("roomAdmin").unwrap(), "snake_case must not match");
         assert_eq!(o.opt_bool("canPublish").unwrap(), Some(false));
         assert_eq!(o.opt_bool("canSubscribe").unwrap(), None);
+    }
+
+    #[test]
+    fn grant_tags_use_go_simple_fold() {
+        let v = json!({"Canſubscribe": false, "Kind": "agent", "ıdentity": "ignored"});
+        let o = GoObject::new(v.as_object().unwrap(), "ClaimGrants");
+        assert_eq!(o.opt_bool("canSubscribe").unwrap(), Some(false));
+        assert_eq!(o.string("kind").unwrap(), "agent");
+        assert_eq!(o.string("identity").unwrap(), "");
     }
 
     #[test]

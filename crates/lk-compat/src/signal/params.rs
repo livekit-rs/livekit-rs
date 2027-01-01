@@ -403,54 +403,11 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
         .map_err(|_| HttpFailure::new(StatusCode::BAD_REQUEST, "cannot unmarshal join request"))
 }
 
-// Go encoding/json replaces each malformed UTF-8 byte and unpaired UTF-16
-// escape in a string. Keep syntax and type validation in the normal decoder.
-fn repair_attribute_text(bytes: &[u8]) -> Vec<u8> {
-    fn code_unit(bytes: &[u8]) -> Option<u16> {
-        let hex = bytes.strip_prefix(br"\u")?.get(..4)?;
-        if !hex.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
-    }
-
-    let mut repaired = Vec::with_capacity(bytes.len());
-    for chunk in bytes.utf8_chunks() {
-        repaired.extend_from_slice(chunk.valid().as_bytes());
-        for _ in chunk.invalid() {
-            repaired.extend_from_slice("�".as_bytes());
-        }
-    }
-    let mut pos = 0;
-    while pos < repaired.len() {
-        if repaired[pos] != b'\\' {
-            pos += 1;
-            continue;
-        }
-        match code_unit(&repaired[pos..]) {
-            Some(0xd800..=0xdbff)
-                if matches!(code_unit(&repaired[pos + 6..]), Some(0xdc00..=0xdfff)) =>
-            {
-                pos += 12;
-            }
-            Some(0xd800..=0xdfff) => {
-                repaired[pos + 2..pos + 6].copy_from_slice(b"fffd");
-                pos += 6;
-            }
-            Some(_) => pos += 6,
-            // Includes a literal escaped backslash before a uXXXX sequence.
-            None => pos += 2,
-        }
-    }
-    repaired
-}
-
 /// `attributes` query param: base64URL(JSON object of strings).
 fn decode_attributes(enc: &str) -> Option<BTreeMap<String, String>> {
     let bytes = decode_rtc_query(enc).ok()?;
     // encoding/json accepts null maps and leaves null string entries at their zero value.
-    let attrs: Option<BTreeMap<String, Option<String>>> = serde_json::from_slice(&bytes)
-        .or_else(|_| serde_json::from_slice(&repair_attribute_text(&bytes)))
+    let attrs: Option<BTreeMap<String, Option<String>>> = crate::auth::gojson::decode_text(&bytes)
         .ok()?;
     Some(
         attrs
