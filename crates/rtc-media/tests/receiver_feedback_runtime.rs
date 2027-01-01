@@ -254,7 +254,9 @@ fn real_srtcp_remb_drives_remote_policy_while_media_is_abs_without_outgoing_twcc
     a.direct_api().set_remote_feedback_meter(true);
     let mut owner = feedback::Feedback::new(&CongestionControl::default(), start);
     owner.update_tracks(vec![mid], 1_000_000);
-    assert_eq!(owner.capacity(), 100_000_000); // source optimistic policy, not measurement.
+    // The estimator starts optimistically at 100 Mbps, but the stream
+    // allocator has no committed capacity before the first congestion event.
+    assert_eq!(owner.capacity(), 0);
     let (mut seen, mut reverse) = (Observed::default(), Observed::default());
     let mut reports = 0;
     for ms in 1000..4000 {
@@ -284,7 +286,7 @@ fn real_srtcp_remb_drives_remote_policy_while_media_is_abs_without_outgoing_twcc
     }
     assert!(reports >= 12, "real reports={reports}");
     assert!(
-        owner.capacity() < 1_000_000,
+        (1..1_000_000).contains(&owner.capacity()),
         "actual REMB trend must reach source capacity policy"
     );
     assert!(
@@ -909,7 +911,10 @@ fn interceptor_actual_twcc_drives_remote_owner_without_native_media_pacer() {
                 assert_eq!(packet.header_bytes, wire.header_bytes);
                 assert_eq!(packet.payload_bytes, plain.payload_bytes);
             }
-            let (receipt, changes) = owner.interceptor_input(event).unwrap();
+            // This peer feeds the Pion estimator directly, without an SFU DownTrack.
+            let (receipt, changes) = owner
+                .interceptor_input(feedback::InterceptorInput::DirectPion(event))
+                .unwrap();
             for estimate in changes {
                 let stats = a.direct_api().remote_feedback_stats();
                 if owner.interceptor_estimate_changed(estimate) {

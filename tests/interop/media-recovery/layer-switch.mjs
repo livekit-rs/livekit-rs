@@ -43,7 +43,7 @@ function dropPrimaryVideoPacket(payloadTypes) {
   };
 }
 
-async function waitForDecodedLayer(subscriber, proxy, since, from, initial, phase) {
+async function waitForDecodedLayer(subscriber, proxy, since, from, initial, phase, target) {
   let decoded = [];
   let settled = [];
   while (proxy.now() < from + 14000) {
@@ -51,7 +51,9 @@ async function waitForDecodedLayer(subscriber, proxy, since, from, initial, phas
     settled = decoded.slice(-settledFrames);
     const distinct = new Set(settled.map(frame => frame.code)).size;
     if (settled.length === settledFrames && distinct >= 10
-        && settled.every(frame => matchesTarget(frame, initial, phase.quality))
+        && settled.every(frame => matchesTarget(frame, initial, phase.quality)
+          && frame.w === settled[0].w && frame.h === settled[0].h
+          && (!target || (frame.w === target.w && frame.h === target.h)))
         && (!phase.impaired || proxy.now() - from >= minimumLossWindowMs)) {
       return { decoded, settled, stable: true };
     }
@@ -76,8 +78,13 @@ export async function exerciseLayerSwitch({ profileName, subscriber, proxy, vide
     }
     const from = proxy.now();
     const request = await subscriber.evaluate(quality => rec.setVideoQuality(quality), phase.quality);
+    // A 720p source can pass through 360p on its way to 180p. Wait for
+    // the requested RID within the original deadline, even during loss.
+    const target = codec === 'video/VP8'
+      ? activeEncoders(before, codec).find(stream => stream.rid === (phase.quality === 'low' ? 'q' : 'f'))
+      : null;
     const { decoded, settled, stable } = await waitForDecodedLayer(
-      subscriber, proxy, request.at, from, initial, phase
+      subscriber, proxy, request.at, from, initial, phase, target
     );
     const after = await videoStats();
     const to = proxy.now();
