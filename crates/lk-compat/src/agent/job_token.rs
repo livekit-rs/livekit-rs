@@ -20,171 +20,214 @@ pub const JOB_TOKEN_VALID_FOR: Duration = Duration::from_secs(10 * 60);
 /// Go's are pointers: an absent group stays absent in the issued token, while `{}`
 /// marshals as `{}`. Unknown claims are dropped by the decoder, so a worker built
 /// against a newer protocol still gets a token without them.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JobTokenGrants {
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub identity: String,
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
-    #[serde(deserialize_with = "read_field", skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kind_details: Vec<String>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sip: Option<SipClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub messaging: Option<MessagingClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inference: Option<InferenceClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub observability: Option<ObservabilityClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_endpoint: Option<AgentEndpointClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_thread: Option<AgentThreadClaims>,
-    #[serde(
-        deserialize_with = "read_group",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_database: Option<AgentDatabaseClaims>,
     // Decode the original field before serde_json::Value can collapse duplicate keys.
-    #[serde(deserialize_with = "read_room_config", skip_serializing)]
+    #[serde(skip_serializing)]
     pub room_config: Option<pb::RoomConfiguration>,
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub room_preset: String,
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub sha256: String,
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub metadata: String,
-    #[serde(
-        deserialize_with = "read_field",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
 }
 
-// encoding/json leaves a scalar at its zero value on null. The only collections
-// in these fields are []string and map[string]string, where null entries keep
-// their position/key with the string zero value. Keep pointer false distinct.
-fn read_field<'de, D, T>(input: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned + Default,
-{
-    let mut value = Value::deserialize(input)?;
-    let empty_string = |v: &mut Value| {
-        if v.is_null() {
-            *v = Value::String(String::new());
+// encoding/json folds only struct field names. Map keys, values and the
+// embedded protojson room configuration retain their own decoding rules.
+// The only non-ASCII characters in an ASCII SimpleFold orbit are ſ and K.
+fn grant_name_matches(key: &str, field: &str) -> bool {
+    key.chars()
+        .map(|c| match c {
+            'ſ' => 's',
+            'K' => 'k',
+            _ => c.to_ascii_lowercase(),
+        })
+        .eq(field.chars().filter(|&c| c != '_'))
+}
+
+type Raw = serde_json::value::RawValue;
+
+trait GrantField {
+    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()>;
+}
+
+// A null leaves non-pointer scalars untouched, including on repeated keys.
+macro_rules! scalar {
+    ($ty:ty) => {
+        impl GrantField for $ty {
+            fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+                if let Some(value) = serde_json::from_str::<Option<$ty>>(raw.get())? {
+                    *self = value;
+                }
+                Ok(())
+            }
         }
     };
-    match &mut value {
-        Value::Null => return Ok(T::default()),
-        Value::Array(items) => items.iter_mut().for_each(empty_string),
-        Value::Object(entries) => entries.values_mut().for_each(empty_string),
-        _ => {}
+}
+scalar!(String);
+scalar!(bool);
+
+impl GrantField for Option<bool> {
+    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+        *self = serde_json::from_str(raw.get())?;
+        Ok(())
     }
-    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-// Serde also accepts positional arrays for derived structs. Go grant pointers
-// accept only an object or null. Forward the map directly so duplicate fields
-// remain visible to the typed decoder.
-fn read_group<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
-    struct Group<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Group<T> {
-        type Value = Option<T>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a grant object or null")
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            T::deserialize(MapAccessDeserializer::new(map)).map(Some)
-        }
+impl GrantField for Vec<String> {
+    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+        let values: Option<Vec<Option<String>>> = serde_json::from_str(raw.get())?;
+        *self = values
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect();
+        Ok(())
     }
-    input.deserialize_any(Group(std::marker::PhantomData))
 }
 
-fn read_room_config<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<pb::RoomConfiguration>, D::Error> {
-    use serde::de::Error;
-    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(input)? else {
-        return Ok(None);
+impl GrantField for BTreeMap<String, String> {
+    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+        let entries: Option<BTreeMap<String, Option<String>>> = serde_json::from_str(raw.get())?;
+        if let Some(entries) = entries {
+            self.extend(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, value.unwrap_or_default())),
+            );
+        } else {
+            self.clear();
+        }
+        Ok(())
+    }
+}
+
+impl GrantField for Option<pb::RoomConfiguration> {
+    fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+        use serde::de::Error;
+        let value: Value = serde_json::from_str(raw.get())?;
+        *self = if value.is_null() {
+            None
+        } else {
+            Some(
+                crate::auth::claims::decode_room_config_bytes(raw.get().as_bytes(), &value)
+                    .map_err(serde_json::Error::custom)?,
+            )
+        };
+        Ok(())
+    }
+}
+
+// Go processes repeated fields in input order, merging an object into an
+// existing grant pointer. Decode each occurrence before reading the next
+// so an invalid earlier value cannot disappear in a JSON map.
+struct GrantVisitor<T>(T);
+
+macro_rules! read_grants {
+    ($name:ident, $($field:ident),* $(,)?) => {
+        impl<'de> serde::de::Visitor<'de> for GrantVisitor<$name> {
+            type Value = $name;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a grant object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(mut self, mut map: M) -> Result<$name, M::Error> {
+                use serde::de::Error;
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<&Raw>()?;
+                    $(
+                        if grant_name_matches(&key, stringify!($field)) {
+                            self.0.$field.apply(raw).map_err(M::Error::custom)?;
+                            continue;
+                        }
+                    )*
+                }
+                Ok(self.0)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                d.deserialize_map(GrantVisitor(Self::default()))
+            }
+        }
     };
-    let value = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
-    crate::auth::claims::decode_room_config_bytes(raw.get().as_bytes(), &value)
-        .map(Some)
-        .map_err(D::Error::custom)
 }
+
+read_grants!(
+    JobTokenGrants,
+    identity,
+    name,
+    kind,
+    kind_details,
+    video,
+    sip,
+    messaging,
+    agent,
+    inference,
+    observability,
+    agent_endpoint,
+    agent_thread,
+    agent_database,
+    room_config,
+    room_preset,
+    sha256,
+    metadata,
+    attributes
+);
 
 /// Pointer-valued grants are `Option<bool>` so an explicit `false` survives, as it does
 /// in Go's `*bool` with `omitempty`.
 macro_rules! claims {
     ($name:ident, $($field:ident : $ty:ty),* $(,)?) => {
-        #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-        #[serde(rename_all = "camelCase", default)]
+        #[derive(Debug, Clone, Default, Serialize)]
+        #[serde(rename_all = "camelCase")]
         pub struct $name {
             $(
-                #[serde(deserialize_with = "read_field", skip_serializing_if = "omit")]
+                #[serde(skip_serializing_if = "omit")]
                 pub $field: $ty,
             )*
+        }
+        read_grants!($name, $($field),*);
+        impl GrantField for Option<$name> {
+            fn apply(&mut self, raw: &Raw) -> serde_json::Result<()> {
+                use serde::Deserializer;
+                *self = if raw.get() == "null" {
+                    None
+                } else {
+                    let mut d = serde_json::Deserializer::from_str(raw.get());
+                    Some(d.deserialize_map(GrantVisitor(self.take().unwrap_or_default()))?)
+                };
+                Ok(())
+            }
         }
     };
 }
@@ -283,10 +326,9 @@ impl std::error::Error for JobTokenError {}
 /// `protoagent.ParseJobTokenClaims`. A decoder error, anything after the object, or a
 /// claim a job token never carries all refuse the request.
 pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenError> {
-    // Go decodes into a struct pointer, so a top-level array or scalar is a type error
-    // while `null` leaves the grants untouched. `serde_json` instead reads an array as
-    // positional struct fields, which would widen the accept set.
-    let top: Value = serde_json::from_str(claims).map_err(|e| {
+    // Preserve object order and skip unknown numeric claims without first
+    // forcing every literal into a serde_json::Number.
+    let top: &Raw = serde_json::from_str(claims).map_err(|e| {
         let message = if e.to_string().starts_with("trailing characters") {
             "unexpected data after claims".to_string()
         } else {
@@ -294,21 +336,19 @@ pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenEr
         };
         JobTokenError::InvalidClaims(message)
     })?;
-    let grants = match top {
-        Value::Null => JobTokenGrants::default(),
-        Value::Object(_) => {
-            serde_json::from_str(claims).map_err(|e| JobTokenError::InvalidClaims(e.to_string()))?
-        }
+    let grants = match top.get().as_bytes()[0] {
+        b'n' => JobTokenGrants::default(),
+        b'{' => serde_json::from_str(top.get())
+            .map_err(|e| JobTokenError::InvalidClaims(e.to_string()))?,
         other => {
+            let kind = match other {
+                b'[' => "array",
+                b'"' => "string",
+                b't' | b'f' => "bool",
+                _ => "number",
+            };
             return Err(JobTokenError::InvalidClaims(format!(
-                "cannot unmarshal {} into Go value of type auth.ClaimGrants",
-                match other {
-                    Value::Array(_) => "array",
-                    Value::String(_) => "string",
-                    Value::Bool(_) => "bool",
-                    Value::Number(_) => "number",
-                    _ => "object",
-                }
+                "cannot unmarshal {kind} into Go value of type auth.ClaimGrants"
             )));
         }
     };
@@ -479,12 +519,48 @@ mod tests {
     #[test]
     fn denied_kind_errors_keep_go_claim_quoting() {
         for (raw, expected) in [
-            (r#"{"kind":"a\u0000\u0007\u200b\u00a0中"}"#, r#"kind "a\x00\a\u200b\u00a0中""#),
-            (r#"{"kindDetails":["\udb40\udc01\u007f"]}"#, r#"kindDetails "\U000e0001\x7f""#),
+            (
+                r#"{"kind":"a\u0000\u0007\u200b\u00a0中"}"#,
+                r#"kind "a\x00\a\u200b\u00a0中""#,
+            ),
+            (
+                r#"{"kindDetails":["\udb40\udc01\u007f"]}"#,
+                r#"kindDetails "\U000e0001\x7f""#,
+            ),
         ] {
             let err = authorize_job_token(&claims(raw), &[]).unwrap_err();
             assert_eq!(err.to_string(), format!("claim not allowed: {expected}"));
         }
+    }
+
+    #[test]
+    fn job_token_grant_names_follow_go_without_folding_attribute_keys() {
+        let g = claims(
+            r#"{"IDENTITY":"Ada","Video":{"room":"demo"},"VIDEO":{"ROOMJOIN":true,"canPUBLISH":false,"Canſubscribe":false},"Kind":"agent","AgentThread":{"ThreadIDS":["a"]},"ATTRIBUTES":{"NAME":"A","name":"B"}}"#,
+        );
+        assert_eq!(
+            serde_json::to_value(g).unwrap(),
+            serde_json::json!({
+                "identity":"Ada","kind":"agent","video":{"room":"demo","roomJoin":true,
+                    "canPublish":false,"canSubscribe":false},
+                "agentThread":{"threadIds":["a"]},"attributes":{"NAME":"A","name":"B"}
+            })
+        );
+        for (raw, denied) in [
+            (r#"{"Sha256":"x"}"#, "sha256"),
+            (r#"{"VIDEO":{"AGENT":true}}"#, "video.agent"),
+        ] {
+            assert_eq!(
+                parse_job_token_claims(raw).unwrap_err(),
+                JobTokenError::ClaimNotAllowed(denied.into())
+            );
+        }
+        assert!(parse_job_token_claims(r#"{"VIDEO":{"ROOMJOIN":1},"video":null}"#).is_err());
+        assert!(
+            claims(r#"{"video":{"room":"a"},"VIDEO":null}"#)
+                .video
+                .is_none()
+        );
     }
 
     fn claims(json: &str) -> JobTokenGrants {
@@ -543,6 +619,7 @@ mod tests {
         // `{}` is a valid request: an empty grants object, and trailing whitespace is not
         // "data after claims" for Go's decoder either. `null` decodes into the struct
         // pointer without touching it, so it is an empty request too.
+        assert_eq!(claims(r#"{"unknown":1e999,"identity":"x"}"#).identity, "x");
         assert_eq!(claims("{}").identity, "");
         assert_eq!(claims("{} ").identity, "");
         assert_eq!(claims("null").identity, "");
@@ -638,7 +715,9 @@ mod tests {
         let details = claims(r#"{"kindDetails":["ſımulation","bridge_rtſp","connector_twılıo"]}"#);
         assert!(authorize_job_token(&details, &[3, 4, 5]).is_ok());
         assert_eq!(
-            authorize_job_token(&details, &[3, 4]).unwrap_err().to_string(),
+            authorize_job_token(&details, &[3, 4])
+                .unwrap_err()
+                .to_string(),
             "claim not allowed: kindDetails \"ſımulation\""
         );
         // CLOUD_AGENT is 0, SIMULATION is 5; a name is read upper-case.
