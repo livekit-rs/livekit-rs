@@ -28,11 +28,11 @@ func TestUpdateVideoOwnerSourceObserver(t *testing.T){
  }
  for _,kind:=range []pb.TrackType{pb.TrackType_AUDIO,pb.TrackType_VIDEO}{func(){
   p:=newParticipantForTest("update-video-pending");defer p.Close(false,types.ParticipantCloseReasonClientRequestLeave,false)
-  p.AddTrack(&pb.AddTrackRequest{Cid:"pending",Type:kind,Source:pb.TrackSource_CAMERA,Width:640,Height:360})
+  p.AddTrack(&pb.AddTrackRequest{Cid:"pending",Type:kind,Source:pb.TrackSource_UNKNOWN,Width:640,Height:360})
   var info *pb.TrackInfo;p.pendingTracksLock.RLock();for _,pt:=range p.pendingTracks{for _,ti:=range pt.trackInfos{info=ti}};p.pendingTracksLock.RUnlock();if info==nil{t.Fatal("real AddTrack pending missing")}
   listener:=p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener)
   for i:=0;i<2;i++{before:=p.ToProto().Version;calls:=listener.OnTrackUpdatedCallCount();old:=proto.Clone(info).(*pb.TrackInfo)
-   err:=p.UpdateVideoTrack(&pb.UpdateLocalVideoTrack{TrackSid:info.Sid,Width:1280,Height:720});stable:=proto.Equal(old.Version,info.Version)
+   err:=p.UpdateVideoTrack(&pb.UpdateLocalVideoTrack{TrackSid:info.Sid,Width:1280,Height:720});info=currentPendingVideo(t,p,info.Sid);stable:=proto.Equal(old.Version,info.Version)
    emit("pending-"+kind.String()+"-"+string(rune('0'+i)),info,listener.OnTrackUpdatedCallCount()-calls,0,false,p.ToProto().Version-before,&stable,err)
   }
  }()}
@@ -51,4 +51,20 @@ func TestUpdateVideoOwnerSourceObserver(t *testing.T){
  p:=newParticipantForTest("update-video-missing");defer p.Close(false,types.ParticipantCloseReasonClientRequestLeave,false)
  err:=p.UpdateVideoTrack(&pb.UpdateLocalVideoTrack{TrackSid:"TR_missing",Width:1280,Height:720});emit("missing",nil,0,0,false,0,nil,err)
  if e=f.Sync();e!=nil{t.Fatal(e)}
+}
+
+// Update replaces the declaration with a clone. Read the current record, not the AddTrack pointer.
+func currentPendingVideo(t *testing.T, p *ParticipantImpl, sid string) *pb.TrackInfo {
+    t.Helper()
+    p.pendingTracksLock.RLock()
+    defer p.pendingTracksLock.RUnlock()
+    for _, pending := range p.pendingTracks {
+        for _, info := range pending.trackInfos {
+            if info.Sid == sid {
+                return info
+            }
+        }
+    }
+    t.Fatalf("pending track %s disappeared", sid)
+    return nil
 }

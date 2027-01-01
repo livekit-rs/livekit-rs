@@ -40,16 +40,16 @@ func TestUpdateAudioOwnerSourceObserver(t *testing.T) {
   func(){
    p:=newParticipantForTest("update-audio-observer")
    defer p.Close(false,types.ParticipantCloseReasonClientRequestLeave,false)
-   p.AddTrack(&pb.AddTrackRequest{Cid:"pending",Type:kind,Source:pb.TrackSource_MICROPHONE,Stereo:true,DisableDtx:true})
+   p.AddTrack(&pb.AddTrackRequest{Cid:"pending",Type:kind,Source:pb.TrackSource_UNKNOWN,Stereo:true,DisableDtx:true})
    var ti *pb.TrackInfo
    p.pendingTracksLock.RLock();for _,pending:=range p.pendingTracks{for _,info:=range pending.trackInfos{ti=info}};p.pendingTracksLock.RUnlock()
    if ti==nil{t.Fatal("actual AddTrack did not create pending track")}
    listener:=p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener)
    before:=p.ToProto().Version;calls:=listener.OnTrackUpdatedCallCount()
    err:=p.UpdateAudioTrack(&pb.UpdateLocalAudioTrack{TrackSid:ti.Sid,Features:[]pb.AudioTrackFeature{99,-1,4,99}})
-   emit("pending-"+kind.String(),ti,listener.OnTrackUpdatedCallCount()-calls,0,false,p.ToProto().Version-before,err)
+   emit("pending-"+kind.String(),currentPendingAudio(t,p,ti.Sid),listener.OnTrackUpdatedCallCount()-calls,0,false,p.ToProto().Version-before,err)
    err=p.UpdateAudioTrack(&pb.UpdateLocalAudioTrack{TrackSid:ti.Sid,Features:nil})
-   emit("pending-empty-"+kind.String(),ti,listener.OnTrackUpdatedCallCount()-calls,0,false,p.ToProto().Version-before,err)
+   emit("pending-empty-"+kind.String(),currentPendingAudio(t,p,ti.Sid),listener.OnTrackUpdatedCallCount()-calls,0,false,p.ToProto().Version-before,err)
   }()
  }
  for _,kind:=range []pb.TrackType{pb.TrackType_AUDIO,pb.TrackType_VIDEO}{
@@ -75,4 +75,20 @@ func TestUpdateAudioOwnerSourceObserver(t *testing.T) {
   err:=p.UpdateAudioTrack(&pb.UpdateLocalAudioTrack{TrackSid:"TR_missing",Features:[]pb.AudioTrackFeature{99,99}})
   emit("missing",nil,0,0,false,0,err)
  }()
+}
+
+// Update replaces the declaration with a clone. Read the current record, not the AddTrack pointer.
+func currentPendingAudio(t *testing.T, p *ParticipantImpl, sid string) *pb.TrackInfo {
+    t.Helper()
+    p.pendingTracksLock.RLock()
+    defer p.pendingTracksLock.RUnlock()
+    for _, pending := range p.pendingTracks {
+        for _, info := range pending.trackInfos {
+            if info.Sid == sid {
+                return info
+            }
+        }
+    }
+    t.Fatalf("pending track %s disappeared", sid)
+    return nil
 }

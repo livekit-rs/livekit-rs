@@ -29,8 +29,12 @@ for g,r in zip(go,rust):
   assert g['error']=='could not find track';assert r['missing_not_found'] and r['missing_message_empty'];assert r['fields_changed'] is None
   assert g['callbacks']==0 and g['telemetry']==0 and not g['track_pointer_replaced']
  elif g['id'].startswith('pending-'):
-  assert g['error']=='' and r['fields_changed'] is None;assert g['callbacks']==0 and g['telemetry']==0 and not g['track_pointer_replaced']
-  assert not r['missing_not_found'] and not r['missing_message_empty']
+  rejected=g['id'].startswith('pending-AUDIO-')
+  assert g['error']==('could not find track' if rejected else '')
+  assert r['missing_not_found']==r['missing_message_empty']==rejected
+  assert (g['kind'],g['width'],g['height'])==((0,640,360) if rejected else (1,1280,720))
+  assert g['track_version_unchanged'] and g['participant_version_delta']==0
+  assert r['fields_changed'] is None and g['callbacks']==0 and g['telemetry']==0 and not g['track_pointer_replaced']
  else:
   assert g['error']=='';assert g['track_pointer_replaced']==r['fields_changed'];assert g['telemetry']==int(r['fields_changed'])
   assert not r['missing_not_found'] and not r['missing_message_empty']

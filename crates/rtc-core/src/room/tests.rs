@@ -8381,6 +8381,44 @@ fn update_audio_owner_bind(
     );
 }
 
+// A pending track of the other kind is absent for this update method.
+// Require exactly one owner response and no media or broadcast effects.
+fn check_pending_update(
+    effects: &[Effect],
+    owner: &ParticipantSid,
+    kind: TrackKind,
+    update: TrackKind,
+    first_video: Option<&TrackSid>,
+) -> bool {
+    if kind == update {
+        if update == TrackKind::Audio {
+            assert!(only_opus_options(effects));
+        } else if let Some(sid) = first_video {
+            assert!(matches!(
+                effects,
+                [Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
+                    if &track.sid == sid && track.cid == "video-owner-update"
+                        && track.dimensions == (1280, 720)
+            ));
+        } else {
+            assert!(effects.is_empty());
+        }
+        return false;
+    }
+    let token = if update == TrackKind::Audio { 91 } else { 92 };
+    assert_eq!(effects.len(), 1);
+    assert!(matches!(
+        signals_to(effects, owner).as_slice(),
+        [SignalEvent::RequestResponse {
+            token: actual,
+            request_id: 0,
+            outcome: RequestOutcome::NotFound,
+            message,
+        }] if *actual == token && message.is_empty()
+    ));
+    true
+}
+
 fn only_opus_options(effects: &[Effect]) -> bool {
     matches!(effects, [] | [Effect::Media(MediaCommand::UpdateOpusOptions { .. })])
 }
@@ -8665,7 +8703,7 @@ fn old_public_update_audio_actual_go11_owner_output() {
             update_audio_owner_request(&mut room, &owner, &sid, &[99, -1, 4, 99], now);
             let mut effects = room.take_effects();
             if empty {
-                assert!(only_opus_options(&effects), "first pending operation is silent");
+                check_pending_update(&effects, &owner.sid, kind, TrackKind::Audio, None);
                 update_audio_owner_request(&mut room, &owner, &sid, &[], now);
                 effects = room.take_effects();
             }
@@ -8674,10 +8712,7 @@ fn old_public_update_audio_actual_go11_owner_output() {
                 .iter()
                 .filter(|s| matches!(s, SignalEvent::ParticipantUpdate(_)))
                 .count();
-            assert!(
-                only_opus_options(&effects),
-                "pending operation has no published callbacks"
-            );
+            let rejected = check_pending_update(&effects, &owner.sid, kind, TrackKind::Audio, None);
             let delta = after.version.checked_sub(before.version).unwrap();
             update_audio_owner_bind(&mut room, now, &owner, transport, kind);
             room.take_effects();
@@ -8690,8 +8725,8 @@ fn old_public_update_audio_actual_go11_owner_output() {
                 delta,
                 None,
                 None,
-                false,
-                false,
+                rejected,
+                rejected,
             );
         }
     }
@@ -8915,7 +8950,8 @@ fn old_public_update_audio_actual_compact9_owner_output() {
                     callbacks: usize,
                     delta: u32,
                     changed: Option<bool>,
-                    stable: Option<bool>| {
+                    stable: Option<bool>,
+                    rejected: bool| {
         let features: Vec<i32> = track.audio_features.iter().map(|f| f.as_i32()).collect();
         let kind = track.kind.as_i32();
         let stereo = track.stereo;
@@ -8926,7 +8962,7 @@ fn old_public_update_audio_actual_compact9_owner_output() {
         let stable = stable
             .map(|b| b.to_string())
             .unwrap_or_else(|| "null".into());
-        writeln!(file, "{{\"id\":\"{id}\",\"kind\":{kind},\"features\":{features:?},\"stereo\":{stereo},\"disable_dtx\":{dtx},\"callbacks\":{callbacks},\"participant_version_delta\":{delta},\"fields_changed\":{changed},\"track_version_unchanged\":{stable},\"missing_not_found\":false,\"missing_message_empty\":false}}").unwrap();
+        writeln!(file, "{{\"id\":\"{id}\",\"kind\":{kind},\"features\":{features:?},\"stereo\":{stereo},\"disable_dtx\":{dtx},\"callbacks\":{callbacks},\"participant_version_delta\":{delta},\"fields_changed\":{changed},\"track_version_unchanged\":{stable},\"missing_not_found\":{rejected},\"missing_message_empty\":{rejected}}}").unwrap();
     };
     let vectors = [vec![99, -1, 4, 99], vec![99, -1, 4], vec![]];
     let labels = ["duplicate-no-zero", "unique-no-zero", "empty-clear"];
@@ -8937,11 +8973,12 @@ fn old_public_update_audio_actual_compact9_owner_output() {
             let transport = transport_of(&room.take_effects(), &owner.sid, PcRole::Single);
             let sid = update_audio_owner_track(&mut room, now, &owner, transport, kind, false);
             update_audio_owner_request(&mut room, &owner, &sid, &[1], now);
-            assert!(only_opus_options(&room.take_effects()));
+            check_pending_update(&room.take_effects(), &owner.sid, kind, TrackKind::Audio, None);
             let before = room.get_participant(&"alice".into()).unwrap();
+            let mut rejected = false;
             for raw in vectors.iter().take(index + 1) {
                 update_audio_owner_request(&mut room, &owner, &sid, raw, now);
-                assert!(only_opus_options(&room.take_effects()));
+                rejected = check_pending_update(&room.take_effects(), &owner.sid, kind, TrackKind::Audio, None);
             }
             let after = room.get_participant(&"alice".into()).unwrap();
             update_audio_owner_bind(&mut room, now, &owner, transport, kind);
@@ -8955,6 +8992,7 @@ fn old_public_update_audio_actual_compact9_owner_output() {
                 after.version.checked_sub(before.version).unwrap(),
                 None,
                 None,
+                rejected,
             );
         }
     }
@@ -8983,6 +9021,7 @@ fn old_public_update_audio_actual_compact9_owner_output() {
             after.version.checked_sub(before.version).unwrap(),
             Some(changed),
             Some(track.version == old.version),
+            false,
         );
     }
     file.sync_all().unwrap();
@@ -9256,7 +9295,7 @@ fn old_public_update_video_actual_owner10_output() {
             let sid = ack.sid.clone();
             for _ in 0..index {
                 video_owner_request(&mut room, &owner, &sid, 1280, 720, now);
-                room.take_effects();
+                check_pending_update(&room.take_effects(), &owner.sid, kind, TrackKind::Video, Some(&sid));
             }
             // Read the real pending object in this child test module. This is
             // observation only: no injected state/event, getter or timer.
@@ -9274,7 +9313,13 @@ fn old_public_update_video_actual_owner10_output() {
             video_owner_request(&mut room, &owner, &sid, 1280, 720, now);
             let effects = room.take_effects();
             let after = room.get_participant(&"alice".into()).unwrap();
-            assert!(effects.is_empty());
+            let rejected = check_pending_update(
+                &effects,
+                &owner.sid,
+                kind,
+                TrackKind::Video,
+                (index == 0).then_some(&sid),
+            );
             let pending_after = room
                 .participants
                 .get(&owner.sid)
@@ -9296,8 +9341,8 @@ fn old_public_update_video_actual_owner10_output() {
                 after.version.checked_sub(before.version).unwrap(),
                 None,
                 Some(pending_before == pending_after),
-                false,
-                false,
+                rejected,
+                rejected,
             );
         }
     }

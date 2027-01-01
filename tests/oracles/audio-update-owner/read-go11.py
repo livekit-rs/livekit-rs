@@ -52,12 +52,15 @@ for g,r in zip(gos,rusts):
   assert r['missing_not_found']and r['missing_message_empty'], 'actual Rust missing wire-model diagnosis differs'
  else:
   assert type(g['kind'])is int and type(r['kind'])is int
-  assert g['error']=='' and g['kind']==r['kind']==kind
+  rejected=pending and kind==1
+  assert g['error']==('could not find track' if rejected else '') and g['kind']==r['kind']==kind
   for k in ['stereo','disable_dtx']:assert type(g[k])is bool and type(r[k])is bool and g[k]==r[k],(g['id'],k)
-  assert not r['missing_not_found']and not r['missing_message_empty']
-  if a.profile=='go11'and g['id']in ['pending-AUDIO','pending-VIDEO']:
+  assert r['missing_not_found']==r['missing_message_empty']==rejected
+  if rejected:
+   assert g['features']==[0,1] and g['stereo'] and g['disable_dtx'], 'wrong-kind update changed declaration'
+  if a.profile=='go11' and g['id']=='pending-AUDIO':
    assert 0 not in g['features'] and g['stereo']is True and g['disable_dtx']is False,'actual original Go11 compact-tail premise must remain'
-  if a.profile=='compact9':
+  if a.profile=='compact9' and not rejected:
    duplicate=g['id'].endswith('duplicate-no-zero');empty=g['id'].endswith('empty-clear')
    assert 0 not in g['features'] and 1 not in g['features'],'no explicit legacy flags in these inputs'
    assert g['stereo']==duplicate and g['disable_dtx']is False,'original compact side effect only from duplicate tail zero'
