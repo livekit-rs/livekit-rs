@@ -2356,11 +2356,363 @@ fn single_pc_video_answer_preserves_publish_bitrate_hint_and_idle_send_sections(
 }
 
 #[test]
+fn a_one_shot_whip_answer_carries_only_the_attributes_pion_writes() {
+    let now = Instant::now();
+    let mut engine = engine(now);
+    let tid = transport(&mut engine, PcRole::Publisher, now);
+    engine.transports.get_mut(&tid).unwrap().spec.one_shot = true;
+    let mut client = client(now);
+    let events = offer(&mut engine, &mut client, tid, now, |change| {
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    });
+    let answer = events
+        .iter()
+        .find_map(|e| match e {
+            MediaEvent::LocalDescription {
+                kind: SdpType::Answer,
+                sdp,
+                ..
+            } => Some(sdp.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        !answer.contains("a=ice-options"),
+        "pion writes `ice-options` only for `ICETricklingSupported` or an enabled renomination \
+         setting, and LiveKit passes nil options to every CreateAnswer: {answer}"
+    );
+    let sections = crate::sdp_munge::split_sections(&answer).1;
+    assert_eq!(
+        sections.len(),
+        1,
+        "the WHIP offer has one section: {answer}"
+    );
+    assert_eq!(
+        crate::sdp_munge::section_direction(&sections[0]),
+        Some("recvonly")
+    );
+    assert!(
+        !sections[0].contains("a=msid"),
+        "a receiving section names no track: pion writes `a=msid` inside the send-parameter loop \
+         after skipping a nil sender or an unbound track (`sdp.go:455-514`): {}",
+        sections[0]
+    );
+    assert!(
+        sections[0].contains("a=rtcp-mux\r\na=rtcp-rsize\r\n"),
+        "`addTransceiverSDP` writes the two attributes back to back (`sdp.go:560-561`): {}",
+        sections[0]
+    );
+}
+
+#[test]
+fn a_one_shot_whip_answer_writes_the_session_lines_pion_writes() {
+    let now = Instant::now();
+    let drive = |peer: &mut Rtc, edit: &dyn Fn(String) -> String| -> (String, String) {
+        let mut engine = engine(now);
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        engine.transports.get_mut(&tid).unwrap().spec.one_shot = true;
+        let mut change = peer.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+        let raw = offer.to_sdp_string();
+        engine.on_remote_description(tid, SdpType::Offer, edit(raw.clone()), 1, now);
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        let answer = events
+            .iter()
+            .find_map(|e| match e {
+                MediaEvent::LocalDescription {
+                    kind: SdpType::Answer,
+                    sdp,
+                    ..
+                } => Some(sdp.clone()),
+                _ => None,
+            })
+            .expect("a one-shot publisher answers its offer");
+        peer.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
+            .expect("the aligned answer is still negotiable");
+        (raw, answer)
+    };
+    let head_of = |sdp: &str| crate::sdp_munge::split_sections(sdp).0.to_string();
+
+    // The offer str0m itself writes, which names the mixed flag at session level.
+    let mut peer = client(now);
+    let (raw, answer) = drive(&mut peer, &|s| s);
+    assert!(
+        head_of(&raw).contains("a=extmap-allow-mixed"),
+        "the fixture only grades the echo rule while str0m offers the flag at session level: {raw}"
+    );
+    let aligned = head_of(&answer);
+    assert!(
+        aligned.contains("a=extmap-allow-mixed"),
+        "a session-level flag in the offer is re-emitted (`peerconnection.go:3297` -> \
+         `sdp.go:809-811`): {aligned}"
+    );
+    assert_eq!(
+        aligned.matches("a=msid-semantic").count(),
+        1,
+        "pion appends its own `WMS *` once (`peerconnection.go:3280`): {aligned}"
+    );
+    assert!(
+        aligned.contains("a=msid-semantic:WMS *\r\n"),
+        "the answer names the semantic pion writes, not the offerer's stream: {aligned}"
+    );
+    let origin = aligned
+        .lines()
+        .find(|l| l.starts_with("o="))
+        .expect("an answer has an origin line");
+    assert!(
+        origin.starts_with("o=- "),
+        "`NewJSEPSessionDescription` fixes the username to a dash (`jsep.go:69-90`): {origin}"
+    );
+
+    // The same offer with the flag moved inside the m-line: `isExtMapAllowMixedSet`
+    // (`sdp.go:1223-1231`) walks the session attributes only, so the answer loses it.
+    let mut peer = client(now);
+    let (_, answer) = drive(&mut peer, &|raw| {
+        let (head, secs) = crate::sdp_munge::split_sections(&raw);
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let session: String = head
+            .split_inclusive('\n')
+            .filter(|l| !l.starts_with("a=extmap-allow-mixed"))
+            .collect();
+        assert!(
+            session.len() < head.len(),
+            "the offer has a session-level flag to move: {head}"
+        );
+        format!(
+            "{}{}a=extmap-allow-mixed{}{}",
+            session,
+            secs[0],
+            nl,
+            secs[1..].concat()
+        )
+    });
+    assert!(
+        !head_of(&answer).contains("a=extmap-allow-mixed"),
+        "a media-level flag in the offer never reaches the answer, and str0m's unconditional \
+         session line has no Go counterpart: {}",
+        head_of(&answer)
+    );
+}
+
+#[test]
+fn a_whip_answer_names_the_fingerprint_once_at_session_level_and_closes_its_candidates() {
+    let now = Instant::now();
+    let drive = |one_shot: bool| -> String {
+        let mut peer = client(now);
+        let mut engine = engine(now);
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        engine.transports.get_mut(&tid).unwrap().spec.one_shot = one_shot;
+        let mut change = peer.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+        engine.on_remote_description(tid, SdpType::Offer, offer.to_sdp_string(), 1, now);
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        let answer = events
+            .iter()
+            .find_map(|e| match e {
+                MediaEvent::LocalDescription {
+                    kind: SdpType::Answer,
+                    sdp,
+                    ..
+                } => Some(sdp.clone()),
+                _ => None,
+            })
+            .expect("a publisher answers its offer");
+        peer.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
+            .expect("an answer with only a session fingerprint is still negotiable");
+        answer
+    };
+
+    // `GetAnswer` waits for gathering on the one-shot route, the WS site answers mid-gathering.
+    for (one_shot, closes) in [(true, true), (false, false)] {
+        let answer = drive(one_shot);
+        let (head, sections) = crate::sdp_munge::split_sections(&answer);
+        assert!(
+            !sections.is_empty(),
+            "the offer has a media section to answer: {answer}"
+        );
+        assert_eq!(
+            head.matches("a=fingerprint").count(),
+            1,
+            "one_shot={one_shot}: pion writes the fingerprint in the session part, so an answer \
+             that lost it during the hoist names none and an unaligned one names none here either"
+        );
+        assert!(
+            head.contains("a=fingerprint:sha-256 "),
+            "the hoisted line keeps its hash function: {head}"
+        );
+        assert!(
+            sections.iter().all(|s| !s.contains("a=fingerprint")),
+            "`addTransceiverSDP` only writes a section fingerprint in media-level mode \
+             (`sdp.go:654-656`), which LiveKit never enables: {answer}"
+        );
+        let ends_closed = |s: &str| {
+            s.trim_end_matches(['\r', '\n'])
+                .ends_with("a=end-of-candidates")
+        };
+        assert_eq!(
+            ends_closed(sections[0]),
+            closes,
+            "one_shot={one_shot}: `addCandidatesToMediaDescriptions` closes the list once \
+             gathering is complete (`sdp.go:347-356`)"
+        );
+        assert!(
+            sections
+                .iter()
+                .skip(1)
+                .all(|s| !s.contains("a=end-of-candidates")),
+            "`populateLocalCandidates` only ever touches `MediaDescriptions[0]` \
+             (`sdp.go:428-433`): {answer}"
+        );
+    }
+}
+
+#[test]
+fn an_unbundled_publisher_offer_is_answered_on_one_transport_at_port_zero() {
+    let now = Instant::now();
+    let drive = |strip_group: bool, one_shot: bool| -> (String, Option<String>) {
+        let mut peer = client(now);
+        let mut engine = engine(now);
+        engine.cfg.enabled_codecs.push(CodecSpec {
+            mime: "video/vp8".into(),
+            fmtp_line: String::new(),
+        });
+        let tid = transport(&mut engine, PcRole::Publisher, now);
+        engine.transports.get_mut(&tid).unwrap().spec.one_shot = one_shot;
+        let mut change = peer.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = change.apply().expect("a two-section client offer");
+        let text = offer.to_sdp_string();
+        assert!(
+            text.contains("a=group:BUNDLE "),
+            "str0m bundles what it builds, so the unbundled shape has to be made: {text}"
+        );
+        let sent = if strip_group {
+            text.lines()
+                .filter(|l| !l.starts_with("a=group"))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+                + "\r\n"
+        } else {
+            text
+        };
+        engine.on_remote_description(tid, SdpType::Offer, sent, 1, now);
+        let mut events = vec![];
+        engine.drain_events(&mut events);
+        let answer = events.iter().find_map(|e| match e {
+            MediaEvent::LocalDescription {
+                kind: SdpType::Answer,
+                sdp,
+                ..
+            } => Some(sdp.clone()),
+            _ => None,
+        });
+        let rejected = events.iter().find_map(|e| match e {
+            MediaEvent::RemoteDescriptionRejected { message, .. } => Some(message.clone()),
+            _ => None,
+        });
+        (answer.unwrap_or_default(), rejected)
+    };
+    let port = |section: &str| {
+        section
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map(str::to_owned)
+    };
+
+    // The bundled control shows the port rule is driven by the offer, not by the section count.
+    let (bundled, rejected) = drive(false, true);
+    assert_eq!(
+        rejected, None,
+        "a bundled two-section offer answers: {bundled}"
+    );
+    let (head, sections) = crate::sdp_munge::split_sections(&bundled);
+    assert_eq!(
+        sections.len(),
+        2,
+        "the control answers both sections: {bundled}"
+    );
+    assert!(
+        head.lines().any(|l| l.starts_with("a=group:BUNDLE ")),
+        "a bundled answer names its group: {head}"
+    );
+    assert!(
+        sections.iter().all(|s| port(s).as_deref() == Some("9")),
+        "and keeps the ports: {bundled}"
+    );
+
+    let (answer, rejected) = drive(true, true);
+    assert_eq!(
+        rejected, None,
+        "pion answers an offer whose session part has no `a=group` with 201, so the engine must not \
+         reject it (`peerconnection.go:3457-3461`)"
+    );
+    let (head, sections) = crate::sdp_munge::split_sections(&answer);
+    assert!(
+        !head.lines().any(|l| l.starts_with("a=group")),
+        "`bundleCount` is 0, so `populateSDP` writes no group line (`sdp.go:818-820`): {head}"
+    );
+    assert_eq!(sections.len(), 2, "both sections are answered: {answer}");
+    for section in &sections {
+        assert_eq!(
+            port(section).as_deref(),
+            Some("0"),
+            "`bundleMatch` misses the section, so its port is zeroed (`sdp.go:781-786`)"
+        );
+    }
+    let ufrag = |s: &str| {
+        s.lines()
+            .find(|l| l.starts_with("a=ice-ufrag:"))
+            .map(|l| l.to_owned())
+    };
+    assert_eq!(
+        ufrag(sections[0]),
+        ufrag(sections[1]),
+        "the sections still share one ICE transport, like Go's answer: {answer}"
+    );
+    assert_eq!(
+        head.matches("a=fingerprint").count(),
+        1,
+        "the answer pass still runs on this shape: {head}"
+    );
+
+    // The same seam serves the WebSocket-shaped transport, which answers mid-gathering
+    // (`transport.go:3012`): the group/port rule belongs to `populateSDP`, not to the one-shot wait,
+    // so the shape is unchanged when `one_shot` is false.
+    let (ws, rejected) = drive(true, false);
+    assert_eq!(
+        rejected, None,
+        "the WS-shaped transport answers an unbundled offer too: {ws}"
+    );
+    let (ws_head, ws_sections) = crate::sdp_munge::split_sections(&ws);
+    assert_eq!(ws_sections.len(), 2, "both sections are answered: {ws}");
+    assert!(
+        !ws_head.lines().any(|l| l.starts_with("a=group")),
+        "and the group line stays absent: {ws_head}"
+    );
+    assert!(
+        ws_sections.iter().all(|s| port(s).as_deref() == Some("0")),
+        "with every port zeroed: {ws}"
+    );
+}
+
+#[test]
 fn actual_av1_answer_retains_hint_on_retired_mid_without_leaking_to_new_mid() {
     use crate::sdp_munge::{map_sections, section_direction, section_mid, split_sections};
 
     let mut missing_inactive_hints = Vec::new();
-    for role in [PcRole::Single, PcRole::Publisher] {
+    for (role, hint_subscriber) in [
+        (PcRole::Single, false),
+        (PcRole::Single, true),
+        (PcRole::Publisher, false),
+    ] {
         let now = Instant::now();
         let mut engine = engine(now);
         engine.cfg.enabled_codecs.push(CodecSpec {
@@ -2386,7 +2738,7 @@ fn actual_av1_answer_retains_hint_on_retired_mid_without_leaking_to_new_mid() {
                 // on its receive-only placeholder and on its actual publisher.
                 if initial
                     && (mid == Some(original.to_string().as_str())
-                        || subscriber.is_some_and(|id| mid == Some(id.to_string().as_str())))
+                        || (hint_subscriber && subscriber.is_some_and(|id| mid == Some(id.to_string().as_str()))))
                 {
                     fmtp.push(';');
                     fmtp.push_str(&hint);
@@ -2467,10 +2819,13 @@ fn actual_av1_answer_retains_hint_on_retired_mid_without_leaking_to_new_mid() {
             "{role:?} initial published MID must carry the exact supplied hint",
         );
         if let Some(subscriber) = subscriber {
-            assert_unhinted(
-                "initial_subscriber",
-                fmtp("initial_subscriber", &initial, subscriber, "sendonly"),
-            );
+            let actual = fmtp("initial_subscriber", &initial, subscriber, "sendonly");
+            if hint_subscriber {
+                // Pion echoes the fmtp offered on this MID, independently of the publisher.
+                assert_eq!(actual, Some(format!("level-idx=5;profile=0;tier=0;{hint}")));
+            } else {
+                assert_unhinted("initial_subscriber", actual);
+            }
         }
         peer.sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&initial).unwrap())

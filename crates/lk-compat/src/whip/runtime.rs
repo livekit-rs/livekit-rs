@@ -939,6 +939,29 @@ mod restart_tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_fully_rejected_answer_fails_like_go_s_credential_lookup() {
+        use axum::http::{StatusCode, header};
+
+        let sid = ParticipantSid::from("PA_whip");
+        for (attributes, message) in [
+            ("", "SetRemoteDescription called with no ice-ufrag"),
+            ("a=ice-ufrag:only\r\n", "SetRemoteDescription called with no ice-pwd"),
+        ] {
+            let mut ice = IceDescriptions::new(&sdp("remote0"));
+            let mut rejected = answer(0);
+            if let SignalEvent::Answer { sdp, .. } = &mut rejected {
+                *sdp = format!("v=0\r\n{attributes}m=video 0 UDP/TLS/RTP/SAVPF 0\r\n");
+            }
+            let cause = ice.observe(&sid, rejected, Some(0)).unwrap().unwrap_err();
+            let response = crate::whip::runtime_error(cause, "application/sdp", true, false);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/sdp");
+            let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body.as_ref(), format!("{{\"error\":\"{message}\"}}\n").as_bytes());
+        }
+    }
+
     #[test]
     fn missing_local_credentials_and_rejected_remote_sdp_have_distinct_rpc_codes() {
         use crate::whip::cluster::rpc_error;

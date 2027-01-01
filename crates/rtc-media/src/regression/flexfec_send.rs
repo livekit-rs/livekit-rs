@@ -39,14 +39,27 @@ use str0m::{Candidate, Event, Input, Output};
 /// `livekit.FECProtection`: FIXED + HIGH is 35 % (`pkg/sfu/downtrack_fec.go:171-190`), so the
 /// repairs of one frame cover a single loss anywhere inside it.
 const PROTECTION: FecProtection = FecProtection { mode: 2, level: 3 };
-/// The forwarding pass hands each completed source frame to the subscriber as one RTP packet
-/// (`forward.rs:on_media_data` -> `Writer::write`), so one downlink FlexFEC group is one frame and
-/// the loss under test is one frame's packet. Six frames gives the plan a group before and after the
-/// hole, which is what makes the write order an assertion rather than a tautology.
+/// The forwarding pass hands each completed source frame to the subscriber's `Writer`, and str0m
+/// re-payloads that sample at the path MTU (`media/mod.rs:do_payload` ->
+/// `Payloader::push_sample(.., aligned_mtu, ..)`), so a downlink FlexFEC group is a run of media
+/// packets ending at the RTP marker — one packet for `SMALL_FRAME`, several for `BIG_FRAME`. Six
+/// frames gives the plan a group before and after the hole, which is what makes the write order an
+/// assertion rather than a tautology.
 const FRAMES: usize = 6;
 /// Index of the downlink frame whose packet is withheld from the subscriber.
 const DROPPED: usize = 3;
 const MEDIA_TS: u32 = 3000;
+/// A frame that fits one MTU, i.e. what the subscriber sees as one media packet per group.
+const SMALL_FRAME: usize = 310;
+/// A frame that the downlink payloader has to split, which is what puts a group boundary inside a
+/// frame rather than at a frame edge.
+const BIG_FRAME: usize = 4096;
+/// The publisher itself fragments: a real client never puts a 4 KiB payload in one RTP packet.
+const PUBLISH_PART: usize = 1000;
+/// Go's Q8 factor for the HIGH preset: 35 % truncates to 35 * 255 / 100
+/// (`pkg/sfu/flexfec/protection.go:63-67`), and a group of `count` media packets gets
+/// `max(1, (count * 89 + 128) >> 8)` repairs (`encoder.go:212-214`).
+const FACTOR: u32 = 89;
 /// The sequence number the first downlink frame starts at.
 const FIRST_SEQ: u16 = 1000;
 /// The repair payload type the server offers, i.e. Go's `protoCodecs.FlexFEC03CodecParameters`.
@@ -55,10 +68,33 @@ const OFFERED_PT: u8 = crate::sdp_munge::FLEXFEC03_OFFER_PT;
 /// A VP8 key frame the way a publisher sends one: descriptor with S=1, then the 0x9d,1,0x2a
 /// signature the engine reads to recognise a resync point (`video_dimensions.rs`), then body bytes
 /// that differ per frame so a recovered packet cannot match by accident.
-fn keyframe_payload(frame: usize) -> Vec<u8> {
+fn keyframe_payload(frame: usize, len: usize) -> Vec<u8> {
     let mut payload = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0x68, 0x01];
-    payload.extend((0..300u16).map(|b| (b as u8).wrapping_add(frame as u8 * 7)));
+    payload.extend((10..len as u32).map(|b| (b + frame as u32 * 7) as u8));
     payload
+}
+
+/// The same sample the way a publisher sends it when it does not fit one packet: `S=1` on the first
+/// packet, `S=0` on every continuation (`rfc7741 §4.2`, mirrored by
+/// `str0m::packet::Vp8Packetizer::packetize`), so the receiver's depacketizer concatenates them.
+fn keyframe_packets(frame: usize, len: usize, part: usize) -> Vec<Vec<u8>> {
+    let whole = keyframe_payload(frame, len);
+    let (descriptor, sample) = whole
+        .split_first()
+        .expect("a frame carries a descriptor byte");
+    if sample.len() <= part {
+        return vec![whole];
+    }
+    sample
+        .chunks(part)
+        .enumerate()
+        .map(|(idx, chunk)| {
+            let mut packet = Vec::with_capacity(chunk.len() + 1);
+            packet.push(if idx == 0 { *descriptor } else { 0x00 });
+            packet.extend_from_slice(chunk);
+            packet
+        })
+        .collect()
 }
 
 /// Where the payload starts in a wire packet, at pion's header walk — the same split the decoder
@@ -162,16 +198,31 @@ struct Loopback {
     repair_frames: Vec<(usize, usize)>,
     /// Timestamps keyed by sequence number for every media datagram that left, withheld one included.
     media_ts: HashMap<u16, u32>,
+    /// Media datagrams per downlink frame timestamp, in the order the frames first appeared.
+    group_media: Vec<(u32, usize)>,
+    /// Repairs per downlink frame timestamp, in the same order.
+    group_repairs: Vec<(u32, usize)>,
     /// Cleartext wire of the media the subscriber authenticated, keyed by sequence number.
     media_wire: HashMap<u16, Vec<u8>>,
     /// Cleartext wire of the repairs the subscriber authenticated.
     repair_wire: HashMap<u16, Vec<u8>>,
     /// The withheld datagram, exactly as it left the server.
     withheld: Vec<u8>,
+    /// Media datagrams the subscriber never saw in a periodic-loss leg.
+    dropped: usize,
     /// SRTP authentication tag length, measured from a delivered media packet.
     tag: usize,
     /// The repair overhead the flow reported.
     overhead_percent: u32,
+    /// `(tick, delta factor, key factor, layer percent)` sampled once per tick from the live flow, so
+    /// an adaptive leg can show *when* a receiver report moved the estimate.
+    factors: Vec<(u64, u8, u8, u32)>,
+    /// Tick at which the harness injected the subscriber's changed request, `None` when it never
+    /// changed one. `factors` rows are read against this to tell a carried history from a live one.
+    flip_tick: Option<u64>,
+    /// `(tick, whether str0m had the pair declared)`, sampled once per tick, i.e. when media could
+    /// reach the encoder at all, as opposed to the repair stream merely being negotiated.
+    declared: Vec<(u64, bool)>,
     /// What the allocator was told to reserve per spatial layer.
     percents: [u32; 3],
     /// Whether str0m still has the pair declared, i.e. media reaches the encoder.
@@ -188,9 +239,67 @@ struct Loopback {
     connected: (bool, bool),
 }
 
+/// Everything one loopback run varies. The grouping legs keep the shape they had before the adaptive
+/// leg existed: `protection: Some(PROTECTION)`, one withheld packet, six frames.
+struct LoopbackOpts {
+    /// The subscriber's own request, which is the gate Go's `getActiveFECEncoder` reads.
+    protection: Option<FecProtection>,
+    frame_bytes: usize,
+    /// Which outbound media datagram the subscriber never sees; `0` disables the withhold.
+    drop_at: usize,
+    /// When set, every Nth media datagram is withheld instead of one, which is what puts a real
+    /// loss fraction on the reception reports the subscriber sends back.
+    drop_every: Option<usize>,
+    frames: usize,
+    ticks: u64,
+    min_groups: usize,
+    /// Run the whole tick budget instead of stopping at the first evidence, which an adaptive leg
+    /// needs: the estimate only moves once the peer has sent enough reception reports.
+    full_run: bool,
+    /// Wall-clock milliseconds to sleep after each published frame. The encoder's rate window and
+    /// loss history run on the process clock (`encoder.nowFn` is `time.Now` in Go), while this harness
+    /// advances its media clock a millisecond per tick, so a leg that wants `bitRateTooLowForFec` to
+    /// clear has to spend the `minRateWindow` of *real* time too.
+    frame_pace_real_ms: u64,
+    /// After how many published frames the subscriber changes its own mind, sent as the real
+    /// `UpdateTrackSettings` an SDK sends. This is the only way to ask whether protection reads a
+    /// loss history that was gathered while it was switched off.
+    flip_after: Option<usize>,
+    /// The request that replaces `protection` at `flip_after`, i.e. `None` flips protection off.
+    flip_to: Option<FecProtection>,
+    /// Keep withholding packets until this many have been dropped, then stop; `None` drops for the
+    /// whole run. A flip leg needs a loss phase that ends before the flip, otherwise the post-flip
+    /// protection could be credited to loss the subscriber is still seeing.
+    drop_until: Option<usize>,
+}
+
 /// One real DTLS/SRTP round trip over the production downlink. `protect` is the subscriber's own
-/// request, which is the gate Go's `getActiveFECEncoder` reads.
-fn loopback(protect: bool) -> Loopback {
+/// request, which is the gate Go's `getActiveFECEncoder` reads. `frame_bytes` is the published
+/// sample size, so it decides how many RTP packets the downlink makes of each frame, and `drop_at`
+/// is which outbound media datagram the subscriber never sees. `min_groups` keeps the loop running
+/// until that many frames have egressed, which is what makes a per-frame repair ratio measurable.
+fn loopback_at(protect: bool, frame_bytes: usize, drop_at: usize, min_groups: usize) -> Loopback {
+    loopback_opts(&LoopbackOpts {
+        protection: protect.then_some(PROTECTION),
+        frame_bytes,
+        drop_at,
+        drop_every: None,
+        frames: FRAMES,
+        ticks: 1500,
+        min_groups,
+        full_run: false,
+        frame_pace_real_ms: 0,
+        flip_after: None,
+        flip_to: None,
+        drop_until: None,
+    })
+}
+
+fn loopback_opts(o: &LoopbackOpts) -> Loopback {
+    let protect = o.protection.is_some();
+    let frame_bytes = o.frame_bytes;
+    let drop_at = o.drop_at;
+    let min_groups = o.min_groups;
     let start = Instant::now();
     let mut engine = engine(start);
     engine.cfg.enabled_codecs.push(CodecSpec {
@@ -339,7 +448,7 @@ fn loopback(protect: bool) -> Loopback {
             stream_id: format!("PA_test|{track}"),
             settings: TrackSettings {
                 quality: VideoQuality::High,
-                fec: protect.then_some(PROTECTION),
+                fec: o.protection,
                 ..Default::default()
             },
             adaptive_stream: false,
@@ -423,11 +532,17 @@ fn loopback(protect: bool) -> Loopback {
         repairs: Vec::new(),
         repair_frames: Vec::new(),
         media_ts: HashMap::new(),
+        group_media: Vec::new(),
+        group_repairs: Vec::new(),
         media_wire: HashMap::new(),
         repair_wire: HashMap::new(),
         withheld: Vec::new(),
+        dropped: 0,
         tag: 0,
         overhead_percent: 0,
+        factors: Vec::new(),
+        flip_tick: None,
+        declared: Vec::new(),
         percents: [0; 3],
         pair_declared: false,
         frames: 0,
@@ -438,32 +553,69 @@ fn loopback(protect: bool) -> Loopback {
     };
     let mut datagrams: HashMap<(u32, u16), Vec<u8>> = HashMap::new();
     let mut seen_media = 0usize;
+    // This fixture sends fewer than 2^16 packets. Without RTX the sender
+    // retransmits on the original SSRC and sequence number. Go's pacer
+    // excludes retransmissions from FEC (pacer/base.go), so count each
+    // original exactly once and keep the same loss decision for its retries.
+    let mut losses = std::collections::HashSet::new();
     let mut frames_sent = 0usize;
+    let mut flipped = false;
+    let mut pub_seq = 0u64;
     let mut pub_sent: Vec<u16> = Vec::new();
 
-    for tick in 0..1500u64 {
+    for tick in 0..o.ticks {
         let now = negotiated + Duration::from_millis(tick);
         publisher.handle_input(Input::Timeout(now)).unwrap();
         subscriber.handle_input(Input::Timeout(now)).unwrap();
         if publisher.is_connected()
             && subscriber.is_connected()
-            && frames_sent < FRAMES
+            && frames_sent < o.frames
             && (frames_sent == 0 || tick % 40 == 0)
         {
+            let parts = keyframe_packets(frames_sent, frame_bytes, PUBLISH_PART);
             let mut api = publisher.direct_api();
-            api.stream_tx_by_mid(pub_mid, None)
-                .expect("the negotiated publisher stream")
-                .write_rtp(
-                    RtpWrite::new(
-                        publisher_pt,
-                        (u64::from(FIRST_SEQ) + frames_sent as u64).into(),
-                        MEDIA_TS * (frames_sent as u32 + 1),
-                        now,
-                        keyframe_payload(frames_sent),
-                    )
-                    .marker(true),
-                );
+            for (idx, part) in parts.iter().enumerate() {
+                let last = idx + 1 == parts.len();
+                api.stream_tx_by_mid(pub_mid, None)
+                    .expect("the negotiated publisher stream")
+                    .write_rtp(
+                        RtpWrite::new(
+                            publisher_pt,
+                            (u64::from(FIRST_SEQ) + pub_seq).into(),
+                            MEDIA_TS * (frames_sent as u32 + 1),
+                            now,
+                            part.clone(),
+                        )
+                        .marker(last),
+                    );
+                pub_seq += 1;
+            }
             frames_sent += 1;
+            if o.frame_pace_real_ms > 0 {
+                std::thread::sleep(Duration::from_millis(o.frame_pace_real_ms));
+            }
+        }
+        // The subscriber's request is not fixed at subscribe time: an SDK raises or drops protection
+        // with `UpdateTrackSettings`, which Go applies to the live encoder without renegotiating
+        // (`pkg/sfu/downtrack_fec.go:216-244`).
+        if !flipped && o.flip_after.is_some_and(|n| n > 0 && frames_sent >= n) {
+            if let Some(limit) = o.drop_until {
+                assert_eq!(out.dropped, limit, "all loss must precede the settings change");
+            }
+            flipped = true;
+            out.flip_tick = Some(tick);
+            engine.handle_command(
+                MediaCommand::UpdateTrackSettings {
+                    subscriber: sink.clone(),
+                    track_sid: track.clone(),
+                    settings: TrackSettings {
+                        quality: VideoQuality::High,
+                        fec: o.flip_to,
+                        ..Default::default()
+                    },
+                },
+                now,
+            );
         }
         for idx in 0..2 {
             let (peer, tid, addr) = if idx == 0 {
@@ -547,20 +699,54 @@ fn loopback(protect: bool) -> Loopback {
                 out.egress.push((header.ssrc, header.payload_type));
             }
             let source = (header.ssrc, header.sequence_number);
+            if o.full_run && header.ssrc == decl.media
+                && let Some(previous) = out.media_ts.get(&header.sequence_number)
+            {
+                assert_eq!(*previous, header.timestamp);
+                if !losses.contains(&header.sequence_number) {
+                    deliver(&mut subscriber, server_addr, sub_addr, &bytes, now);
+                }
+                continue;
+            }
             let delivered = if header.ssrc == decl.repair && header.payload_type == decl.pt {
                 out.order.push(("repair", header.sequence_number));
                 out.repair_frames.push((header.consumed, bytes.len()));
+                if out
+                    .group_repairs
+                    .last()
+                    .is_some_and(|(ts, _)| *ts == header.timestamp)
+                {
+                    out.group_repairs.last_mut().unwrap().1 += 1;
+                } else {
+                    out.group_repairs.push((header.timestamp, 1));
+                }
                 out.repairs.push(header);
                 false
             } else if header.ssrc == decl.media {
                 out.order.push(("media", header.sequence_number));
                 out.stamped
                     .extend(header.extensions.iter().map(|(id, _)| *id));
+                if out
+                    .group_media
+                    .last()
+                    .is_some_and(|(ts, _)| *ts == header.timestamp)
+                {
+                    out.group_media.last_mut().unwrap().1 += 1;
+                } else {
+                    out.group_media.push((header.timestamp, 1));
+                }
                 out.media_ts
                     .insert(header.sequence_number, header.timestamp);
                 seen_media += 1;
-                if seen_media == DROPPED + 1 && out.withheld.is_empty() {
+                let once = drop_at != 0 && seen_media == drop_at && out.withheld.is_empty();
+                if once {
                     out.withheld = bytes.clone();
+                    true
+                } else if o.drop_every.is_some_and(|n| {
+                    seen_media % n == 0 && out.dropped < o.drop_until.unwrap_or(usize::MAX)
+                }) {
+                    assert!(losses.insert(header.sequence_number));
+                    out.dropped += 1;
                     true
                 } else {
                     false
@@ -574,10 +760,42 @@ fn loopback(protect: bool) -> Loopback {
             }
             deliver(&mut subscriber, server_addr, sub_addr, &bytes, now);
         }
-        let done = if protect {
-            !out.withheld.is_empty() && out.repair_wire.len() >= 2 && out.media_wire.len() > DROPPED
+        if let Some(flow) = engine
+            .transports
+            .get(&sub_tid)
+            .and_then(|t| t.fec_send.get(&decl.media))
+        {
+            let (delta, key) = flow.adaptive_factors();
+            let overhead = flow.overhead();
+            let percent = overhead.layer_percent.max(overhead.configured_percent);
+            if out
+                .factors
+                .last()
+                .is_none_or(|(_, d, k, p)| (*d, *k, *p) != (delta, key, percent))
+            {
+                out.factors.push((tick, delta, key, percent));
+            }
+        }
+        let declared_now = engine.transports[&sub_tid]
+            .rtc
+            .fec_send_pair(decl.media.into())
+            .is_some();
+        if out
+            .declared
+            .last()
+            .is_none_or(|&(_, was)| was != declared_now)
+        {
+            out.declared.push((tick, declared_now));
+        }
+        let done = if o.full_run {
+            frames_sent == o.frames && tick + 400 >= o.ticks
+        } else if protect {
+            !out.withheld.is_empty()
+                && out.repair_wire.len() >= 2
+                && out.media_wire.len() > DROPPED
+                && out.group_media.len() >= min_groups
         } else {
-            frames_sent == FRAMES && tick > 400
+            frames_sent == o.frames && tick > 400
         };
         if done {
             break;
@@ -635,6 +853,18 @@ fn loopback(protect: bool) -> Loopback {
             out.withheld.len(),
             decl,
             out.negotiated_mutable,
+        );
+        eprintln!(
+            "  groups: frame_bytes={frame_bytes} drop_at={drop_at} min_groups={min_groups} \
+             media_per_ts={:?} repairs_per_ts={:?} factors={:?} dropped={} frames_sent={} \
+             flip={:?} declared={:?}",
+            out.group_media,
+            out.group_repairs,
+            out.factors,
+            out.dropped,
+            frames_sent,
+            out.flip_tick,
+            out.declared,
         );
         eprintln!(
             "  down: negotiated={} bw_paused={} alloc_cap={} temporal={:?} max_spatial={} current={} mid={:?} pair={:?} egress_packets={} pub_in={} sub_out={}",
@@ -716,7 +946,11 @@ fn loopback(protect: bool) -> Loopback {
     if out.pair_declared {
         // The subscriber renegotiates twice while the publisher is away.
         // Its old reports must not enter the new DownTrack's loss window.
-        let spec = engine.downs.get(di).unwrap().spec.clone();
+        // Re-subscribe with the current subscriber settings. The initial spec
+        // predates any UpdateTrackSettings applied during this loopback.
+        let down = engine.downs.get(di).unwrap();
+        let mut spec = down.spec.clone();
+        spec.settings = down.settings.clone();
         let seed = engine.transports[&sub_tid].fec_send[&decl.media].state();
         let at = negotiated + Duration::from_secs(21);
         let counts = engine.transports.get_mut(&sub_tid).unwrap().rtc.direct_api()
@@ -812,6 +1046,12 @@ fn loopback(protect: bool) -> Loopback {
     assert!(!t.fec_send.contains_key(&decl.media));
     assert!(t.rtc.fec_send_pair(decl.media.into()).is_none());
     out
+}
+
+/// The single-packet-frame shape: one media datagram per group, which is what a small key frame
+/// produces on a real link too.
+fn loopback(protect: bool) -> Loopback {
+    loopback_at(protect, SMALL_FRAME, DROPPED + 1, 1)
 }
 
 /// Hand a datagram to the subscriber, which is how every packet the test does not deliberately
@@ -1043,6 +1283,446 @@ fn protected_downlink_frames_put_repair_on_the_wire_and_recover_the_loss() {
          (repairs {:?}, tag {})",
         hit.repair_frames, hit.tag
     );
+}
+
+/// A frame larger than the downlink MTU leaves the subscriber as several media packets, so Go's
+/// group boundary — the RTP marker (`pkg/sfu/flexfec/encoder.go:206`) — sits inside a frame rather
+/// than at a frame edge, and the repair count follows the group rounding instead of one repair per
+/// packet. The withheld datagram here is a mid-frame packet, which is the loss the single-packet
+/// shape cannot reach.
+#[test]
+fn a_multi_packet_downlink_frame_is_protected_as_one_group() {
+    let hit = loopback_at(true, BIG_FRAME, 2, 4);
+    assert!(
+        !hit.withheld.is_empty(),
+        "the mid-frame packet was injected out of the egress stream"
+    );
+    assert!(
+        hit.group_media.len() >= 4,
+        "several frames must egress: {:?}",
+        hit.group_media
+    );
+    let dropped = crate::flexfec_tx::RtpHeader::unmarshal(&hit.withheld).unwrap();
+    let hole = hit
+        .group_media
+        .iter()
+        .position(|(ts, _)| *ts == dropped.timestamp)
+        .expect("the withheld packet belongs to a frame that egressed");
+    assert!(
+        hit.group_media[hole].1 > 2,
+        "the loss is inside the frame, not at its end: {:?}",
+        hit.group_media
+    );
+
+    // Go closes a group at the marker and writes its repairs from inside that same pacer call, so
+    // the outbound order is an exact alternation of `count` media packets and their repairs, frame
+    // by frame (`pkg/sfu/flexfec/encoder.go:206-221`, `pkg/sfu/pacer/base.go:84-136`).
+    let mut runs: Vec<(&'static str, usize)> = Vec::new();
+    for (kind, _) in &hit.order {
+        match runs.last_mut() {
+            Some((prev, n)) if prev == kind => *n += 1,
+            _ => runs.push((*kind, 1)),
+        }
+    }
+    let media_runs: Vec<usize> = runs
+        .iter()
+        .filter(|(kind, _)| *kind == "media")
+        .map(|(_, n)| *n)
+        .collect();
+    let repair_runs: Vec<usize> = runs
+        .iter()
+        .filter(|(kind, _)| *kind == "repair")
+        .map(|(_, n)| *n)
+        .collect();
+    assert_eq!(
+        media_runs,
+        hit.group_media.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+        "each run of media packets on the wire is exactly one frame: {:?} vs {:?}",
+        hit.group_media,
+        hit.order
+    );
+    assert_eq!(
+        repair_runs.len(),
+        hit.group_repairs.len(),
+        "every repair run follows a media run: {:?}",
+        hit.order
+    );
+    let mut paired = 0usize;
+    for (idx, (ts, count)) in hit.group_media.iter().enumerate() {
+        let Some((repair_ts, repairs)) = hit.group_repairs.get(idx).copied() else {
+            continue;
+        };
+        assert_eq!(
+            repair_ts, *ts,
+            "repairs are grouped in frame order: {:?} vs {:?}",
+            hit.group_media, hit.group_repairs
+        );
+        paired += 1;
+        // The last group in the list can still be open on the wire, which is exactly the case Go
+        // leaves unflushed until the marker arrives (`encoder.go:206`).
+        assert!(
+            *count >= 3,
+            "a 4 KiB sample leaves as several MTU packets per frame: {:?}",
+            hit.group_media
+        );
+        let want = 1usize.max((count * FACTOR as usize + 128) >> 8);
+        assert_eq!(
+            repairs, want,
+            "a {count} packet group at the HIGH preset takes {want} repairs"
+        );
+    }
+    assert!(
+        paired >= 3,
+        "at least three frames must have closed their group: {:?}",
+        (hit.group_media, hit.group_repairs)
+    );
+    let counted: usize = hit.group_media[..paired].iter().map(|(_, n)| n).sum();
+    let repairs_total: usize = hit.group_repairs.iter().map(|(_, n)| n).sum();
+    assert!(
+        repairs_total * 2 < counted,
+        "the repairs amortize over the group rather than doubling the media: \
+         {repairs_total} repairs for {counted} media packets"
+    );
+    assert_eq!(
+        hit.repairs.len(),
+        repairs_total,
+        "every repair counted by group is a datagram that left"
+    );
+
+    // Recovery of the mid-frame loss from the bytes the subscriber authenticated.
+    let mut store = hit.media_wire.clone();
+    let mut decoder = FlexFecDecoder::new(hit.decl.repair, hit.decl.media, hit.mutable.clone());
+    let mut media: Vec<u16> = store.keys().copied().collect();
+    media.sort_unstable();
+    let mut recovered = Vec::new();
+    for seq in media {
+        let wire = store[&seq].clone();
+        let at = payload_at(&wire);
+        recovered.extend(decoder.decode_fec(&wire[..at], &wire[at..], &mut store));
+    }
+    let mut repair_seqs: Vec<u16> = hit.repair_wire.keys().copied().collect();
+    repair_seqs.sort_unstable();
+    for seq in repair_seqs {
+        let wire = hit.repair_wire[&seq].clone();
+        let at = payload_at(&wire);
+        recovered.extend(decoder.decode_fec(&wire[..at], &wire[at..], &mut store));
+    }
+    assert_eq!(
+        recovered.len(),
+        1,
+        "the single injected mid-frame loss is the only repair the subscriber needs: {:?}",
+        decoder.stats()
+    );
+    let want = {
+        let mut raw = hit.withheld.clone();
+        zero_extensions(&mut raw, &hit.mutable);
+        raw
+    };
+    let at = payload_at(&want);
+    let got = recovered[0].wire();
+    assert_eq!(
+        &got[..at],
+        &want[..at],
+        "the recovered mid-frame header is the withheld header byte for byte"
+    );
+    assert_eq!(recovered[0].seq, dropped.sequence_number);
+    assert_eq!(
+        got.len(),
+        hit.withheld.len() - hit.tag,
+        "the recovered packet is as long as the one that was lost (tag {})",
+        hit.tag
+    );
+}
+
+/// `FEC_MODE_ADAPTIVE` (`pkg/sfu/downtrack_fec.go:204`) protects nothing until the peer's own
+/// reception reports say there is loss: `protectionFactor` answers `(0, 0)` at zero loss
+/// (`protection.go:148-152`), `adaptiveProtectionFactors` zeroes the delta factor below `lowRttNackMs`
+/// (`protection.go:133-144`, and a loopback RTT is far below 20 ms), and the aggregator withholds a
+/// sample until it covers `minLossSamplePackets = 20` expected packets (`loss_aggregator.go:48-75`).
+/// The point graded here is the *wiring* — an authenticated RTCP block arriving on the subscriber
+/// socket reaching `FecSendFlow::on_receiver_report` through `engine.drain_fec_feedback`
+/// (`pkg/sfu/downtrack.go:2192-2205`, `downtrack_fec.go:249-262`) and moving both the repairs on the
+/// wire and the reservation the allocator is given (`getLayeredBitrateWithFEC`,
+/// `downtrack_fec.go:162-180`). The arithmetic itself is pinned by the sealed corpus in
+/// `flexfec_encode.rs`, so the tail groups are graded against the factor the estimate settled on.
+#[test]
+fn adaptive_protection_follows_real_receiver_reports() {
+    let adaptive = FecProtection { mode: 1, level: 3 };
+    let opts = |drop_every: Option<usize>| LoopbackOpts {
+        protection: Some(adaptive),
+        frame_bytes: BIG_FRAME,
+        drop_at: 0,
+        drop_every,
+        frames: 60,
+        ticks: 12_000,
+        min_groups: 0,
+        full_run: true,
+        frame_pace_real_ms: 20,
+        flip_after: None,
+        flip_to: None,
+        drop_until: None,
+    };
+    let lossy = loopback_opts(&opts(Some(4)));
+    let clean = loopback_opts(&opts(None));
+
+    assert!(
+        lossy.dropped >= 20 && clean.dropped == 0,
+        "the lossy leg lost {:?} of {:?} media datagrams, the control {:?}",
+        lossy.dropped,
+        lossy.group_media.iter().map(|(_, n)| n).sum::<usize>(),
+        clean.dropped
+    );
+    assert!(
+        lossy.group_media.len() >= 20 && clean.group_media.len() >= 20,
+        "both legs must run long enough for the aggregator: {:?} vs {:?}",
+        lossy.group_media.len(),
+        clean.group_media.len()
+    );
+
+    // Control: with no loss there is no sample, so no protection and nothing reserved. This is the
+    // half that makes the lossy leg's repairs an effect of the reports rather than of the bind.
+    assert!(
+        clean
+            .factors
+            .iter()
+            .all(|&(_, d, k, p)| (d, k, p) == (0, 0, 0)),
+        "an adaptive subscriber that loses nothing stays unprotected: {:?}",
+        clean.factors
+    );
+    assert!(
+        clean.repairs.is_empty() && clean.percents == [0; 3],
+        "no estimate means no repair datagram and no reservation: {:?}",
+        (clean.repairs.len(), clean.percents)
+    );
+
+    // The axis fired: a real report moved the estimate off its initial zero.
+    assert_eq!(
+        lossy.factors.first().copied().map(|(_, d, k, p)| (d, k, p)),
+        Some((0, 0, 0)),
+        "the flow starts unprotected, before any report can have arrived: {:?}",
+        lossy.factors
+    );
+    let moved = lossy
+        .factors
+        .iter()
+        .find(|(_, _, key, _)| *key > 0)
+        .expect("a lossy reception report must raise the key-frame factor");
+    let (_, delta, key, percent) = *moved;
+    let (last_key, last_percent) = lossy
+        .factors
+        .last()
+        .copied()
+        .map(|(_, _, k, p)| (k, p))
+        .unwrap();
+    assert!(
+        last_key >= key && last_percent >= percent,
+        "sustained loss does not lower the protection it already asked for: {:?}",
+        lossy.factors
+    );
+    assert!(
+        lossy.percents.iter().any(|p| *p > 0),
+        "the allocator is told to reserve the measured adaptive overhead: {:?}",
+        lossy.percents
+    );
+
+    // Every group that closed after the estimate settled carries Go's rounding of that factor, and no
+    // group carries repairs before it. Frames here are all key frames, so the key factor applies.
+    // `group_repairs` is keyed by timestamp and only names a group that actually egressed repairs, so
+    // the unprotected prefix is read off the media groups.
+    let repairs_at = |ts: u32| {
+        lossy
+            .group_repairs
+            .iter()
+            .find(|(r, _)| *r == ts)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    };
+    let settled = lossy
+        .group_media
+        .iter()
+        .filter(|(ts, _)| repairs_at(*ts) > 0)
+        .count();
+    assert!(
+        settled > 0,
+        "repairs have to reach the wire once the estimate moves: {:?}",
+        lossy.group_repairs
+    );
+    let head_unprotected = lossy
+        .group_media
+        .iter()
+        .take_while(|(ts, _)| repairs_at(*ts) == 0)
+        .count();
+    assert!(
+        head_unprotected > 0,
+        "the first groups egress before any report is due, so they are unprotected: {:?}",
+        lossy.group_repairs
+    );
+    assert_eq!(
+        settled + head_unprotected,
+        lossy.group_media.len(),
+        "the estimate moves once and stays moved, so protection runs from one boundary: {:?}",
+        lossy.group_repairs
+    );
+    let tail: Vec<(u32, usize)> = lossy
+        .group_media
+        .iter()
+        .rev()
+        .take(5)
+        .rev()
+        .copied()
+        .collect();
+    for (ts, count) in &tail {
+        let want = 1usize.max((count * usize::from(last_key) + 128) >> 8);
+        assert_eq!(
+            repairs_at(*ts),
+            want,
+            "a {count} packet group at the settled key factor {last_key} takes {want} repairs"
+        );
+    }
+    if delta > 0 {
+        // Not a loopback expectation: a report whose RTT sample exceeded `lowRttNackMs` would put
+        // delta protection on the wire too, so the delta factor is recorded rather than asserted.
+        eprintln!("adaptive delta factor {delta} at key {last_key}");
+    }
+    if std::env::var_os("FLEXFEC_SEND_DEBUG").is_some() {
+        eprintln!(
+            "adaptive: factors={:?} dropped={} groups={:?} repairs={:?} percents={:?} clean={:?}",
+            lossy.factors,
+            lossy.dropped,
+            lossy.group_media,
+            lossy.group_repairs,
+            lossy.percents,
+            clean.factors
+        );
+    }
+}
+
+/// Enabling protection mid-stream has to read the loss the subscriber already suffered: Go aggregates
+/// reception reports on the down track with no protection gate (`pkg/sfu/downtrack.go:2203`) and keeps
+/// the adaptive state current in every mode so that "switching to adaptive or minimum protection starts
+/// from the current loss history" (`pkg/sfu/flexfec/encoder.go:75-81`), while its `bindFEC` replaces the
+/// encoder but never the aggregator (`pkg/sfu/downtrack_fec.go:31-51`, `:71-79`). A disabled subscriber
+/// therefore has to be *watched* even though its repair pair is undeclared, which is the half of the
+/// chain a per-piece vector corpus cannot show: raw counters, then the aggregator, then the filter, then
+/// the factor, over one real DTLS session with a real `UpdateTrackSettings` between.
+#[test]
+fn a_disabled_flow_accumulates_the_loss_history_a_later_request_reads() {
+    let adaptive = FecProtection { mode: 1, level: 3 };
+    let opts = |drop_every: Option<usize>| LoopbackOpts {
+        protection: None,
+        frame_bytes: BIG_FRAME,
+        drop_at: 0,
+        drop_every,
+        frames: 150,
+        ticks: 9_000,
+        min_groups: 0,
+        full_run: true,
+        frame_pace_real_ms: 20,
+        flip_after: Some(90),
+        flip_to: Some(adaptive),
+        drop_until: Some(if drop_every.is_some() { 40 } else { 0 }),
+    };
+    let carried = loopback_opts(&opts(Some(4)));
+    let clean = loopback_opts(&opts(None));
+
+    let flip = carried
+        .flip_tick
+        .expect("the harness injected the changed request");
+    assert_eq!(
+        carried.flip_tick, clean.flip_tick,
+        "both legs flip at the same tick, so only the earlier loss differs"
+    );
+    assert!(
+        carried.dropped >= 20 && clean.dropped == 0,
+        "the loss phase has to end before the flip: {:?} dropped vs {:?}",
+        carried.dropped,
+        clean.dropped
+    );
+    assert!(
+        carried.frames > 0 && clean.frames > 0,
+        "both legs keep forwarding media while unprotected: {:?} vs {:?}",
+        carried.frames,
+        clean.frames
+    );
+
+    // The disabled half really was disabled: no pair, so no media reached any encoder, and no repair
+    // datagram left. That is what makes the counters below a *watched* stream rather than a protected
+    // one, which is the whole of Go's `encoder.go:78-81` guarantee.
+    assert!(
+        carried
+            .declared
+            .iter()
+            .all(|(tick, on)| *tick >= flip || !*on),
+        "an unrequested flow never declares its pair: {:?}",
+        carried.declared
+    );
+    assert!(
+        carried
+            .declared
+            .iter()
+            .any(|(tick, on)| *tick >= flip && *on),
+        "the request declares the pair without renegotiating: {:?}",
+        carried.declared
+    );
+    assert!(
+        carried
+            .factors
+            .iter()
+            .all(|(tick, d, k, p)| *tick >= flip || (*d, *k, *p) == (0, 0, 0))
+            && carried.factors.iter().all(|(_, d, ..)| *d == 0),
+        "no protection is asked for before the request, and a loopback RTT never earns delta protection: {:?}",
+        carried.factors
+    );
+
+    // The axis fired: after the flip, the estimate the earlier reports fed shows up as protection on
+    // the wire, while the same schedule with no earlier loss stays flat to the end.
+    let post = |leg: &Loopback| {
+        leg.factors
+            .iter()
+            .filter(|(tick, ..)| *tick >= flip)
+            .map(|(_, _, k, p)| (*k, *p))
+            .max()
+            .unwrap_or((0, 0))
+    };
+    let (key, percent) = post(&carried);
+    assert!(
+        key > 0,
+        "a request after a lossy phase inherits that loss: {:?}",
+        carried.factors
+    );
+    assert_eq!(
+        post(&clean),
+        (0, 0),
+        "the same request with no loss behind it protects nothing: {:?}",
+        clean.factors
+    );
+    assert!(
+        percent > 0 && carried.percents.iter().any(|p| *p > 0),
+        "the reservation follows the inherited estimate: {:?} / {:?}",
+        percent,
+        carried.percents
+    );
+    assert!(
+        !carried.repairs.is_empty(),
+        "repairs reach the wire for a stream that was only losing, not yet asking: {:?}",
+        carried.order.len()
+    );
+    assert!(
+        clean.repairs.is_empty(),
+        "the control leg's request protects nothing without a loss history: {:?}",
+        clean.order
+    );
+    if std::env::var_os("FLEXFEC_SEND_DEBUG").is_some() {
+        eprintln!(
+            "flip@{flip}: carried={:?} declared={:?} dropped={} repairs={} percents={:?} | clean={:?}",
+            carried.factors,
+            carried.declared,
+            carried.dropped,
+            carried.repairs.len(),
+            carried.percents,
+            clean.factors,
+        );
+    }
 }
 
 /// A subscriber that never asked for protection gets no encoder traffic at all: the same plan must
@@ -1489,7 +2169,7 @@ fn a_single_pc_subscriber_gets_repairs_from_the_answer_it_declared() {
         let now = negotiated + Duration::from_millis(tick);
         peer.handle_input(Input::Timeout(now)).unwrap();
         if peer.is_connected() && frames_sent < FRAMES && (frames_sent == 0 || tick % 40 == 0) {
-            let parts = [keyframe_payload(frames_sent)];
+            let parts = keyframe_packets(frames_sent, SMALL_FRAME, PUBLISH_PART);
             let mut api = peer.direct_api();
             for (idx, part) in parts.iter().enumerate() {
                 api.stream_tx_by_mid(pub_mid, None)

@@ -719,7 +719,22 @@ impl MediaEngine {
             })
             .unwrap_or_else(|| sdp.to_owned());
         let sdp = filtered.as_str();
-        let offer = match SdpOffer::from_sdp_string(sdp) {
+        // Normalise group membership for the parser only. The answer pass
+        // needs the original group to reproduce Pion's per-section ports.
+        let bundled = sdp_munge::bundle_group_for_parser(sdp);
+        let parser_offer = bundled.as_deref().unwrap_or(sdp);
+        // pion then negotiates a video section from the formats its media engine matches exactly,
+        // falling back to the bucket that ignores `a=fmtp` altogether (`mediaengine.go:661-703`), while
+        // str0m scores those parameters per mime and refuses the section when nothing scores
+        // (`payload_params.rs:393-475`). The client's own text is untouched: the answer re-echoes the
+        // offered `a=fmtp` verbatim (`fmtp_for`), so only the parser sees the aligned parameters.
+        // Measured scope: the one-shot route.
+        let aligned = self
+            .transports
+            .get(&tid)
+            .filter(|t| t.spec.one_shot)
+            .and_then(|t| sdp_munge::partial_bucket_for_parser(parser_offer, t.rtc.codec_config()));
+        let offer = match SdpOffer::from_sdp_string(aligned.as_deref().unwrap_or(parser_offer)) {
             Ok(o) => o,
             Err(e) => {
                 tracing::warn!(transport = %tid, error = %e, "unparseable client offer");
@@ -1201,7 +1216,14 @@ impl MediaEngine {
                     let primary = t.remote_info.get(&mid).and_then(|info| info.preferred_mime);
                     let ordered = primary.map_or_else(
                         || sec.to_string(),
-                        |mime| sdp_munge::prioritize_publisher_codec(sec, mime, Some(offered), trims_answer_codecs),
+                        |mime| {
+                            sdp_munge::prioritize_publisher_codec(
+                                sec,
+                                mime,
+                                Some(offered),
+                                trims_answer_codecs,
+                            )
+                        },
                     );
                     let hinted = sdp_munge::preserve_video_bitrate_hints(&ordered, offered);
                     // Go registers flexfec-03 in the publisher media engine only while its
@@ -1354,6 +1376,12 @@ impl MediaEngine {
                 // by `handle_answer` reading a peer's answer.
                 t.fec_send_answered.insert(mid, decl.pt);
             }
+            // pion closes the candidate list only once gathering is complete. `GetAnswer` waits for
+            // that on the one-shot route (`transport.go:1868`) and the engine defers the answer
+            // while a server-reflexive candidate is still outstanding; the WS site (`:3012`) answers
+            // mid-gathering, so it stays open like Go's.
+            text =
+                sdp_munge::align_answer_attributes(&text, sdp, t.spec.one_shot && !t.srflx_pending);
         }
 
         // A previously bound down track does not emit another Bound event when

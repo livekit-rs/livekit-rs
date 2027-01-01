@@ -6,6 +6,9 @@
 //! str0m, but LF-only input is tolerated). Sections start at a line beginning with
 //! `m=`; everything before the first one is the session part.
 
+use str0m::format::{Codec, CodecConfig, CodecSpec, FormatParams, PayloadParams};
+use str0m::media::{Frequency, Pt};
+
 /// Split into (session part, media sections). Each slice keeps its line endings, so
 /// concatenating the parts reproduces the input exactly.
 pub(crate) fn split_sections(sdp: &str) -> (&str, Vec<&str>) {
@@ -89,6 +92,939 @@ pub(crate) fn flip_actpass_for_active_answer(sdp: &str) -> String {
         }
     }
     out
+}
+
+/// Aligns an answer with the attributes pion writes, session part and sections.
+///
+/// * `a=ice-options` never appears: pion writes it only when
+///   `OfferAnswerOptions.ICETricklingSupported` is set (`peerconnection.go:993-995`) or the engine's
+///   renomination setting is on (`:996-998`), and LiveKit passes `nil` options at every answer site
+///   (`pkg/rtc/transport.go:1858`, `:2094`, `:3012`) and never enables renomination.
+/// * `a=msid` survives only where the answer sends: pion writes it inside the loop over the
+///   section's send parameters, after skipping a nil sender or a sender without a track
+///   (`sdp.go:455-514`). str0m instead echoes the offerer's identity onto a receiving section, which
+///   has no Go counterpart. An assigned send section keeps the identity `rewrite_msid` wrote.
+/// * `a=rtcp-rsize` follows `a=rtcp-mux`: `addTransceiverSDP` writes the two back to back for every
+///   audio/video section (`sdp.go:560-561`) while `addDataMediaSection` (`:388-391`) writes neither.
+/// * `a=msid-semantic` names `WMS *`, not the stream: `generateMatchedSDP` appends the attribute
+///   after building the session description (`peerconnection.go:3280`, the offer path is `:3156`), so
+///   the offerer's own value is never carried over. str0m echoes it.
+/// * `a=extmap-allow-mixed` is an echo of the *session part* of the offer:
+///   `peerconnection.go:3297` reads it through `isExtMapAllowMixedSet` (`sdp.go:1223-1231`), which
+///   only walks `desc.Attributes`, and `populateSDP` re-emits it at session level (`sdp.go:809-811`).
+///   A media-level attribute in the offer therefore does not survive, and str0m's unconditional
+///   answer line is wrong for the offers that omit it at session level. `offer` is the SDP being
+///   answered.
+/// * `o=` uses the dash username: `sdp.NewJSEPSessionDescription` fixes
+///   `Origin.Username = "-"` and the unicast address to `0.0.0.0`
+///   (`pion/sdp/v3@v3.0.20/jsep.go:69-90`), while str0m identifies itself there. The session id and
+///   version are left alone: pion takes them from `updateSDPOrigin` (`sdp.go:1199-1212`), which is a
+///   per-connection counter this text pass has no state for.
+///
+/// * `a=fingerprint` is a session attribute: `populateSDP` writes it in the session part
+///   (`sdp.go:720-724`, `:799-802`) while a section only gets one through `addTransceiverSDP`'s loop
+///   over `dtlsFingerprints` (`sdp.go:654-656`), which is empty unless the engine enabled media-level
+///   fingerprints. LiveKit never calls `SetSDPMediaLevelFingerprints`, so every pion answer carries
+///   exactly one session-level line. str0m writes one per m-line
+///   (`change/sdp.rs` `media_attributes`) from the single local DTLS certificate, so the first line is
+///   hoisted and the rest dropped. Without a session part to receive it the sections are left alone,
+///   rather than emitting an answer that names no fingerprint at all.
+/// * `a=end-of-candidates` closes the section that owns the candidates: `populateLocalCandidates`
+///   only ever touches `MediaDescriptions[0]` (`sdp.go:428-433`) and
+///   `addCandidatesToMediaDescriptions` writes the attribute once
+///   `iceGatheringState == ICEGatheringStateComplete` (`sdp.go:347-356`). The Go WHIP answer comes
+///   from `CurrentLocalDescription()` after `<-webrtc.GatheringCompletePromise(t.pc)`
+///   (`pkg/rtc/transport.go:1868`), so it always closes the list; the WS answer site (`:3012`) does
+///   not wait, so its answer is still gathering. `gathering_complete` is the caller's equivalent.
+/// * `a=group:BUNDLE` and the m-line ports follow the *offer's* group attribute:
+///   `generateMatchedSDP` reads it with `groupValue, _ := remoteDescription.parsed.Attribute(
+///   sdp.AttrKeyGroup)` (`peerconnection.go:3457-3461`) and hands the tag list to
+///   `bundleMatchFromRemote` (`sdp.go:685-695`), which treats a *missing* attribute as a non-nil empty
+///   list. Every section then fails `bundleMatch`, so `populateSDP` zeroes its port (`sdp.go:781-786`)
+///   and `bundleCount` stays 0, which suppresses the answer's own group line (`sdp.go:818-820`).
+///   str0m handles explicit subsets. For a missing group we undo the shared
+///   transport group added to the parser copy by bundle_group_for_parser.
+///   A group line that ends up naming no mid — every bundled section rejected — is dropped for the same
+///   `bundleCount == 0` reason.
+/// * A media section the engine cannot match anything in is **rejected**, not answered with an empty
+///   format list: `addTransceiverSDP` returns before writing any attribute when `getCodecs` yields
+///   nothing (`sdp.go:577-604`), so the section pion emits is `m=<kind> 0 UDP/TLS/RTP/SAVPF 0` plus
+///   `c=IN IP4 0.0.0.0` and nothing else — no mid, no setup, no ICE credentials, no direction — unless
+///   it is `MediaDescriptions[0]`, which still gets the gathered candidates (`sdp.go:428-433`). Because
+///   the credentials go with it, an answer whose *only* media sections were rejected names no
+///   `a=ice-ufrag` anywhere, and Go's WHIP route then fails its own ETag lookup
+///   (`lksdp.ExtractICECredential` → `SetRemoteDescription called with no ice-ufrag` → 503).
+/// * An `application` section always names `a=sendrecv`: `addDataMediaSection` chains
+///   `.WithPropertyAttribute(RTPTransceiverDirectionSendrecv.String())` (`sdp.go:390`, right after the
+///   mid at `:389`, in `addDataMediaSection` at `:361`), independently of the offer's direction and of
+///   whether the port was zeroed; the audio/video path takes the direction from the transceiver
+///   (`sdp.go:652`). str0m writes no
+///   direction line for its data section at all, so any one it does write is replaced in pion's slot
+///   (right after `a=mid`) rather than kept.
+///
+/// * The answered `m=` format list, `a=rtpmap` and `a=rtcp-fb` lines are narrowed to what the offerer
+///   listed and asked for, in the offerer's feedback order — `align_answer_codecs`.
+///
+/// The session part is only rewritten when it is non-empty, so a bare media-section chunk passes
+/// through untouched apart from the section rules.
+pub(crate) fn align_answer_attributes(sdp: &str, offer: &str, gathering_complete: bool) -> String {
+    let (head, sections) = split_sections(sdp);
+    let fingerprint = if head.is_empty() {
+        None
+    } else {
+        answer_fingerprint(head, &sections)
+    };
+    let (offer_head, offer_sections) = split_sections(offer);
+    // An offer with nothing to read is not an unbundled offer: without at least one m-line there is no
+    // section list whose absence could be expressed as port 0, so the caller keeps the answer as built.
+    let unbundled = !offer_sections.is_empty() && !session_names_group(offer_head);
+    let mut out = String::with_capacity(sdp.len() + 64);
+    if !head.is_empty() {
+        out.push_str(&align_session_head(
+            head,
+            offer_head,
+            fingerprint.as_deref(),
+            unbundled,
+        ));
+    }
+    for (i, raw) in sections.iter().enumerate() {
+        let raw = *raw;
+        // The codec list and feedback lines are answered against the offerer's own section, which pion
+        // matches by mid; the index is only a fallback for a section that names no mid.
+        let offer_section = offer_sections
+            .iter()
+            .copied()
+            .find(|s| matches!(section_mid(raw), Some(m) if section_mid(s) == Some(m)))
+            .or_else(|| offer_sections.get(i).copied());
+        let narrowed = match offer_section {
+            Some(o) => align_answer_codecs(raw, o),
+            None => raw.to_string(),
+        };
+        // Nothing left to answer with is a rejection, not an empty section: pion's no-codec arm hands
+        // the session a bare media description (`sdp.go:577-604`) and reports it as unbundled, so it
+        // keeps only the `m=` line, the connection info and whatever candidates
+        // `populateLocalCandidates` wrote into `MediaDescriptions[0]` (`sdp.go:428-433`).
+        let refused = matches!(section_kind(&narrowed), Some("audio") | Some("video"))
+            && mline_formats(&narrowed).is_empty();
+        let narrowed = if refused {
+            reject_mline(&narrowed)
+        } else {
+            narrowed
+        };
+        let section = narrowed.as_str();
+        let sending = matches!(
+            section_direction(section),
+            Some("sendonly") | Some("sendrecv")
+        );
+        let has = |name: &str| section.split_inclusive('\n').any(|l| strip_eol(l) == name);
+        let names_mid = section
+            .split_inclusive('\n')
+            .any(|l| strip_eol(l).starts_with("a=mid"));
+        let add_rsize = has("a=rtcp-mux")
+            && !has("a=rtcp-rsize")
+            && matches!(section_kind(section), Some("audio") | Some("video"));
+        // `addDataMediaSection` names the direction unconditionally, whatever the offer said
+        // (`sdp.go:390`), and str0m omits the line for its data section.
+        let force_sendrecv = section_kind(section) == Some("application");
+        let nl = eol(section);
+        for line in section.split_inclusive('\n') {
+            let body = strip_eol(line);
+            if body.starts_with("a=ice-options")
+                || (fingerprint.is_some() && body.starts_with("a=fingerprint"))
+                || (!sending && (body == "a=msid" || body.starts_with("a=msid:")))
+                || (force_sendrecv && is_direction_line(body))
+                || (refused && !rejected_keeps(body))
+            {
+                continue;
+            }
+            if unbundled && body.starts_with("m=") {
+                out.push_str(&zero_mline_port(line));
+                continue;
+            }
+            out.push_str(line);
+            if force_sendrecv && body.starts_with("a=mid") {
+                if !line.ends_with('\n') {
+                    out.push_str(nl);
+                }
+                out.push_str("a=sendrecv");
+                out.push_str(nl);
+            }
+            if add_rsize && body == "a=rtcp-mux" {
+                if !line.ends_with('\n') {
+                    out.push_str(nl);
+                }
+                out.push_str("a=rtcp-rsize");
+                out.push_str(nl);
+            }
+        }
+        if force_sendrecv && !names_mid {
+            if !out.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str("a=sendrecv");
+            out.push_str(nl);
+        }
+        if gathering_complete && i == 0 && !has("a=end-of-candidates") {
+            if !out.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str("a=end-of-candidates");
+            out.push_str(nl);
+        }
+    }
+    out
+}
+
+/// One of the four `a=` direction attributes (RFC 4566 `media_direction`).
+fn is_direction_line(body: &str) -> bool {
+    matches!(
+        body,
+        "a=sendonly" | "a=sendrecv" | "a=recvonly" | "a=inactive"
+    )
+}
+
+/// Rewrites a section str0m refused into the shape pion rejects with: port 0 and a single
+/// pseudo-format `0`, i.e. `sdp.MediaName{Port: 0, Formats: ["0"]}` (`sdp.go:590-596`). The protocol
+/// list is left as the engine wrote it; pion hardcodes `UDP/TLS/RTP/SAVPF` there (`:594`), which is the
+/// same value this engine writes for every SRTP media section, and no row measures a section offered
+/// under another profile.
+fn reject_mline(section: &str) -> String {
+    let mut out = String::with_capacity(section.len() + 4);
+    for line in section.split_inclusive('\n') {
+        let body = strip_eol(line);
+        let Some(proto) = body
+            .strip_prefix("m=")
+            .and_then(|rest| rest.split_once(' '))
+            .and_then(|(_, tail)| tail.split_whitespace().nth(1))
+        else {
+            out.push_str(line);
+            continue;
+        };
+        let kind = body
+            .strip_prefix("m=")
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default();
+        out.push_str("m=");
+        out.push_str(kind);
+        out.push_str(" 0 ");
+        out.push_str(proto);
+        out.push_str(" 0");
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
+/// What a rejected section keeps: the `m=` line, the connection info that pion always includes
+/// (`sdp.go:597-603`) and the candidate lines of the section that owns them (`sdp.go:428-433`).
+fn rejected_keeps(body: &str) -> bool {
+    body.starts_with("m=")
+        || body.starts_with("c=")
+        || body.starts_with("a=candidate")
+        || body == "a=end-of-candidates"
+}
+
+/// The payload types named by an `m=` line's format list.
+fn mline_formats(section: &str) -> Vec<String> {
+    let mline = section.split(['\r', '\n']).next().unwrap_or_default();
+    mline
+        .split_whitespace()
+        .skip(3)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `a=rtcp-fb` values declared for one payload type, in the order written.
+fn feedback_for(section: &str, pt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut wildcard = Vec::new();
+    for line in section.split_inclusive('\n') {
+        let body = strip_eol(line);
+        let Some(rest) = body.strip_prefix("a=rtcp-fb:") else {
+            continue;
+        };
+        let (line_pt, value) = match rest.split_once(' ') {
+            Some((p, v)) => (p, v),
+            None => (rest, ""),
+        };
+        if line_pt == pt || line_pt == "*" {
+            let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if line_pt == "*" {
+                wildcard.push(value);
+            } else {
+                out.push(value);
+            }
+        }
+    }
+    // pion/sdp buildCodecMap appends wildcard entries after explicit feedback.
+    // Only the wildcard pass deduplicates, including against explicit entries.
+    for value in wildcard {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// `a=fmtp` value declared for one payload type, verbatim, and whether any line names it at all.
+///
+/// pion keeps the offered text untouched here: `parseFmtp` stores everything after the payload type
+/// as `Codec.Fmtp` (`pion/sdp/v3@v3.0.20/util.go:148-176`), `codecsFromMediaDescription` copies that
+/// into `SdpFmtpLine` (`webrtc-pion sdp.go:1163-1172`) and `filterByMatchType` appends the *remote*
+/// codec with only its `PayloadType` replaced (`rtptransceiver.go:131-138`), so the answerer never
+/// re-serialises or re-orders the parameters.
+fn fmtp_for(section: &str, pt: &str) -> (bool, Option<String>) {
+    let mut named = false;
+    let mut value = None;
+    for line in section.split_inclusive('\n') {
+        let Some(rest) = strip_eol(line).strip_prefix("a=fmtp:") else {
+            continue;
+        };
+        let (line_pt, text) = match rest.split_once(' ') {
+            Some((p, v)) => (p, Some(v.to_string())),
+            None => (rest, None),
+        };
+        if line_pt == pt {
+            named = true;
+            if value.is_none() {
+                value = text;
+            }
+        }
+    }
+    (named, value)
+}
+
+/// pion answers with *only* payload types the offerer listed, and each answered codec carries the
+/// feedback the offerer asked for that the engine also supports, in the offerer's order:
+/// `setCodecPreferencesFromRemoteDescription` builds the transceiver's codec list from
+/// `codecsFromMediaDescription`, which walks the `m=` format list, and pairs an RTX through
+/// `findRTXPayloadType` from that same list (`rtptransceiver.go:106-183`), then `getCodecs` narrows
+/// every codec's feedback with `rtcpFeedbackIntersection` (`rtptransceiver.go:96`, `rtpcodec.go:264-276`)
+/// and `addTransceiverSDP` writes the result (`sdp.go:637`). str0m filters only the *primary* payload
+/// types by the remote list (`change/sdp.rs:1556`) and appends the negotiated `resend`/`red` types
+/// whether or not the offerer listed them (`:1560-1570`), and its remote-side flags keep
+/// `PayloadParams::new`'s video defaults (`sdp/data.rs:317-437`), which makes that intersection vacuous
+/// for everything but transport-cc (`format/payload_params.rs:641-650`).
+///
+/// The answer's `a=fmtp` text is the offerer's verbatim, and only for video: the matched codec *is* the
+/// remote one (`rtptransceiver.go:131-138` replaces only its payload type), `addTransceiverSDP` hands
+/// `codec.SDPFmtpLine` to `WithCodec` (`sdp.go:567`), and `WithCodec` emits the line only for a non-empty
+/// value (`jsep.go:227`) — so the offer wins in both directions, adding our answer lacks it and deleting
+/// a line str0m filled in from its own `FormatParams`. Two exclusions, both from Go's pipeline order:
+/// `rewriteOpusFmtp` (`participant_sdp.go:320-404`) runs *after* that echo while our `munge_opus_answer`
+/// runs before this munge, so the audio line keeps the usedtx/stereo decision; and an `inactive` section
+/// describes an existing transceiver, whose preferences pion does not re-read
+/// (`peerconnection.go:1326-1342`), so it keeps the text `restore_inactive_video_bitrate_hints` restored.
+/// That call site has no negotiation-round input, so a *live* section renegotiated against an existing
+/// transceiver is re-read here too; Go would answer its stored list. Measured scope: one-shot answers.
+///
+/// `own_feedback` is the answer's own list for a payload type, i.e. the engine table as this transport
+/// configured it, so the rewrite never hardcodes a second copy of it. An offer section that names no
+/// format list, or whose list shares nothing with the answer, leaves the section alone rather than
+/// emitting an `m=` line without formats.
+fn align_answer_codecs(section: &str, offer_section: &str) -> String {
+    if section_kind(section) != Some("audio") && section_kind(section) != Some("video") {
+        return section.to_string();
+    }
+    let offered = mline_formats(offer_section);
+    if offered.is_empty() {
+        return section.to_string();
+    }
+    let answer_formats = mline_formats(section);
+    let kept: Vec<String> = answer_formats
+        .iter()
+        .filter(|pt| offered.iter().any(|o| o == *pt))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return section.to_string();
+    }
+    let kept_fb: Vec<(String, Vec<String>)> = kept
+        .iter()
+        .map(|pt| {
+            let own = feedback_for(section, pt);
+            let wanted = feedback_for(offer_section, pt);
+            let list = wanted
+                .into_iter()
+                .filter(|v| own.iter().any(|o| o == v))
+                .collect();
+            (pt.clone(), list)
+        })
+        .collect();
+    let nl = eol(section);
+    let ends_with_eol = section.ends_with('\n');
+    let mut out = String::with_capacity(section.len());
+    let mut fb_done: Vec<&str> = Vec::new();
+    let wants: Vec<(&str, Option<String>)> = if section_kind(section) == Some("video")
+        && section_direction(section) != Some("inactive")
+    {
+        kept.iter()
+            .map(|pt| {
+                (
+                    pt.as_str(),
+                    fmtp_for(offer_section, pt).1.filter(|v| !v.is_empty()),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut fmtp_done: Vec<&str> = Vec::new();
+    for line in section.split_inclusive('\n') {
+        let body = strip_eol(line);
+        if let Some(rest) = body.strip_prefix("a=rtcp-fb:") {
+            let (pt, _) = rest.split_once(' ').unwrap_or((rest, ""));
+            let Some((_, values)) = kept_fb.iter().find(|(k, _)| k == pt) else {
+                continue;
+            };
+            if fb_done.iter().any(|d| *d == pt) {
+                continue;
+            }
+            fb_done.push(pt);
+            for value in values {
+                out.push_str("a=rtcp-fb:");
+                out.push_str(pt);
+                out.push(' ');
+                out.push_str(value);
+                out.push_str(nl);
+            }
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("a=rtpmap:") {
+            let pt = rest.split([' ', ':']).next().unwrap_or_default();
+            if !kept.iter().any(|k| k == pt) {
+                continue;
+            }
+            out.push_str(line);
+            // `WithCodec` writes rtpmap then fmtp then that codec's feedback (`jsep.go:214-232`), so an
+            // echoed line belongs right after the rtpmap, not at the end of the section.
+            if let Some((_, Some(value))) = wants.iter().find(|(k, _)| *k == pt)
+                && !fmtp_done.iter().any(|d| *d == pt)
+                && !fmtp_for(section, pt).0
+            {
+                fmtp_done.push(pt);
+                out.push_str("a=fmtp:");
+                out.push_str(pt);
+                out.push(' ');
+                out.push_str(value);
+                out.push_str(nl);
+            }
+            continue;
+        }
+        if let Some(pt) = body
+            .strip_prefix("a=fmtp:")
+            .map(|rest| rest.split([' ', ':']).next().unwrap_or_default())
+        {
+            if !kept.iter().any(|k| k == pt) || fmtp_done.iter().any(|d| *d == pt) {
+                continue;
+            }
+            fmtp_done.push(pt);
+            match wants.iter().find(|(k, _)| *k == pt) {
+                Some((_, Some(value))) => {
+                    out.push_str("a=fmtp:");
+                    out.push_str(pt);
+                    out.push(' ');
+                    out.push_str(value);
+                    out.push_str(nl);
+                }
+                Some((_, None)) => {}
+                None => out.push_str(line),
+            }
+            continue;
+        }
+        if let Some(mline) = body.strip_prefix("m=") {
+            let mut fields = mline.split_whitespace();
+            let kind = fields.next().unwrap_or_default();
+            let port = fields.next().unwrap_or_default();
+            let proto = fields.next().unwrap_or_default();
+            out.push_str("m=");
+            out.push_str(kind);
+            out.push(' ');
+            out.push_str(port);
+            out.push(' ');
+            out.push_str(proto);
+            for pt in &kept {
+                out.push(' ');
+                out.push_str(pt);
+            }
+            out.push_str(nl);
+            continue;
+        }
+        out.push_str(line);
+    }
+    if !ends_with_eol && out.ends_with(nl) {
+        out.truncate(out.len() - nl.len());
+    }
+    out
+}
+
+/// Whether the session part carries an `a=group` attribute.
+fn session_names_group(head: &str) -> bool {
+    head.split_inclusive('\n').any(|l| {
+        let body = strip_eol(l);
+        match body.split_once(':') {
+            Some((name, _)) => name == "a=group",
+            None => body == "a=group",
+        }
+    })
+}
+
+/// Rewrites an `m=` line to port 0, keeping the protocol and format lists.
+fn zero_mline_port(line: &str) -> String {
+    let body = strip_eol(line);
+    let rest = match body.strip_prefix("m=").and_then(|r| r.split_once(' ')) {
+        Some((media, tail)) => match tail.split_once(' ') {
+            Some((_port, formats)) => (media, formats),
+            None => return line.to_string(),
+        },
+        None => return line.to_string(),
+    };
+    let mut out = String::with_capacity(line.len());
+    out.push_str("m=");
+    out.push_str(rest.0);
+    out.push_str(" 0 ");
+    out.push_str(rest.1);
+    out.push_str(&line[body.len()..]);
+    out
+}
+
+/// Prepare group membership for str0m without changing the remote offer used
+/// for the answer. An explicit BUNDLE can already describe a subset of MIDs.
+pub(crate) fn bundle_group_for_parser(sdp: &str) -> Option<String> {
+    let (head, sections) = split_sections(sdp);
+    if head.is_empty() || sections.is_empty() {
+        return None;
+    }
+    // generateMatchedSDP trims the BUNDLE cutset from the first group value,
+    // then matches MID tokens even for another semantic such as LS. str0m
+    // only recognises BUNDLE. Keep the original offer for answer attributes.
+    if let Some(value) = head.lines().find_map(|line| line.strip_prefix("a=group:")) {
+        if value.split_whitespace().next()?.eq_ignore_ascii_case("BUNDLE") {
+            return None;
+        }
+        let tags = value.trim_start_matches(['B', 'U', 'N', 'D', 'L', 'E']);
+        let mids: Vec<_> = sections.iter().filter_map(|section| section_mid(section))
+            .filter(|mid| tags.split(' ').any(|tag| *mid == tag))
+            .collect();
+        if mids.is_empty() {
+            return None;
+        }
+        return Some(sdp.replacen(
+            &format!("a=group:{value}"),
+            &format!("a=group:BUNDLE {}", mids.join(" ")),
+            1,
+        ));
+    }
+    let mut names = Vec::with_capacity(sections.len());
+    for section in &sections {
+        // Inventing membership for a rejected m-line would reactivate it.
+        if section.split_whitespace().nth(1) == Some("0") {
+            return None;
+        }
+        names.push(section_mid(section)?);
+    }
+    let nl = eol(head);
+    let mut out = String::with_capacity(sdp.len() + 32 + names.len() * 3);
+    out.push_str(head);
+    if !out.ends_with('\n') {
+        out.push_str(nl);
+    }
+    out.push_str("a=group:BUNDLE ");
+    out.push_str(&names.join(" "));
+    out.push_str(nl);
+    for section in &sections {
+        out.push_str(section);
+    }
+    Some(out)
+}
+
+/// pion buckets every format of an offered section against its registered media engine and answers the
+/// section from the *exact* bucket when it has one, "otherwise fall back to partial"
+/// (`webrtc-pion mediaengine.go:661-703`) — a bucket that compares mime, clock and channels only and
+/// ignores `a=fmtp` completely (`rtpcodec.go:108-145`), holding the *remote* parameters, so the answer
+/// keeps the offerer's payload type and its own `a=fmtp` text (`mediaengine.go:694-699`). str0m scores
+/// those parameters per mime and refuses the section when nothing scores
+/// (`format/payload_params.rs:393-475`), so a section whose only formats
+/// are, say, H264 `profile-level-id=42001f` or VP9 `profile-id=2` is answered by the reference and
+/// refused here, which on the one-shot route is u21o's rejection shape and, for a single-section
+/// session, the 503 that follows it.
+///
+/// This rewrite hands the parser the parameters the *reference* treated as matchable, so str0m adopts
+/// the offerer's payload type instead of refusing the section. Only a parser copy of the offer sees it:
+/// `align_answer_codecs` re-echoes the offered `a=fmtp` verbatim (`fmtp_for`), so the answer keeps the
+/// client's own text, and `match_params` is asked with the offered text first — a format the client
+/// spelled in a way str0m already accepts is left exactly as it was offered.
+///
+/// Formats are only aligned when the reference *answers* them, so a partial format in a Chrome-shaped
+/// section, which has an exactly matchable format beside it, stays out of both answers. The repair
+/// codec is never aligned on its own: pion re-derives its bucket from the `apt` codec
+/// (`mediaengine.go:478-528`) and the answer re-echoes its `apt=` text. `fmtp.Parse` dispatches a
+/// dedicated comparison to H264, H265, VP9 and AV1 only (`internal/fmtp/fmtp.go:122-158`); every other
+/// mime reaches `genericFMTP.Match`, whose `paramsEqual` ignores a key one side omits
+/// (`fmtp.go:91-105`, `fmtp.go:173-183`), so it strands nothing str0m negotiates.
+pub(crate) fn partial_bucket_for_parser(sdp: &str, table: &CodecConfig) -> Option<String> {
+    let (head, sections) = split_sections(sdp);
+    if head.is_empty() || sections.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(sdp.len());
+    out.push_str(head);
+    let mut changed = false;
+    for section in &sections {
+        match align_partial_formats(section, table) {
+            Some(rewritten) => {
+                changed = true;
+                out.push_str(&rewritten);
+            }
+            None => out.push_str(section),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// One offered format of a section, as pion's bucketing pass sees it.
+struct OfferedFormat<'a> {
+    pt: &'a str,
+    codec: Codec,
+    clock: u32,
+    channels: u32,
+    needle: FormatParams,
+    exact: Option<usize>,
+    mime_clock: Option<usize>,
+}
+
+/// One section's parser copy, or `None` when every format it offers is either refused by the reference
+/// too or already negotiable here.
+fn align_partial_formats(section: &str, table: &CodecConfig) -> Option<String> {
+    if section_kind(section) != Some("video") {
+        return None;
+    }
+    // pion walks the `m=` format list (`rtptransceiver.go:106-183`), so a format that is described but
+    // not named is neither bucketed nor answered.
+    let formats = mline_formats(section);
+    let mut exact = false;
+    let mut rows: Vec<OfferedFormat> = Vec::new();
+    for pt in &formats {
+        let Some((_, name, clock, channels)) = section.split_inclusive('\n').find_map(|l| {
+            let m = rtpmap_body(strip_eol(l))?;
+            (m.0 == pt.as_str()).then_some(m)
+        }) else {
+            continue;
+        };
+        let codec = Codec::from(name);
+        if codec == Codec::Rtx {
+            continue;
+        }
+        let (_, text) = fmtp_for(section, pt);
+        let needle = FormatParams::parse_line(text.as_deref().unwrap_or(""));
+        let (hit, mime_clock) = fuzzy_search(codec, &needle, clock, channels, table);
+        exact |= hit.is_some();
+        rows.push(OfferedFormat {
+            pt,
+            codec,
+            clock,
+            channels,
+            needle,
+            exact: hit,
+            mime_clock,
+        });
+    }
+    let mut ops: Vec<FmtpOp> = Vec::new();
+    // Mapping two partial H264 formats to the same local codec would let
+    // str0m discard one payload type together with its RTX apt mapping.
+    let mut assigned = vec![false; table.params().len()];
+    // Pion consumes remote formats from the end of the list, reserving a
+    // local match before considering the preceding payload.
+    for row in rows.into_iter().rev() {
+        let target = match (row.exact, row.mime_clock) {
+            // In the exact bucket: the reference answers it whether or not the section has others.
+            (Some(i), _) => Some(i),
+            // Partial, and nothing in the section is exact: the reference falls back to this bucket.
+            (None, Some(_)) if !exact => partial_target(&row, table, &assigned),
+            // Partial with an exact beside it: the reference drops it, so the refusal is parity.
+            _ => None,
+        };
+        let Some(index) = target else { continue };
+        let Ok(value) = row.pt.parse::<u8>() else {
+            continue;
+        };
+        // Ask str0m's own scorer with the client's text before rewriting anything.
+        let offered = CodecSpec {
+            codec: row.codec,
+            clock_rate: Frequency::new(row.clock)
+                .unwrap_or_else(|| table.params()[index].spec().clock_rate),
+            channels: (row.channels != 0).then_some(row.channels as u8),
+            format: row.needle,
+        };
+        if table
+            .match_params(PayloadParams::new(Pt::new_with_value(value), None, offered))
+            .is_some()
+        {
+            continue;
+        }
+        assigned[index] = true;
+        let text = table.params()[index].spec().format.to_string();
+        ops.push(FmtpOp {
+            pt: row.pt.to_string(),
+            named: fmtp_for(section, row.pt).0,
+            text: (!text.is_empty()).then_some(text),
+        });
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    let rewritten = apply_fmtp_ops(section, &ops);
+    if exact || ops.len() < 2 {
+        return Some(rewritten);
+    }
+    // For equivalent partial formats the last offered PT claims the first
+    // match. str0m reads rtpmap order, so order those declarations by the
+    // reverse matching pass. Keep the PT on each fmtp, feedback and RTX apt.
+    let mut lines: Vec<_> = rewritten.split_inclusive('\n').collect();
+    let mut groups = std::collections::BTreeMap::new();
+    for op in &ops {
+        let Some((index, mapping)) = lines.iter().enumerate().find_map(|(i, line)| {
+            let (pt, mapping) = strip_eol(line).strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            (pt == op.pt).then_some((i, mapping))
+        }) else { continue };
+        let key = (mapping, fmtp_for(section, &op.pt).1);
+        groups.entry(key).or_insert_with(Vec::new).push(index);
+    }
+    for indices in groups.values().filter(|group| group.len() > 1) {
+        let declarations: Vec<_> = indices.iter().map(|&i| lines[i]).collect();
+        let mut slots = indices.clone();
+        slots.sort_unstable();
+        for (slot, line) in slots.into_iter().zip(declarations) {
+            lines[slot] = line;
+        }
+    }
+    Some(lines.concat())
+}
+
+/// One format's rewrite in the parser copy: `None` text means the entry states no parameters, so the
+/// line is dropped and both sides infer the defaults.
+struct FmtpOp {
+    pt: String,
+    named: bool,
+    text: Option<String>,
+}
+
+fn apply_fmtp_ops(section: &str, ops: &[FmtpOp]) -> String {
+    let mut out = String::with_capacity(section.len() + 32);
+    for line in section.split_inclusive('\n') {
+        let body = strip_eol(line);
+        out.push_str(line);
+        if let Some(rest) = body.strip_prefix("a=fmtp:") {
+            let pt = rest.split_once(' ').map(|(p, _)| p).unwrap_or(rest);
+            let Some(op) = ops.iter().find(|o| o.pt == pt) else {
+                continue;
+            };
+            out.truncate(out.len() - line.len());
+            if let Some(text) = &op.text {
+                out.push_str("a=fmtp:");
+                out.push_str(pt);
+                out.push(' ');
+                out.push_str(text);
+                out.push_str(&line[body.len()..]);
+            }
+            continue;
+        }
+        // A format the offer describes without an `a=fmtp` line gets one under its mapping.
+        if let Some((pt, ..)) = rtpmap_body(body)
+            && let Some(op) = ops.iter().find(|o| o.pt == pt && !o.named)
+            && let Some(text) = &op.text
+        {
+            out.push_str("a=fmtp:");
+            out.push_str(pt);
+            out.push(' ');
+            out.push_str(text);
+            out.push_str(&line[body.len()..]);
+        }
+    }
+    out
+}
+
+/// `codecParametersFuzzySearch` (`rtpcodec.go:108-145`): the first entry whose mime, clock and channels
+/// agree *and* whose `internal/fmtp` match accepts the parameters, then — independently — the first
+/// that only agrees on mime, clock and channels.
+fn fuzzy_search(
+    codec: Codec,
+    needle: &FormatParams,
+    clock: u32,
+    channels: u32,
+    table: &CodecConfig,
+) -> (Option<usize>, Option<usize>) {
+    let mut exact = None;
+    let mut mime_clock = None;
+    for (i, p) in table.params().iter().enumerate() {
+        let spec = p.spec();
+        if spec.codec != codec {
+            continue;
+        }
+        // `ClockRateEqual`/`ChannelsEqual` substitute the mime's default for an unstated value
+        // (`internal/fmtp/fmtp.go:53-89`), which is what `rtpmap_body` reports as a zero.
+        if clock != 0 && spec.clock_rate.get() != clock {
+            continue;
+        }
+        if channels != 0 && spec.channels.unwrap_or(0) as u32 != channels {
+            continue;
+        }
+        if mime_clock.is_none() {
+            mime_clock = Some(i);
+        }
+        if pion_fmtp_match(codec, needle, &spec.format) {
+            exact = Some(i);
+            break;
+        }
+    }
+    (exact, mime_clock)
+}
+
+/// The per-mime half of `codecParametersFuzzySearch`'s exact arm.
+fn pion_fmtp_match(codec: Codec, needle: &FormatParams, entry: &FormatParams) -> bool {
+    match codec {
+        // `h264.go:44-79`: both sides must *state* both keys — an unstated one is pion's `!ok`, which
+        // `parse_line` likewise leaves as `None` — and only the first two bytes of the profile level
+        // count (`h264.go:10-21`), so a level-only difference (`64001f` against `640032`) is one format
+        // for pion while str0m negotiates it by the profile byte alone (`payload_params.rs:456-474`).
+        Codec::H264 => matches!(
+            (
+                needle.packetization_mode,
+                entry.packetization_mode,
+                needle.profile_level_id,
+                entry.profile_level_id
+            ),
+            (Some(npm), Some(epm), Some(n), Some(e)) if npm == epm && n >> 8 == e >> 8
+        ),
+        // `vp9.go:14-34` and `av1.go:14-34` compare one key with an inferred default; AV1's level and
+        // tier, which str0m also requires (`payload_params.rs:406-434`), are not compared at all.
+        Codec::Vp9 => needle.profile_id.unwrap_or(0) == entry.profile_id.unwrap_or(0),
+        Codec::Av1 => needle.profile.unwrap_or(0) == entry.profile.unwrap_or(0),
+        _ => true,
+    }
+}
+
+/// The entry the reference would have used for a format whose parameters it ignored. Any entry of the
+/// bucket negotiates once its own parameters are written into the copy, so the one that changes the
+/// offer least is preferred: the same packetization mode the offer stated, else the first registration.
+fn partial_target(row: &OfferedFormat, table: &CodecConfig, assigned: &[bool]) -> Option<usize> {
+    let mut first = None;
+    for (i, p) in table.params().iter().enumerate() {
+        let spec = p.spec();
+        if assigned[i] || spec.codec != row.codec {
+            continue;
+        }
+        if row.clock != 0 && spec.clock_rate.get() != row.clock {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(i);
+        }
+        if row.codec == Codec::H264
+            && spec.format.packetization_mode == Some(row.needle.packetization_mode.unwrap_or(0))
+        {
+            return Some(i);
+        }
+    }
+    first
+}
+
+/// The answer's DTLS fingerprint line, session part first, as pion would place it.
+fn answer_fingerprint(head: &str, sections: &[&str]) -> Option<String> {
+    head.split_inclusive('\n')
+        .chain(sections.iter().flat_map(|s| s.split_inclusive('\n')))
+        .map(strip_eol)
+        .find(|l| l.starts_with("a=fingerprint"))
+        .map(str::to_owned)
+}
+
+fn align_session_head(
+    head: &str,
+    offer_head: &str,
+    fingerprint: Option<&str>,
+    unbundled: bool,
+) -> String {
+    const PION_MSID_SEMANTIC: &str = "a=msid-semantic:WMS *";
+    let allow_mixed = offer_head.split_inclusive('\n').any(|l| {
+        let l = strip_eol(l);
+        l == "a=extmap-allow-mixed" || l.starts_with("a=extmap-allow-mixed:")
+    });
+    let mut named_semantic = false;
+    let mut named_fingerprint = false;
+    let mut out = map_lines(head, |line| {
+        if line.starts_with("a=ice-options") {
+            return None;
+        }
+        if unbundled {
+            match line.split_once(':') {
+                Some((name, _)) => {
+                    if name == "a=group" {
+                        return None;
+                    }
+                }
+                None => {
+                    if line == "a=group" {
+                        return None;
+                    }
+                }
+            }
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name == "a=group"
+            && value.split_whitespace().count() < 2
+        {
+            // Every bundled section was rejected, so pion's `bundleCount` is 0 and `populateSDP`
+            // writes no group line at all (`sdp.go:818-820`), rather than one naming no mid.
+            return None;
+        }
+        if line.starts_with("a=fingerprint") {
+            return if named_fingerprint {
+                None
+            } else {
+                named_fingerprint = true;
+                Some(line.to_string())
+            };
+        }
+        if line.starts_with("a=msid-semantic") {
+            return if named_semantic {
+                None
+            } else {
+                named_semantic = true;
+                Some(PION_MSID_SEMANTIC.to_string())
+            };
+        }
+        if !allow_mixed
+            && (line == "a=extmap-allow-mixed" || line.starts_with("a=extmap-allow-mixed:"))
+        {
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix("o=") {
+            let tail = rest.split(' ').skip(1).collect::<Vec<_>>().join(" ");
+            return Some(if tail.is_empty() {
+                "o=-".to_string()
+            } else {
+                format!("o=- {tail}")
+            });
+        }
+        Some(line.to_string())
+    });
+    if !named_semantic {
+        append_head_line(&mut out, head, PION_MSID_SEMANTIC);
+    }
+    if let Some(fp) = fingerprint
+        && !named_fingerprint
+    {
+        append_head_line(&mut out, head, fp);
+    }
+    out
+}
+
+/// Appends one session-part line, matching the chunk's own end-of-line style.
+fn append_head_line(out: &mut String, head: &str, line: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol(head));
+    }
+    out.push_str(line);
+    out.push_str(eol(head));
 }
 
 /// Value of the first `a=<name>:` attribute in a section.
@@ -763,6 +1699,33 @@ a=ssrc:1234 msid:rnd1 rnd2\r\n\
 a=ssrc-group:FID 1234 5678\r\n";
 
     #[test]
+    fn actpass_is_flipped_wherever_it_appears_and_no_explicit_role_moves() {
+        let offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=setup:actpass\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=setup:actpass\r\na=mid:0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=setup:ACTPASS\r\na=mid:1\r\n";
+        let flipped = flip_actpass_for_active_answer(offer);
+        assert_eq!(
+            flipped,
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=setup:passive\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=setup:passive\r\na=mid:0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=setup:passive\r\na=mid:1\r\n"
+        );
+        // An explicit peer role is pion's mirror case, untouched in either direction.
+        for sdp in [
+            "m=audio 9 X 111\r\na=setup:active\r\n",
+            "m=audio 9 X 111\r\na=setup:passive\r\n",
+            "a=fmtp:111 setup:actpass\r\n",
+        ] {
+            assert_eq!(flip_actpass_for_active_answer(sdp), sdp);
+        }
+        // LF-only input keeps LF-only output.
+        assert_eq!(
+            flip_actpass_for_active_answer("a=setup:actpass\n"),
+            "a=setup:passive\n"
+        );
+    }
+
+    #[test]
     fn video_answer_preserves_same_mid_negotiated_numeric_bitrate_hints() {
         let offered = "m=video 9 X 96 97\r\na=mid:8\r\na=sendonly\r\na=rtpmap:96 VP8/90000\r\na=fmtp:96 x-google-start-bitrate=549;x-google-min-bitrate=30;x-google-max-bitrate=1000;unnegotiated=1\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n";
         let answer = "m=video 9 X 96 97\r\na=mid:8\r\na=recvonly\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n";
@@ -955,36 +1918,6 @@ a=ssrc-group:FID 1234 5678\r\n";
             "v=0\nm=audio 9 X 111\na=mid:0\na=rtpmap:111 opus/48000/2\na=fmtp:111 usedtx=1\n"
         );
     }
-}
-
-fn mline_formats(section: &str) -> Vec<String> {
-    let mline = section.split(['\r', '\n']).next().unwrap_or_default();
-    mline
-        .split_whitespace()
-        .skip(3)
-        .map(str::to_string)
-        .collect()
-}
-
-fn fmtp_for(section: &str, pt: &str) -> (bool, Option<String>) {
-    let mut named = false;
-    let mut value = None;
-    for line in section.split_inclusive('\n') {
-        let Some(rest) = strip_eol(line).strip_prefix("a=fmtp:") else {
-            continue;
-        };
-        let (line_pt, text) = match rest.split_once(' ') {
-            Some((p, v)) => (p, Some(v.to_string())),
-            None => (rest, None),
-        };
-        if line_pt == pt {
-            named = true;
-            if value.is_none() {
-                value = text;
-            }
-        }
-    }
-    (named, value)
 }
 
 /// `mime.NormalizeMimeTypeCodec`: `strings.EqualFold` over the closed codec table, so an unrecognized
@@ -2711,7 +3644,10 @@ mod flexfec_offer_tests {
 pub(crate) fn fec_fr_pairs(sdp: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for line in sdp.lines() {
-        let Some(value) = line.trim_end_matches(['\r', '\n']).strip_prefix("a=ssrc-group:") else {
+        let Some(value) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("a=ssrc-group:")
+        else {
             continue;
         };
         let fields: Vec<&str> = value.split_whitespace().collect();
@@ -2774,7 +3710,10 @@ pub(crate) fn fec_flows(sdp: &str, consolidated: bool) -> Vec<FecFlowDecl> {
         }
         let groups: Vec<(u32, u32)> = section
             .lines()
-            .filter_map(|l| l.trim_end_matches(['\r', '\n']).strip_prefix("a=ssrc-group:"))
+            .filter_map(|l| {
+                l.trim_end_matches(['\r', '\n'])
+                    .strip_prefix("a=ssrc-group:")
+            })
             .filter_map(|value| {
                 let fields: Vec<&str> = value.split_whitespace().collect();
                 if fields.len() != 3 || fields[0] != "FEC-FR" {
@@ -2856,7 +3795,10 @@ fn fec_mutable_ids(section: &str, consolidated: bool) -> Vec<u8> {
     let mut ids = Vec::new();
     for line in section.lines() {
         // `a=extmap:<id>[/<direction>] <uri>`; pion ignores the direction suffix.
-        let Some(rest) = line.trim_end_matches(['\r', '\n']).strip_prefix("a=extmap:") else {
+        let Some(rest) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("a=extmap:")
+        else {
             continue;
         };
         let Some((id, rest)) = rest.split_once(' ') else {
@@ -2893,10 +3835,7 @@ a=ssrc-group:fid 1 2\r\n\
 a=ssrc-group:FEC-FR 1 2\r\n";
         // The FID carrier of the same pair of SSRCs is a different semantic token, a short or a
         // long group is not the clause, and the token comparison is case-sensitive.
-        assert_eq!(
-            fec_fr_pairs(sdp),
-            vec![(1229968511, 3056252050), (2, 1)]
-        );
+        assert_eq!(fec_fr_pairs(sdp), vec![(1229968511, 3056252050), (2, 1)]);
     }
 
     #[test]
@@ -2908,7 +3847,10 @@ a=ssrc-group:FEC-FR 1 2\r\n";
         );
         assert_eq!(fec_fr_pairs("a=ssrc-group:FEC-FR x 1\r\n"), Vec::new());
         // Outside u32 range is a parse failure for `ParseUint(.., 10, 32)` too.
-        assert_eq!(fec_fr_pairs("a=ssrc-group:FEC-FR 4294967296 1\r\n"), Vec::new());
+        assert_eq!(
+            fec_fr_pairs("a=ssrc-group:FEC-FR 4294967296 1\r\n"),
+            Vec::new()
+        );
         // Whitespace-separated, so a tab or trailing spaces are not a fourth field.
         assert_eq!(fec_fr_pairs("a=ssrc-group:FEC-FR\t7\t8 \r\n"), vec![(8, 7)]);
     }
@@ -3001,5 +3943,949 @@ a=ssrc-group:FEC-FR 1 2\r\n";
              a=ssrc-group:FEC-FR 5 6\r\n",
         );
         assert_eq!(fec_flows(&odd, true)[0].mutable_ext_ids, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn an_answer_writes_ice_options_and_a_track_identity_only_where_pion_does() {
+        let answer = "v=0\r\n\
+o=str0m-0.24.1 1 2 IN IP4 0.0.0.0\r\n\
+a=ice-options:trickle\r\n\
+a=group:BUNDLE 0 1 2\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=ice-options:trickle\r\na=mid:0\r\na=recvonly\r\na=msid:x y\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtcp-mux\r\na=ice-options:trickle\r\na=sendonly\r\na=msid:s t\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\na=ice-options:renomination\r\na=sctp-port:5000\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, "", false),
+            "v=0\r\n\
+o=- 1 2 IN IP4 0.0.0.0\r\n\
+a=group:BUNDLE 0 1 2\r\n\
+a=msid-semantic:WMS *\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=mid:0\r\na=recvonly\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=sendonly\r\na=msid:s t\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\na=sendrecv\r\na=sctp-port:5000\r\n",
+            "pion answers with neither attribute at the session level, never writes `ice-options` \
+             for a nil `CreateAnswer` option set, and only names a track on a section it sends; \
+             `addTransceiverSDP` pairs `rtcp-mux` with `rtcp-rsize` (`sdp.go:560-561`) while \
+             `addDataMediaSection` (`:388-391`) writes neither but does name `a=sendrecv` (`:390`), \
+             and `NewJSEPSessionDescription` \
+             (`jsep.go:69-90`) fixes the `o=` username"
+        );
+    }
+
+    #[test]
+    fn the_answer_rule_is_inert_once_the_text_matches_pion() {
+        // Aligned input, including a sendrecv section that legitimately names its track.
+        let aligned =
+            "m=audio 9 X 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=sendrecv\r\na=msid:s t\r\n";
+        assert_eq!(align_answer_attributes(aligned, "", false), aligned);
+        // A valueless `a=msid` on a receiving section is the same attribute.
+        assert_eq!(
+            align_answer_attributes("m=audio 9 X 111\r\na=recvonly\r\na=msid\r\n", "", false),
+            "m=audio 9 X 111\r\na=recvonly\r\n"
+        );
+        // `make_inactive` retires a send section; it no longer sends, so its identity goes too.
+        assert_eq!(
+            align_answer_attributes(
+                "m=video 9 X 96\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=inactive\r\na=msid:s t\r\n",
+                "",
+                false
+            ),
+            "m=video 9 X 96\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=inactive\r\n"
+        );
+        // No `a=rtcp-mux` means nothing to pair, and a data section never gains one.
+        assert_eq!(
+            align_answer_attributes("m=audio 9 X 111\r\na=sendonly\r\n", "", false),
+            "m=audio 9 X 111\r\na=sendonly\r\n"
+        );
+        // A data section never gains the rtcp pairing, and pion's `addDataMediaSection` names the
+        // direction (`sdp.go:390`), so the aligned data shape carries it.
+        assert_eq!(
+            align_answer_attributes(
+                "m=application 9 X webrtc-datachannel\r\na=rtcp-mux\r\na=mid:0\r\na=sendrecv\r\n",
+                "",
+                false
+            ),
+            "m=application 9 X webrtc-datachannel\r\na=rtcp-mux\r\na=mid:0\r\na=sendrecv\r\n"
+        );
+        // A chunk with no media section still loses the session-level advertisement, and pion's
+        // session part always names the stream semantic.
+        assert_eq!(
+            align_answer_attributes("a=ice-options:trickle\r\n", "", false),
+            "a=msid-semantic:WMS *\r\n"
+        );
+        // LF-only input keeps LF-only output, insertion included.
+        assert_eq!(
+            align_answer_attributes(
+                "m=audio 9 X 111\na=rtcp-mux\na=recvonly\na=msid:x y\n",
+                "",
+                false
+            ),
+            "m=audio 9 X 111\na=rtcp-mux\na=rtcp-rsize\na=recvonly\n"
+        );
+        // A truncated final line still ends.
+        assert_eq!(
+            align_answer_attributes("m=audio 9 X 111\r\na=rtcp-mux", "", false),
+            "m=audio 9 X 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\n"
+        );
+        // A session part that already matches pion is left byte-for-byte alone. The offer names the
+        // bundle group, because an offer that does not is answered without one (see
+        // `an_unbundled_offer_is_answered_on_one_transport_at_port_zero`).
+        let aligned_head = "v=0\r\no=- 7 3 IN IP4 0.0.0.0\r\na=msid-semantic:WMS *\r\n\
+                            a=extmap-allow-mixed\r\na=group:BUNDLE 0\r\n";
+        assert_eq!(
+            align_answer_attributes(
+                aligned_head,
+                "v=0\r\na=extmap-allow-mixed\r\na=group:BUNDLE 0\r\nm=audio 9 X 111\r\n",
+                false
+            ),
+            aligned_head
+        );
+    }
+
+    #[test]
+    fn the_answer_session_lines_follow_pion_and_the_offer_session_part() {
+        // What str0m writes when it echoes the client: its own `o=` username, the offerer's
+        // `a=msid-semantic` value verbatim (space after the colon included), and an
+        // `a=extmap-allow-mixed` line regardless of where the offer put it.
+        let answer = "v=0\r\n\
+o=str0m-0.24.1 2326208615662714505 2 IN IP4 0.0.0.0\r\n\
+s=-\r\nt=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+a=extmap-allow-mixed\r\n\
+a=msid-semantic: WMS off\r\n\
+a=msid-semantic: WMS again\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=recvonly\r\n";
+        let expect_head = "v=0\r\no=- 2326208615662714505 2 IN IP4 0.0.0.0\r\n\
+                           s=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n";
+        // Session-level in the offer: the answer keeps one allow-mixed line, next to pion's own
+        // `WMS *` and with the duplicate semantic line collapsed. Both offers bundle their one
+        // section, which is what keeps the answer's `a=group` line and port.
+        assert_eq!(
+            align_answer_attributes(
+                answer,
+                "v=0\r\na=extmap-allow-mixed\r\na=group:BUNDLE 0\r\nm=audio 9 X 111\r\n",
+                false
+            ),
+            format!(
+                "{expect_head}a=extmap-allow-mixed\r\na=msid-semantic:WMS *\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=recvonly\r\n"
+            ),
+            "`peerconnection.go:3280` appends `WMS *` and `populateSDP` (`sdp.go:809-811`) re-emits \
+             the allow-mixed flag it read out of the offer's session attributes"
+        );
+        // Only media-level in the offer: `isExtMapAllowMixedSet` (`sdp.go:1223-1231`) walks
+        // `desc.Attributes`, so the flag does not survive into the answer.
+        assert_eq!(
+            align_answer_attributes(
+                answer,
+                "v=0\r\na=group:BUNDLE 0\r\nm=audio 9 X 111\r\na=extmap-allow-mixed\r\n",
+                false
+            ),
+            format!(
+                "{expect_head}a=msid-semantic:WMS *\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=recvonly\r\n"
+            )
+        );
+        // A valueless `o=` line still gets the dash username, and a session part with nothing else
+        // left in it is still given the semantic line pion appends.
+        assert_eq!(
+            align_answer_attributes("o=\r\n", "", false),
+            "o=-\r\na=msid-semantic:WMS *\r\n"
+        );
+        assert_eq!(
+            align_answer_attributes("v=0", "v=0\r\na:extmap-allow-mixed\r\n", false),
+            "v=0\r\na=msid-semantic:WMS *\r\n"
+        );
+    }
+
+    #[test]
+    fn the_answer_pass_leaves_a_rewritten_send_identity_alone() {
+        // `rewrite_msid` runs earlier in the same munge, so the pair must compose.
+        let section = "m=audio 9 X 111\r\na=rtcp-mux\r\na=sendonly\r\n";
+        let sent = rewrite_msid(section, "PA_test|TR_loopback", "TR_loopback");
+        let aligned = align_answer_attributes(&sent, "", false);
+        assert_eq!(
+            aligned,
+            "m=audio 9 X 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=sendonly\r\n\
+             a=msid:PA_test|TR_loopback TR_loopback\r\n",
+            "the LiveKit subscription identity of a sending section survives: {sent}"
+        );
+    }
+
+    #[test]
+    fn the_answer_hoists_one_fingerprint_and_closes_only_the_first_section() {
+        let answer = "v=0\r\n\
+o=- 1 2 IN IP4 0.0.0.0\r\n\
+a=group:BUNDLE 0 1\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=fingerprint:sha-256 AA:BB\r\na=recvonly\r\n\
+a=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 AA:BB\r\n\
+a=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\na=sctp-port:5000\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, "", true),
+            "v=0\r\n\
+o=- 1 2 IN IP4 0.0.0.0\r\n\
+a=group:BUNDLE 0 1\r\n\
+a=msid-semantic:WMS *\r\n\
+a=fingerprint:sha-256 AA:BB\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=recvonly\r\n\
+a=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\na=end-of-candidates\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\na=sctp-port:5000\r\na=sendrecv\r\n",
+            "`populateSDP` names the fingerprint once in the session part (`sdp.go:720-724`, \
+             `:799-802`) and `populateLocalCandidates` closes only `MediaDescriptions[0]` \
+             (`sdp.go:428-433`); the data section gains pion's `a=sendrecv` (`:390`)"
+        );
+        // A head that already names a fingerprint keeps its own and simply loses the sections'.
+        let with_head_fp = "v=0\r\na=fingerprint:sha-256 CC:DD\r\nm=audio 9 X 111\r\n\
+                            a=fingerprint:sha-256 AA:BB\r\na=recvonly\r\n";
+        assert_eq!(
+            align_answer_attributes(with_head_fp, "", false),
+            "v=0\r\na=fingerprint:sha-256 CC:DD\r\na=msid-semantic:WMS *\r\n\
+             m=audio 9 X 111\r\na=recvonly\r\n"
+        );
+        // Idempotence: the aligned text is already what pion writes.
+        let aligned = align_answer_attributes(answer, "", true);
+        assert_eq!(align_answer_attributes(&aligned, "", true), aligned);
+        // A chunk with no session part keeps its fingerprint rather than answering without one.
+        let bare = "m=audio 9 X 111\r\na=fingerprint:sha-256 AA:BB\r\na=recvonly\r\n";
+        assert_eq!(
+            align_answer_attributes(bare, "", true),
+            "m=audio 9 X 111\r\na=fingerprint:sha-256 AA:BB\r\na=recvonly\r\n\
+             a=end-of-candidates\r\n"
+        );
+        // An answer whose first section already closes the list is not closed twice.
+        let closed = "v=0\r\na=fingerprint:sha-256 AA:BB\r\n\
+                      m=audio 9 X 111\r\na=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\n\
+                      a=end-of-candidates\r\n";
+        assert_eq!(
+            align_answer_attributes(closed, "", true)
+                .matches("a=end-of-candidates")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn non_bundle_group_matches_only_the_mids_named_by_the_offer() {
+        let offer = "v=0\r\na=group:LS 0 2\r\nm=audio 9 X 111\r\na=mid:0\r\nm=video 9 X 96\r\na=mid:1\r\nm=video 9 X 97\r\na=mid:2\r\n";
+        assert_eq!(
+            bundle_group_for_parser(offer),
+            Some(offer.replace("group:LS", "group:BUNDLE"))
+        );
+    }
+
+    #[test]
+    fn wildcard_feedback_appends_only_missing_entries_after_explicit_feedback() {
+        let offer = "a=rtcp-fb:* nack\na=rtcp-fb:96 transport-cc\na=rtcp-fb:* transport-cc\na=rtcp-fb:96 transport-cc\na=rtcp-fb:* nack\n";
+        assert_eq!(feedback_for(offer, "96"), ["transport-cc", "transport-cc", "nack"]);
+        assert_eq!(feedback_for(offer, "97"), ["nack", "transport-cc"]);
+    }
+
+    #[test]
+    fn an_unbundled_offer_is_answered_on_one_transport_at_port_zero() {
+        let offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                     m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\n\
+                     m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=sendonly\r\n";
+        // List the shared transport MIDs in section order.
+        assert_eq!(
+            bundle_group_for_parser(offer).as_deref(),
+            Some(
+                "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 a=group:BUNDLE 0 1\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\n\
+                 m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=sendonly\r\n"
+            ),
+            "the parser copy names both MIDs in section order"
+        );
+        assert_eq!(
+            bundle_group_for_parser(&bundle_group_for_parser(offer).unwrap()),
+            None,
+            "once the line is there the offer is left alone"
+        );
+        // A section str0m could not match by mid keeps the client's text untouched.
+        assert_eq!(
+            bundle_group_for_parser(
+                "v=0\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n"
+            ),
+            None
+        );
+        assert_eq!(
+            bundle_group_for_parser(&offer.replace("m=audio 9", "m=audio 0")),
+            None,
+            "a rejected section cannot be promoted to bundle-only"
+        );
+        // And a bundled offer is never rewritten.
+        assert_eq!(
+            bundle_group_for_parser(
+                "v=0\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\n"
+            ),
+            None
+        );
+
+        let answer = "v=0\r\no=str0m-0.24.1 1 2 IN IP4 127.0.0.1\r\na=group:BUNDLE 0 1\r\n\
+                      m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\n\
+                      a=fingerprint:sha-256 AA:BB\r\na=recvonly\r\n\
+                      a=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\n\
+                      m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtcp-mux\r\n\
+                      a=fingerprint:sha-256 AA:BB\r\na=recvonly\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, offer, true),
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=msid-semantic:WMS *\r\n\
+             a=fingerprint:sha-256 AA:BB\r\n\
+             m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=recvonly\r\n\
+             a=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\na=end-of-candidates\r\n\
+             m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=recvonly\r\n",
+            "`bundleMatch` misses every section, so `populateSDP` zeroes each port (`sdp.go:781-786`) \
+             and `bundleCount == 0` drops the group line (`sdp.go:818-820`)"
+        );
+        // The answer keeps its ports when the offer does bundle, and when there is no offer to read.
+        let bundled_offer = bundle_group_for_parser(offer).unwrap();
+        assert_eq!(
+            align_answer_attributes(answer, &bundled_offer, false)
+                .matches(" 9 UDP")
+                .count(),
+            2
+        );
+        assert_eq!(
+            align_answer_attributes(answer, "", false)
+                .matches(" 9 UDP")
+                .count(),
+            2,
+            "an empty offer text is not an unbundled offer"
+        );
+        // Zeroing is idempotent and leaves the protocol and format lists alone.
+        let aligned = align_answer_attributes(answer, offer, true);
+        assert_eq!(align_answer_attributes(&aligned, offer, true), aligned);
+        assert_eq!(
+            zero_mline_port("m=audio 9"),
+            "m=audio 9",
+            "no format list to preserve means no rewrite"
+        );
+    }
+
+    #[test]
+    fn an_application_section_is_answered_sendrecv_in_pions_slot() {
+        // str0m writes no direction line for its data section, so the line is missing entirely.
+        let answer = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\na=group:BUNDLE 2\r\n\
+                      m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+                      a=mid:2\r\na=sctp-port:5000\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, "", false),
+            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\na=group:BUNDLE 2\r\na=msid-semantic:WMS *\r\n\
+             m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+             a=mid:2\r\na=sendrecv\r\na=sctp-port:5000\r\n",
+            "`addDataMediaSection` names `a=sendrecv` right after the mid (`sdp.go:389-390`)"
+        );
+        // A direction the engine did write is replaced in pion's slot, never kept alongside it.
+        for wrong in ["a=recvonly", "a=inactive", "a=sendonly"] {
+            let section = format!("m=application 9 X webrtc-datachannel\r\n{wrong}\r\na=mid:2\r\n");
+            assert_eq!(
+                align_answer_attributes(&section, "", false),
+                "m=application 9 X webrtc-datachannel\r\na=mid:2\r\na=sendrecv\r\n",
+                "the offer's direction does not reach the data section: {section}"
+            );
+            assert_eq!(
+                align_answer_attributes(&section, "", false)
+                    .split_inclusive('\n')
+                    .filter(|l| is_direction_line(strip_eol(l)))
+                    .count(),
+                1,
+                "exactly one direction line per section"
+            );
+        }
+        // Only the data section is affected: a media section answers with the transceiver's own
+        // direction (`sdp.go:652`) and one that names none keeps it that way.
+        let av = "m=audio 9 X 111\r\na=recvonly\r\nm=video 9 X 96\r\na=sendonly\r\n\
+                  m=application 9 X webrtc-datachannel\r\n";
+        assert_eq!(
+            align_answer_attributes(av, "", false),
+            "m=audio 9 X 111\r\na=recvonly\r\nm=video 9 X 96\r\na=sendonly\r\n\
+             m=application 9 X webrtc-datachannel\r\na=sendrecv\r\n",
+            "a data section without an `a=mid` still gains the line, appended at its tail"
+        );
+        // Idempotence, and the section's own end-of-line style.
+        let once = align_answer_attributes(answer, "", false);
+        assert_eq!(align_answer_attributes(&once, "", false), once);
+        assert_eq!(
+            align_answer_attributes("m=application 9 X webrtc-datachannel\na=mid:2\n", "", false),
+            "m=application 9 X webrtc-datachannel\na=mid:2\na=sendrecv\n"
+        );
+    }
+
+    /// pion answers the *offerer's* payload types and only the feedback they declared, in their own
+    /// order: `setCodecPreferencesFromRemoteDescription` builds the transceiver's list by walking the
+    /// `m=` format list and pairs an RTX via `findRTXPayloadType` from that same list
+    /// (`rtptransceiver.go:106-183`), `getCodecs` then narrows each codec with
+    /// `rtcpFeedbackIntersection` (`:96`, `rtpcodec.go:264-276`), and `addTransceiverSDP` writes the
+    /// result (`sdp.go:637`). str0m filters only the primary payload types by the remote list and
+    /// appends the negotiated `resend`/`red` types regardless (`change/sdp.rs:1556-1570`), and its
+    /// remote-side feedback flags keep `PayloadParams::new`'s video defaults (`sdp/data.rs:317-437`),
+    /// which makes that intersection vacuous for everything but transport-cc.
+    #[test]
+    fn the_answered_codec_list_and_feedback_follow_the_offered_format_list() {
+        // u21l's port rule reads the offer's session group, so these offers are bundled.
+        const HEAD: &str = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\na=group:BUNDLE 0 1\r\n";
+        let offer = |s: &str| format!("{HEAD}{s}");
+        // The engine table this answer was built from: transport-cc, goog-remb, ccm fir, nack, nack pli.
+        let answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+                      a=rtpmap:96 VP8/90000\r\n\
+                      a=rtcp-fb:96 transport-cc\r\na=rtcp-fb:96 goog-remb\r\na=rtcp-fb:96 ccm fir\r\n\
+                      a=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n\
+                      a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=mid:1\r\n";
+        // u21m's residual: the RTX codec is described, but the format line names only 96.
+        let unlisted = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                        a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n\
+                        a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, &offer(unlisted), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+             a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\na=mid:1\r\n",
+            "an RTX outside the offered format list is not answered, nor are its rtpmap and fmtp"
+        );
+        // Declared feedback survives in the *offerer's* order, and an undeclared one never appears.
+        let reordered = "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+                         a=rtpmap:96 VP8/90000\r\n\
+                         a=rtcp-fb:96 nack\r\na=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 goog-remb\r\n\
+                         a=rtcp-fb:96 transport-cc\r\n\
+                         a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, &offer(reordered), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+             a=rtpmap:96 VP8/90000\r\n\
+             a=rtcp-fb:96 nack\r\na=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 goog-remb\r\n\
+             a=rtcp-fb:96 transport-cc\r\n\
+             a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=mid:1\r\n",
+            "the answered feedback lines are the offered ones, in offered order"
+        );
+        // A codec offered with no feedback at all is answered with none (`v-fb-none`), and one the
+        // offerer never listed loses its whole group.
+        let bare = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(answer, &offer(bare), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\na=mid:1\r\n"
+        );
+        // Nothing to intersect against, or nothing in common: the section keeps the shape it was built
+        // with, because an `m=` line without formats is not valid SDP.
+        for offer_str in [
+            "m=video 9 UDP/TLS/RTP/SAVPF\r\na=mid:1\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 100\r\na=rtpmap:100 VP9/90000\r\na=mid:1\r\n",
+        ] {
+            assert_eq!(
+                align_answer_attributes(answer, &offer(offer_str), false),
+                answer
+            );
+        }
+        // Sections pair by mid, not by position: an audio section offered first is not the video
+        // answer's counterpart.
+        let two = "m=audio 9 X 111\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 nack\r\na=mid:0\r\n\
+                   m=video 9 X 96 97\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 transport-cc\r\n\
+                   a=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\na=rtpmap:97 rtx/90000\r\n\
+                   a=fmtp:97 apt=96\r\na=mid:1\r\n";
+        let two_offer = "m=video 9 X 96 97\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack pli\r\n\
+                         a=rtcp-fb:96 nack\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=mid:1\r\n\
+                         m=audio 9 X 111\r\na=rtpmap:111 opus/48000/2\r\na=mid:0\r\n";
+        assert_eq!(
+            align_answer_attributes(two, &offer(two_offer), false),
+            "m=audio 9 X 111\r\na=rtpmap:111 opus/48000/2\r\na=mid:0\r\n\
+             m=video 9 X 96 97\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack pli\r\n\
+             a=rtcp-fb:96 nack\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=mid:1\r\n",
+            "the audio answer loses nack, the video answer keeps the offered pair in offered order"
+        );
+        // u21n's live residual (`v-chrome-pts`): a codec our engine registers *without* parameters is
+        // still answered with the offerer's text, right after its rtpmap and before its feedback.
+        let av1 = "m=video 9 UDP/TLS/RTP/SAVPF 102 45 46\r\n\
+                   a=rtpmap:102 VP9/90000\r\na=fmtp:102 profile-id=0\r\na=rtcp-fb:102 nack\r\n\
+                   a=rtpmap:45 AV1/90000\r\na=rtcp-fb:45 nack\r\n\
+                   a=rtpmap:46 rtx/90000\r\na=fmtp:46 apt=45\r\na=mid:1\r\n";
+        let av1_offer = "m=video 9 UDP/TLS/RTP/SAVPF 102 45 46 100\r\n\
+                         a=rtpmap:102 VP9/90000\r\na=fmtp:102 profile-id=0\r\na=rtcp-fb:102 nack\r\n\
+                         a=rtpmap:45 AV1/90000\r\na=fmtp:45 x-seq-tile=1\r\n\
+                         a=rtcp-fb:45 nack\r\na=rtcp-fb:45 ccm fir\r\n\
+                         a=rtpmap:46 rtx/90000\r\na=fmtp:46 apt=45\r\n\
+                         a=rtpmap:100 VP9/90000\r\na=fmtp:100 profile-id=1\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(av1, &offer(av1_offer), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 102 45 46\r\n\
+             a=rtpmap:102 VP9/90000\r\na=fmtp:102 profile-id=0\r\na=rtcp-fb:102 nack\r\n\
+             a=rtpmap:45 AV1/90000\r\na=fmtp:45 x-seq-tile=1\r\na=rtcp-fb:45 nack\r\n\
+             a=rtpmap:46 rtx/90000\r\na=fmtp:46 apt=45\r\na=mid:1\r\n",
+            "the offerer's parameters are echoed for a codec the engine registers without any"
+        );
+        // The offer wins verbatim in both directions, which is the live residual (`v-h264-permuted`:
+        // Go answers the offerer's parameter *order*; `v-h264-nolaa`: Go omits the
+        // `level-asymmetry-allowed` our registration adds; `v-av1-hint-pub`: Go answers the whole offered
+        // AV1 line where our hint seam kept only `x-google-start-bitrate`).
+        let differing = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n\
+                         a=rtpmap:102 VP9/90000\r\na=fmtp:102 profile-id=1\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(differing, &offer(av1_offer), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n\
+             a=rtpmap:102 VP9/90000\r\na=fmtp:102 profile-id=0\r\na=mid:1\r\n",
+            "an answered payload type carries the offerer's text, not the one str0m registered"
+        );
+        // And no line at all when the offerer declared none: `WithCodec` writes `a=fmtp` only for a
+        // non-empty value (`jsep.go:227`), so a codec answered without parameters loses our own line.
+        let unparameterised = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                               a=rtpmap:96 VP8/90000\r\na=fmtp:96 max-fr=30;max-fs=8192\r\n\
+                               a=rtcp-fb:96 nack\r\na=mid:1\r\n";
+        let fb_only = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                       a=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(unparameterised, &offer(fb_only), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=rtcp-fb:96 nack\r\na=mid:1\r\n",
+            "an offered format list with no fmtp line is answered with no fmtp line"
+        );
+        // A bare offered line parses to an empty value (`parseFmtp` requires `"<pt> <params>"`), which is
+        // the same "no parameters" answer.
+        assert_eq!(
+            align_answer_attributes(
+                unparameterised,
+                &offer(
+                    "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\na=fmtp:96 \r\na=rtcp-fb:96 nack\r\na=mid:1\r\n"
+                ),
+                false
+            ),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=rtcp-fb:96 nack\r\na=mid:1\r\n"
+        );
+        // Audio keeps its own text: Go rewrites the opus fmtp *after* pion's echo
+        // (`participant_sdp.go:320-404`), and `munge_opus_answer` already ran here, so the usedtx/stereo
+        // decision is the last word.
+        let opus = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+                    a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;usedtx=1\r\n\
+                    a=rtcp-fb:111 nack\r\na=mid:0\r\n";
+        assert_eq!(
+            align_answer_attributes(
+                opus,
+                &offer(
+                    "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
+                     a=fmtp:111 minptime=10;useinbandfec=1;stereo=1\r\na=rtcp-fb:111 nack\r\na=mid:0\r\n"
+                ),
+                false
+            ),
+            opus,
+            "the opus answer keeps the munge's parameters rather than the offerer's"
+        );
+        // An `inactive` section keeps what it was answered with: pion only reads the offered codec list
+        // when it creates a transceiver (`peerconnection.go:1326-1342`), so a retired mid answers from the
+        // previously negotiated parameters — which is how Go keeps the original bitrate hint there.
+        let retired = "m=video 0 UDP/TLS/RTP/SAVPF 45\r\n\
+                       a=rtpmap:45 AV1/90000\r\na=fmtp:45 level-idx=5;profile=0;tier=0;x-google-start-bitrate=1000\r\n\
+                       a=inactive\r\na=mid:1\r\n";
+        assert_eq!(
+            align_answer_attributes(
+                retired,
+                &offer(
+                    "m=video 0 UDP/TLS/RTP/SAVPF 45\r\na=rtpmap:45 AV1/90000\r\n\
+                     a=fmtp:45 level-idx=5;profile=0;tier=0\r\na=inactive\r\na=mid:1\r\n"
+                ),
+                false
+            ),
+            retired,
+            "a retired mid is not re-read from the new offer"
+        );
+        // Idempotence and LF-only input.
+        let once = align_answer_attributes(av1, &offer(av1_offer), false);
+        assert_eq!(
+            align_answer_attributes(&once, &offer(av1_offer), false),
+            once
+        );
+        let once = align_answer_attributes(answer, &offer(reordered), false);
+        assert_eq!(
+            align_answer_attributes(&once, &offer(reordered), false),
+            once
+        );
+        let lf = answer.replace("\r\n", "\n");
+        assert_eq!(
+            align_answer_attributes(&lf, &offer(unlisted).replace("\r\n", "\n"), false),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\n\
+             a=rtpmap:96 VP8/90000\na=rtcp-fb:96 nack\na=rtcp-fb:96 nack pli\na=mid:1\n"
+        );
+        // A section whose last line carries no end-of-line keeps it that way.
+        assert_eq!(
+            align_answer_attributes(
+                "m=video 9 X 96\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=mid:1",
+                &offer(unlisted),
+                false
+            ),
+            "m=video 9 X 96\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\na=mid:1"
+        );
+    }
+
+    #[test]
+    fn a_section_with_nothing_to_answer_is_rejected_rather_than_left_empty() {
+        // str0m refuses an unmatched section by answering it with no formats at all, but pion *rejects*
+        // it (`sdp.go:577-604`): one pseudo-format `0`, the connection info and no attribute whatsoever,
+        // so the mid leaves the group line and only `MediaDescriptions[0]` still gets candidates
+        // (`sdp.go:428-433`).
+        let offer = "v=0\r\na=group:BUNDLE 0 1\r\n\
+                     m=audio 9 UDP/TLS/RTP/SAVPF 120\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n\
+                     a=rtpmap:120 BARD/8000\r\na=recvonly\r\n\
+                     m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\n\
+                     a=rtpmap:96 VP8/90000\r\na=recvonly\r\n";
+        let answer = "v=0\r\na=group:BUNDLE 1\r\n\
+                      m=audio 0 UDP/TLS/RTP/SAVPF \r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\n\
+                      a=ice-pwd:0123456789abcdef0123456789abcdef\r\na=setup:passive\r\na=mid:0\r\n\
+                      a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=recvonly\r\na=rtcp-mux\r\n\
+                      a=rtcp-rsize\r\n\
+                      m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\n\
+                      a=setup:passive\r\na=mid:1\r\na=recvonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\n\
+                      a=rtpmap:96 VP8/90000\r\n";
+        let aligned = align_answer_attributes(answer, offer, true);
+        assert_eq!(
+            aligned,
+            "v=0\r\na=group:BUNDLE 1\r\na=msid-semantic:WMS *\r\n\
+             m=audio 0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=end-of-candidates\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\n\
+             a=setup:passive\r\na=mid:1\r\na=recvonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\n\
+             a=rtpmap:96 VP8/90000\r\n",
+            "the rejected section keeps only the m-line, the connection info and the candidate lines \
+             of the section that owns them; the answered section is untouched"
+        );
+        assert_eq!(
+            align_answer_attributes(&aligned, offer, true),
+            aligned,
+            "the rejected shape is already what pion writes"
+        );
+
+        // Every section rejected: `bundleCount == 0` drops the group line entirely (`sdp.go:818-820`)
+        // and no section is left naming an ICE credential, which is why Go's WHIP route fails its own
+        // ETag lookup instead of answering 201.
+        assert_eq!(
+            align_answer_attributes(
+                "v=0\r\na=group:BUNDLE \r\nm=video 0 X \r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\n\
+                 a=mid:0\r\na=recvonly\r\n",
+                "v=0\r\na=group:BUNDLE 0\r\nm=video 9 X 100\r\na=mid:0\r\na=rtpmap:100 FOOC/90000\r\n",
+                false
+            ),
+            "v=0\r\na=msid-semantic:WMS *\r\nm=video 0 X 0\r\nc=IN IP4 0.0.0.0\r\n"
+        );
+
+        // An `application` section is never rejected for having no codec: it names its format, and
+        // pion's data path writes the whole section unconditionally (`sdp.go:361-395`).
+        assert_eq!(
+            align_answer_attributes(
+                "v=0\r\na=group:BUNDLE 2\r\n\
+                 m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\na=sctp-port:5000\r\n",
+                "v=0\r\na=group:BUNDLE 2\r\n\
+                 m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\n",
+                false
+            ),
+            "v=0\r\na=group:BUNDLE 2\r\na=msid-semantic:WMS *\r\n\
+             m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\na=sendrecv\r\n\
+             a=sctp-port:5000\r\n"
+        );
+    }
+
+    /// pion buckets every offered format by mime, clock and channels plus the per-mime `internal/fmtp`
+    /// comparison, and answers a section from its exact bucket, "otherwise fall back to partial"
+    /// (`mediaengine.go:662-700`) — a bucket that ignores `a=fmtp` completely (`rtpcodec.go:108-145`) and
+    /// keeps the offerer's payload type. str0m scores those parameters per mime
+    /// (`payload_params.rs:393-475`) and refuses the section when nothing scores, so VP9 `profile-id=2`,
+    /// H264 `42001f` or a parameter-less H264 are answered by the reference and rejected here, which on
+    /// the one-shot route is u21o's rejection shape and, for a single-section session, its 503.
+    #[test]
+    fn a_partially_matching_video_section_is_negotiable_for_the_parser() {
+        // `codecs.rs::configure_codecs` for the WHIP publisher under Go's default `enabled_codecs`:
+        // every mime is listed with an empty fmtp, so the strict-fmtp H264 entries (102/104/39/106) are
+        // absent — which is why the reference puts a `42001f` offer in its *partial* bucket.
+        fn table() -> CodecConfig {
+            let pt = |v: u8| Pt::new_with_value(v);
+            let mut c = CodecConfig::empty();
+            c.add_config(
+                pt(96),
+                Some(pt(97)),
+                Codec::Vp8,
+                Frequency::NINETY_KHZ,
+                None,
+                FormatParams::default(),
+            );
+            for (p, profile) in [(98, 0), (100, 1)] {
+                c.add_config(
+                    pt(p),
+                    Some(pt(p + 1)),
+                    Codec::Vp9,
+                    Frequency::NINETY_KHZ,
+                    None,
+                    FormatParams {
+                        profile_id: Some(profile),
+                        ..Default::default()
+                    },
+                );
+            }
+            c.add_h264(pt(125), Some(pt(126)), false, 0x42e01f);
+            c.add_h264(pt(108), Some(pt(109)), true, 0x42e01f);
+            c.add_h264(pt(123), Some(pt(124)), true, 0x640032);
+            c.add_config(
+                pt(35),
+                Some(pt(36)),
+                Codec::Av1,
+                Frequency::NINETY_KHZ,
+                None,
+                FormatParams::default(),
+            );
+            c.add_h265(pt(116), Some(pt(117)), 1, 0, 180);
+            c
+        }
+        let head = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\na=group:BUNDLE 0 1\r\n";
+        let offer = |formats: &str, lines: &str| {
+            format!(
+                "{head}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n\
+                 a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n\
+                 m=video 9 UDP/TLS/RTP/SAVPF {formats}\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\n{lines}"
+            )
+        };
+        let t = table();
+        let twins = offer(
+            "108 112 109 113",
+            "a=rtpmap:108 H264/90000\r\na=rtpmap:112 H264/90000\r\na=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\na=rtpmap:113 rtx/90000\r\na=fmtp:113 apt=112\r\n",
+        );
+        let parsed = partial_bucket_for_parser(&twins, &t).unwrap();
+        let first = fmtp_for(&parsed, "108").1.unwrap();
+        let second = fmtp_for(&parsed, "112").1.unwrap();
+        assert_ne!(first, second);
+        assert!(parsed.find("a=rtpmap:112 ").unwrap() < parsed.find("a=rtpmap:108 ").unwrap());
+        assert_eq!(fmtp_for(&parsed, "109").1.as_deref(), Some("apt=108"));
+        assert_eq!(fmtp_for(&parsed, "113").1.as_deref(), Some("apt=112"));
+        // str0m's own scorer on the client's spelling: the divergence this rewrite removes. The payload
+        // type is irrelevant here (`PayloadParams::match_score` compares specs, not PTs).
+        let refused = |codec: Codec, text: &str| {
+            t.match_params(PayloadParams::new(
+                Pt::new_with_value(200),
+                None,
+                CodecSpec {
+                    codec,
+                    clock_rate: Frequency::NINETY_KHZ,
+                    channels: None,
+                    format: FormatParams::parse_line(text),
+                },
+            ))
+            .is_none()
+        };
+
+        // H264 `42001f` with `packetization-mode=1` (measured `p-h264-baseline-pm1`): pion compares two
+        // bytes of the profile level (`h264.go:10-21`), so it is partial, and the answer keeps the
+        // offered `102 113`.
+        let baseline = offer(
+            "102 113",
+            "a=rtpmap:102 H264/90000\r\n\
+             a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n\
+             a=rtpmap:113 rtx/90000\r\na=fmtp:113 apt=102\r\n",
+        );
+        assert!(refused(
+            Codec::H264,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+        ));
+        let aligned =
+            partial_bucket_for_parser(&baseline, &t).expect("the partial bucket is aligned");
+        assert_eq!(
+            aligned,
+            offer(
+                "102 113",
+                "a=rtpmap:102 H264/90000\r\n\
+                 a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+                 a=rtpmap:113 rtx/90000\r\na=fmtp:113 apt=102\r\n",
+            ),
+            "the parser copy gets the constrained-baseline entry the reference negotiated against, \
+             and the repair codec keeps its apt"
+        );
+        assert_eq!(
+            partial_bucket_for_parser(&aligned, &t),
+            None,
+            "the copy is already what the table registers"
+        );
+
+        // A H264 format offered without any `a=fmtp` line (`p-h264-nofmtp`): pion has nothing to compare,
+        // so it is partial, and str0m falls back to its own default profile. The copy gains a parameter
+        // line under the mapping, with the packetization mode the offer *implies*.
+        assert!(refused(Codec::H264, ""));
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "108 109",
+                    "a=rtpmap:108 H264/90000\r\na=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n",
+                ),
+                &t,
+            ),
+            Some(offer(
+                "108 109",
+                "a=rtpmap:108 H264/90000\r\n\
+                 a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f\r\n\
+                 a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n",
+            )),
+            "an unstated packetization mode is pion's default 0, i.e. the baseline entry"
+        );
+
+        // `packetization-mode` alone (`p-h264-noplid-pm1`) still needs both keys stated on both sides to
+        // be exact, so the copy supplies the registered profile for the same mode.
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "108 109",
+                    "a=rtpmap:108 H264/90000\r\na=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1\r\n\
+                     a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n",
+                ),
+                &t,
+            ),
+            Some(offer(
+                "108 109",
+                "a=rtpmap:108 H264/90000\r\n\
+                 a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+                 a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n",
+            )),
+            "the offered mode 1 selects the mode-1 registration, not the default-mode one"
+        );
+
+        // VP9 `profile-id=2` and `profile-id=3` are beyond the two profiles either engine registers
+        // (`p-vp9-profile-2/3`).
+        for profile in [2, 3] {
+            assert!(refused(Codec::Vp9, &format!("profile-id={profile}")));
+            assert_eq!(
+                partial_bucket_for_parser(
+                    &offer(
+                        "98 99",
+                        &format!(
+                            "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id={profile}\r\n\
+                             a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n"
+                        ),
+                    ),
+                    &t,
+                ),
+                Some(offer(
+                    "98 99",
+                    "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\n\
+                     a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n",
+                )),
+                "the first VP9 registration carries the section"
+            );
+        }
+
+        // AV1 is the pion-*exact* half of the residual: `internal/fmtp/av1.go:23-33` compares `profile`
+        // only, so `level-idx=6` is in the exact bucket while str0m requires all three keys
+        // (`payload_params.rs:421-431`). The entry states no parameters, so the copy loses the line
+        // rather than gaining one — and `align_answer_codecs` puts the offerer's text back.
+        assert!(refused(Codec::Av1, "level-idx=6;profile=0;tier=0"));
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "35 36",
+                    "a=rtpmap:35 AV1/90000\r\na=fmtp:35 level-idx=6;profile=0;tier=0\r\n\
+                     a=rtpmap:36 rtx/90000\r\na=fmtp:36 apt=35\r\n",
+                ),
+                &t,
+            ),
+            Some(offer(
+                "35 36",
+                "a=rtpmap:35 AV1/90000\r\na=rtpmap:36 rtx/90000\r\na=fmtp:36 apt=35\r\n",
+            )),
+            "an entry with no parameters drops the line instead of writing an empty value"
+        );
+        // AV1 `profile=1` is partial for pion as well and lands in the same bucket.
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "35 36",
+                    "a=rtpmap:35 AV1/90000\r\na=fmtp:35 profile=1;level-idx=5;tier=0\r\n\
+                     a=rtpmap:36 rtx/90000\r\na=fmtp:36 apt=35\r\n",
+                ),
+                &t,
+            ),
+            Some(offer(
+                "35 36",
+                "a=rtpmap:35 AV1/90000\r\na=rtpmap:36 rtx/90000\r\na=fmtp:36 apt=35\r\n",
+            )),
+        );
+
+        // ---- the negative side: what the reference does not answer stays refused ----
+
+        // A partial format with an exactly matchable one beside it is dropped by the reference
+        // (`mediaengine.go:662-671`), so refusing it here is the parity answer (`p-mix-exact-plus-partial`).
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "100 101 98 99",
+                    "a=rtpmap:100 VP9/90000\r\na=fmtp:100 profile-id=1\r\n\
+                     a=rtpmap:101 rtx/90000\r\na=fmtp:101 apt=100\r\n\
+                     a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=2\r\n\
+                     a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n",
+                ),
+                &t,
+            ),
+            None,
+            "the section has an exact format, so the out-of-range profile is refused on both engines"
+        );
+        // A level-only H264 difference is pion-exact and negotiable here alike (`p-h264-high-lowlevel`).
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "107 117",
+                    "a=rtpmap:107 H264/90000\r\n\
+                     a=fmtp:107 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f\r\n\
+                     a=rtpmap:117 rtx/90000\r\na=fmtp:117 apt=107\r\n",
+                ),
+                &t,
+            ),
+            None
+        );
+        // And a client spelling str0m already accepts is left verbatim even though pion would have
+        // called it partial: str0m defaults `packetization-mode`, pion requires it to be stated.
+        assert!(!refused(Codec::H264, "profile-level-id=42e01f"));
+        assert_eq!(
+            partial_bucket_for_parser(
+                &offer(
+                    "125 126",
+                    "a=rtpmap:125 H264/90000\r\na=fmtp:125 profile-level-id=42e01f\r\n\
+                     a=rtpmap:126 rtx/90000\r\na=fmtp:126 apt=125\r\n",
+                ),
+                &t,
+            ),
+            None,
+            "no repair is invented for a format that already negotiates"
+        );
+        // A mime the media engine does not know is refused by both, an audio section is out of scope
+        // (Go's opus rewrite owns those parameters, `participant_sdp.go:320-404`), and a format named in
+        // the `m=` line but never described is not bucketed at all.
+        for skipped in [
+            offer(
+                "100 101",
+                "a=rtpmap:100 FOOC/90000\r\na=fmtp:100 profile-id=2\r\n\
+                 a=rtpmap:101 rtx/90000\r\na=fmtp:101 apt=100\r\n",
+            ),
+            "v=0\r\na=group:BUNDLE 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+             a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=60;stereo=1\r\n"
+                .to_string(),
+            offer("98 99", "a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n"),
+        ] {
+            assert_eq!(partial_bucket_for_parser(&skipped, &t), None, "{skipped}");
+        }
+
+        // The section's own end-of-line survives, and only the video section changes: the audio one is
+        // copied byte-for-byte.
+        let lf = offer(
+            "98 99",
+            "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=2\r\n\
+             a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n",
+        )
+        .replace("\r\n", "\n");
+        assert_eq!(
+            partial_bucket_for_parser(&lf, &t),
+            Some(
+                offer(
+                    "98 99",
+                    "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\n\
+                     a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n",
+                )
+                .replace("\r\n", "\n")
+            )
+        );
+        assert!(
+            partial_bucket_for_parser(&baseline, &t)
+                .unwrap()
+                .contains("a=fmtp:111 minptime=10;useinbandfec=1\r\n"),
+            "the audio section keeps its own parameters"
+        );
     }
 }
