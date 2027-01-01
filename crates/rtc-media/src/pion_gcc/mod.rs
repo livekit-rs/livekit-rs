@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
-//! Actual Pion interceptor v0.1.49 estimator arithmetic, separate from str0m GCC.
+//! Pion interceptor estimator arithmetic, separate from str0m GCC.
 //! Explicit signed-nanosecond clocks replace source wall-clock reads only.
 //! Stage ordering is exposed because the original two delay goroutines do not
 //! define a unique interleaving. Runtime chooses a documented serial order;
@@ -30,7 +30,7 @@ fn source_mul_add(x: f64, y: f64, add: f64) -> f64 {
         add + x * y
     }
 }
-/// Source acknowledgment, including its real unmatched/default and lost states.
+/// Source acknowledgment. A missing arrival denotes a matching packet without timing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ack {
     pub sequence: u16,

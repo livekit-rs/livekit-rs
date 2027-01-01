@@ -138,7 +138,7 @@ impl Provider {
                     let (acks, timing) = match feedback {
                         CompoundFeedback::Twcc(fb) => (
                             self.adapter
-                                .twcc(fb.base, fb.reference, &fb.chunks, &fb.deltas_us)
+                                .twcc_report(&fb)
                                 .map_err(|cause| InputError::PostParse {
                                     at,
                                     changes: changes.clone(),
@@ -530,7 +530,8 @@ mod prefix_wire_source_oracle {
                 total_callbacks += changes.len() as u64;
                 assert_eq!(p.stats.callbacks, total_callbacks);
                 if index == challenge && case["name"] == "good-bad-good" {
-                    assert!(process_failed);
+                    // Pion accepts symbol 3 without consuming a receive delta.
+                    assert!(!process_failed);
                     assert!(
                         !changes.is_empty(),
                         "source warmup must produce an actual prefix callback"

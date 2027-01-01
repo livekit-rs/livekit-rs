@@ -66,12 +66,14 @@ pub fn parse_twcc(raw: &[u8]) -> Result<TwccReport, FeedbackError> {
             let symbols: Vec<_> = (0..n)
                 .map(|i| ((chunk >> (14 - bits * (i + 1))) & ((1 << bits) - 1)) as u8)
                 .collect();
-            for &symbol in &symbols {
+            // The final vector may contain non-zero padding symbols.
+            let consumed = (count - processed).min(n as u16);
+            for &symbol in &symbols[..usize::from(consumed)] {
                 if matches!(symbol, 1 | 2) {
                     delta_types.push(symbol)
                 }
             }
-            processed = processed.wrapping_add(n as u16);
+            processed += consumed;
             chunks.push(Chunk::Vector(symbols));
         }
     }

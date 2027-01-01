@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
-//! Source port: interceptor v0.1.49 pkg/gcc/{arrival_group*,kalman,
+//! Source port: interceptor v0.1.51 pkg/gcc/{arrival_group*,kalman,
 //! slope_estimator,adaptive_threshold,overuse_detector,rate_controller}.go.
 //! Durations are signed nanoseconds. Wall clocks are explicit; no timer/task.
 use super::{
@@ -308,29 +308,76 @@ impl Received {
     }
     pub fn push(&mut self, ack: Ack) -> Option<i64> {
         let arrival = ack.arrival?;
-        self.history.push_back(ack);
+        // Pion anchors its half-second window at the newest arrival, not
+        // the last ACK encountered in a reordered report.
+        const LIMIT: usize = 500;
+        let previous = self
+            .history
+            .back()
+            .and_then(|a| a.arrival)
+            .unwrap_or(arrival);
+        if previous - arrival > i128::from(SECOND) {
+            self.history.clear();
+            self.sum = 0;
+        }
+        let latest = self
+            .history
+            .back()
+            .and_then(|a| a.arrival)
+            .unwrap_or(arrival)
+            .max(arrival);
+        let deadline = latest - i128::from(SECOND / 2);
+        if arrival < deadline {
+            return None;
+        }
+        while let Some(first) = self.history.front() {
+            if first.arrival.unwrap() >= deadline {
+                if self.history.len() < LIMIT {
+                    break;
+                }
+                if arrival < first.arrival.unwrap() {
+                    return None;
+                }
+            }
+            self.sum = self
+                .sum
+                .wrapping_sub(self.history.pop_front().unwrap().size);
+        }
+        let index = self
+            .history
+            .partition_point(|a| a.arrival.unwrap() <= arrival);
+        self.history.insert(index, ack);
         self.sum = self.sum.wrapping_add(ack.size);
         if !self.initialized {
             self.initialized = true;
             return Some(ack.size.wrapping_mul(8));
         }
-        while self
-            .history
-            .front()
-            .is_some_and(|v| v.arrival.unwrap() < arrival - i128::from(SECOND / 2))
-        {
-            self.sum = self
-                .sum
-                .wrapping_sub(self.history.pop_front().unwrap().size)
-        }
-        Some(self.history.front().map_or(0, |first| {
-            go_int(
-                self.sum.wrapping_mul(8) as f64
-                    / (duration(arrival, first.arrival.unwrap()) as f64 / SECOND as f64),
-            )
-        }))
+        let dt = duration(latest, self.history.front()?.arrival?);
+        (dt > 0).then(|| go_int(self.sum.wrapping_mul(8) as f64 / (dt as f64 / SECOND as f64)))
     }
 }
+#[test]
+fn receive_rate_bounds_reordering_and_resets_on_clock_discontinuity() {
+    let sample = |ms: i64| Ack {
+        arrival: Some(i128::from(ms * MS)),
+        size: 100,
+        ..Ack::default()
+    };
+    let mut rate = Received::new();
+    assert_eq!(rate.push(sample(2000)), Some(800));
+    assert_eq!(rate.push(sample(2000)), None);
+    assert_eq!(rate.push(sample(1500)), Some(4800));
+    assert_eq!(rate.push(sample(1499)), None);
+    assert_eq!(rate.push(sample(999)), None);
+    assert_eq!(rate.push(sample(1099)), Some(16_000));
+    for _ in 0..500 {
+        rate.push(sample(1099));
+    }
+    assert_eq!(rate.history.len(), 500);
+    assert_eq!(rate.sum, 50_000);
+    assert_eq!(rate.push(sample(1098)), None);
+}
+
 /// Complete source delay stages. Arrival grouping retains its pending last group.
 pub(super) struct Delay {
     groups: Groups,

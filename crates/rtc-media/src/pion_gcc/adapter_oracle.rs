@@ -71,12 +71,7 @@ fn actual_pion_sent_and_rtcp_wire_adapter_match_all_source_observations() {
                 })
                 .collect();
             assert_eq!(json!(chunks), row["chunks"]);
-            let out = adapter.twcc(
-                report.base,
-                report.reference,
-                &report.chunks,
-                &report.deltas_us,
-            );
+            let out = adapter.twcc_report(&report);
             if row["adapter_error"].as_str().is_some() {
                 assert_eq!(out, Err(FeedbackError::InvalidFeedback));
                 continue;

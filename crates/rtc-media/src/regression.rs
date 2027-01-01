@@ -11353,7 +11353,8 @@ fn actual_source_owner_dispatches_prefix_before_later_admitted_error() {
                 Some(row["target"].as_u64().unwrap())
             );
             if index == challenge && case["name"] == "good-bad-good" {
-                assert_eq!(row["process_error"], "invalid feedback");
+                // Pion accepts symbol 3 without consuming a receive delta.
+                assert_eq!(row["process_error"], "");
                 assert!(
                     !changes.is_empty(),
                     "actual source prefix must change target"

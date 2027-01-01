@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
-//! Fixed internal/cc/feedback_adapter.go. Keeps original full-chunk, default-ACK
-//! and matched-only delta advancement semantics; native TWCC matches are not used.
+//! Pion feedback adapter with bounded TWCC status and sent history.
 use super::{Ack, MS, Timestamp};
 use std::collections::{HashMap, VecDeque};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +18,7 @@ pub enum FeedbackError {
 pub type Rfc8888Block = (u32, u16, Vec<(bool, u16, u8)>);
 /// Exact source 250-key sent history (update moves existing key to MRU).
 pub struct Adapter {
+    reference: Option<i64>,
     history: HashMap<(u32, u16), Ack>,
     order: VecDeque<(u32, u16)>,
 }
@@ -30,6 +30,7 @@ impl Default for Adapter {
 impl Adapter {
     pub fn new() -> Self {
         Self {
+            reference: None,
             history: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -45,7 +46,7 @@ impl Adapter {
         }
     }
     /// Ref is the exact 24-bit TWCC value; deltas are actual signed microseconds.
-    /// The source adapter consumes full chunks, even their unused trailing symbols.
+    /// For complete chunks without wire padding. Use twcc_report for parsed feedback.
     pub fn twcc(
         &self,
         base: u16,
@@ -53,29 +54,66 @@ impl Adapter {
         chunks: &[Chunk],
         deltas_us: &[i64],
     ) -> Result<Vec<Ack>, FeedbackError> {
-        let mut index = base;
+        self.unpack(base, i64::from(reference), usize::MAX, chunks, deltas_us)
+    }
+
+    pub fn twcc_report(&mut self, report: &super::TwccReport) -> Result<Vec<Ack>, FeedbackError> {
+        // Use the nearest epoch across the 24-bit reference-time wrap. An
+        // empty or malformed report cannot advance the reference clock.
+        let raw = i64::from(report.reference & 0xffffff);
+        let reference = self.reference.map_or(raw, |previous| {
+            previous + ((raw - previous + (1 << 23)) & 0xffffff) - (1 << 23)
+        });
+        let acks = self.unpack(
+            report.base,
+            reference,
+            usize::from(report.status_count),
+            &report.chunks,
+            &report.deltas_us,
+        )?;
+        if report.status_count != 0 {
+            self.reference = Some(reference);
+        }
+        Ok(acks)
+    }
+
+    fn unpack(
+        &self,
+        mut index: u16,
+        reference: i64,
+        mut remaining: usize,
+        chunks: &[Chunk],
+        deltas_us: &[i64],
+    ) -> Result<Vec<Ack>, FeedbackError> {
         let mut time = i128::from(reference) * 64 * i128::from(MS);
-        let mut delta = 0;
+        let mut deltas = deltas_us.iter();
         let mut out = Vec::new();
         for chunk in chunks {
-            let (length, uniform) = match chunk {
-                Chunk::Run { symbol, length } => (*length as usize, Some(*symbol)),
-                Chunk::Vector(v) => (v.len(), None),
-            };
+            if remaining == 0 {
+                break;
+            }
+            let length = match chunk {
+                Chunk::Run { length, .. } => usize::from(*length),
+                Chunk::Vector(v) => v.len(),
+            }
+            .min(remaining);
+            remaining -= length;
             for i in 0..length {
-                let symbol = uniform.unwrap_or_else(|| match chunk {
+                let symbol = match chunk {
+                    Chunk::Run { symbol, .. } => *symbol,
                     Chunk::Vector(v) => v[i],
-                    _ => unreachable!(),
-                });
-                let mut ack = self.history.get(&(0, index)).copied().unwrap_or_default();
-                if self.history.contains_key(&(0, index)) && symbol != 0 {
-                    time +=
-                        i128::from(*deltas_us.get(delta).ok_or(FeedbackError::InvalidFeedback)?)
-                            * 1000;
-                    delta += 1;
-                    ack.arrival = (time != 0).then_some(time);
+                };
+                // Deltas advance the wire clock even for evicted packets.
+                let arrival = if matches!(symbol, 1 | 2) {
+                    let delta = deltas.next().ok_or(FeedbackError::InvalidFeedback)?;
+                    time += i128::from(*delta) * 1000;
+                    (time != 0).then_some(time)
+                } else {
+                    None
+                };
+                if let Some(&ack) = self.history.get(&(0, index)) {
+                    out.push(Ack { arrival, ..ack });
                 }
-                out.push(ack);
                 index = index.wrapping_add(1);
             }
         }
@@ -109,7 +147,7 @@ impl Adapter {
 mod tests {
     use super::*;
     #[test]
-    fn source_full_vector_unmatched_defaults_and_matched_delta_index_are_retained() {
+    fn unmatched_status_consumes_delta_without_fabricating_an_ack() {
         let mut a = Adapter::new();
         a.sent(Ack {
             sequence: 2,
@@ -120,11 +158,56 @@ mod tests {
         let out = a
             .twcc(1, 2, &[Chunk::Vector(vec![1, 1, 0])], &[250, 500])
             .unwrap();
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0], Ack::default());
-        assert_eq!(out[1].arrival, Some(i128::from(128 * MS + 250_000)));
-        assert_eq!(out[2], Ack::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sequence, 2);
+        assert_eq!(out[0].arrival, Some(i128::from(128 * MS + 750_000)));
     }
+    #[test]
+    fn twcc_padded_vectors_and_reference_wrap_follow_the_wire_count() {
+        let mut a = Adapter::new();
+        for sequence in [u16::MAX, 0] {
+            a.sent(Ack {
+                sequence,
+                ..Ack::default()
+            });
+        }
+        for chunk in [0xbfff_u16, 0xdfff] {
+            let mut wire = [
+                0x8f, 205, 0, 5, 0, 0, 0, 55, 0, 0, 0, 44, 255, 255, 0, 1, 255, 255, 255, 0, 0, 0,
+                1, 0,
+            ];
+            wire[20..22].copy_from_slice(&chunk.to_be_bytes());
+            let mut report = super::super::parse_twcc(&wire).unwrap();
+            assert_eq!(report.deltas_us, [250]);
+            let first = a.twcc_report(&report).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].sequence, u16::MAX);
+            let reference = a.reference;
+            report.reference = 10;
+            report.deltas_us.clear();
+            assert_eq!(a.twcc_report(&report), Err(FeedbackError::InvalidFeedback));
+            assert_eq!(a.reference, reference);
+            report.base = 0;
+            report.reference = 0;
+            report.deltas_us.push(250);
+            let next = a.twcc_report(&report).unwrap();
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].sequence, 0);
+            assert_eq!(
+                next[0].arrival.unwrap() - first[0].arrival.unwrap(),
+                64_000_000
+            );
+            report.chunks = vec![Chunk::Run {
+                symbol: 3,
+                length: 1,
+            }];
+            report.deltas_us.clear();
+            let untimed = a.twcc_report(&report).unwrap();
+            assert_eq!(untimed.len(), 1);
+            assert_eq!(untimed[0].arrival, None);
+        }
+    }
+
     #[test]
     fn history_wrap_replacement_eviction_and_bad_delta_are_real_source_paths() {
         let mut a = Adapter::new();
