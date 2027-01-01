@@ -143,7 +143,7 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
                 if value[0] == b'"' {
                     out.client_ip = unquote(value);
                 } else {
-                    error.get_or_insert_with(|| mismatch(value, "clientIp", "string"));
+                    error.get_or_insert_with(|| mismatch(value, &key, "string"));
                 }
             }
             "SUBSCRIBEDPARTICIPANTTRACKNAMES" => {
@@ -152,13 +152,7 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
                     continue;
                 }
                 if value[0] != b'{' {
-                    error.get_or_insert_with(|| {
-                        mismatch(
-                            value,
-                            "subscribedParticipantTrackNames",
-                            "map[string][]string",
-                        )
-                    });
+                    error.get_or_insert_with(|| mismatch(value, &key, "map[string][]string"));
                     continue;
                 }
                 for (name, list) in pairs(value) {
@@ -168,11 +162,7 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
                     }
                     if list[0] != b'[' {
                         error.get_or_insert_with(|| {
-                            mismatch(
-                                list,
-                                &format!("subscribedParticipantTrackNames.{name}"),
-                                "[]string",
-                            )
+                            mismatch(list, &format!("{key}.{name}"), "[]string")
                         });
                         continue;
                     }
@@ -185,7 +175,7 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
                         } else {
                             error.get_or_insert_with(|| {
                                 format!(
-                                    "json: cannot unmarshal {} into .subscribedParticipantTrackNames.{name}.{} of type string",
+                                    "json: cannot unmarshal {} into .{key}.{name}.{} of type string",
                                     kind(item),
                                     tracks.len()
                                 )
@@ -208,6 +198,30 @@ pub fn decode(bytes: &[u8]) -> Result<ClientInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn type_errors_preserve_the_header_field_spelling() {
+        for (header, expected) in [
+            (
+                r#"{"CLIENTIP":false}"#,
+                "json: cannot unmarshal bool into Go struct field .CLIENTIP of type string",
+            ),
+            (
+                r#"{"SubscribedParticipantTrackNames":1}"#,
+                "json: cannot unmarshal number into Go struct field .SubscribedParticipantTrackNames of type map[string][]string",
+            ),
+            (
+                r#"{"SubscribedParticipantTrackNames":{"a":true}}"#,
+                "json: cannot unmarshal bool into Go struct field .SubscribedParticipantTrackNames.a of type []string",
+            ),
+            (
+                r#"{"SubscribedParticipantTrackNames":{"A":[1]}}"#,
+                "json: cannot unmarshal number into .SubscribedParticipantTrackNames.A.0 of type string",
+            ),
+        ] {
+            assert_eq!(decode(header.as_bytes()).unwrap_err(), expected);
+        }
+    }
+
     #[test]
     fn preserves_ordered_duplicate_map_null_and_first_document() {
         assert_eq!(
