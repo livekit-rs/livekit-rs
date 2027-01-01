@@ -395,24 +395,14 @@ impl std::error::Error for JobTokenError {}
 /// `protoagent.ParseJobTokenClaims`. A decoder error, anything after the object, or a
 /// claim a job token never carries all refuse the request.
 pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenError> {
-    // Preserve object order and skip unknown numeric claims without first
-    // forcing every literal into a serde_json::Number.
-    let mut decoder = serde_json::Deserializer::from_str(claims);
-    let top = <&Raw>::deserialize(&mut decoder).map_err(|e| {
-        let message = if e.is_eof() {
-            if claims.trim_matches([' ', '\n', '\r', '\t']).is_empty() {
-                "EOF".to_owned()
-            } else {
-                "unexpected EOF".to_owned()
-            }
-        } else {
-            e.to_string()
-        };
-        JobTokenError::InvalidClaims(message)
-    })?;
-    let grants = match top.get().as_bytes()[0] {
+    // Go scans the entire first value for syntax errors before decoding
+    // fields, then checks for extra input only after the typed decode.
+    let bytes = claims.as_bytes();
+    let end = crate::go_json_scan::value_end(bytes, 0).map_err(JobTokenError::InvalidClaims)?;
+    let top = &claims[crate::go_json_scan::ws(bytes, 0)..end];
+    let grants = match top.as_bytes()[0] {
         b'n' => JobTokenGrants::default(),
-        b'{' => serde_json::from_str(top.get())
+        b'{' => serde_json::from_str(top)
             .map_err(|e| JobTokenError::InvalidClaims(grant_error_message(e)))?,
         other => {
             let kind = match other {
@@ -426,7 +416,7 @@ pub fn parse_job_token_claims(claims: &str) -> Result<JobTokenGrants, JobTokenEr
             )));
         }
     };
-    if decoder.end().is_err() {
+    if crate::go_json_scan::ws(bytes, end) != bytes.len() {
         return Err(JobTokenError::InvalidClaims(
             "unexpected data after claims".into(),
         ));
@@ -594,6 +584,41 @@ fn build_job_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_token_syntax_errors_precede_field_errors_like_go() {
+        for (raw, expected) in [
+            (
+                r#"{"video":}"#,
+                "invalid character '}' looking for beginning of value",
+            ),
+            (
+                r#"{"identity":true,}"#,
+                "invalid character '}' looking for beginning of object key string",
+            ),
+            (
+                r#"{"video" false}"#,
+                "invalid character 'f' after object key",
+            ),
+            (
+                r#"{"name":"\q"}"#,
+                r"invalid escape sequence `\q` in string",
+            ),
+            (
+                r#"{"kindDetails":[1,]}"#,
+                "invalid character ']' looking for beginning of value",
+            ),
+            (
+                r#"{"name":truX}"#,
+                "invalid character 'X' in literal true (expecting 'e')",
+            ),
+        ] {
+            assert_eq!(
+                parse_job_token_claims(raw).unwrap_err(),
+                JobTokenError::InvalidClaims(expected.into())
+            );
+        }
+    }
 
     #[test]
     fn job_token_unknown_surrogate_keys_do_not_mask_known_grants() {

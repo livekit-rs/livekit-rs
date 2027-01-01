@@ -11,6 +11,7 @@
 
 pub mod agent;
 pub mod auth;
+mod go_json_scan;
 pub mod cluster_signal;
 pub mod convert;
 pub mod data;
