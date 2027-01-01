@@ -6652,11 +6652,15 @@ fn stored_api_view_keeps_private_native_dimensions_until_real_participant_change
     );
     assert_eq!(room.participant_store_revision(), published);
     assert_eq!(room.list_participants_stored()[0].tracks[0].width, 0);
-    assert!(
-        room.take_effects()
-            .iter()
-            .all(|e| matches!(e, Effect::Media(MediaCommand::UpdatePublishedTrack { .. })))
-    );
+    // Go UpdateVideoSize emits a telemetry snapshot and updates the media
+    // receiver without publishing a participant change to the store or SDK.
+    let expected = room.get_participant(&identity).unwrap().tracks[0].clone();
+    assert!(matches!(
+        room.take_effects().as_slice(),
+        [Effect::TrackPublishedUpdate(event), Effect::Media(MediaCommand::UpdatePublishedTrack { track })]
+            if event.participant == publisher.sid && event.track == expected
+                && track.sid == expected.sid && track.dimensions == (640, 360)
+    ));
     // A no-op update and a normal batch flush cannot turn private receiver changes into store writes.
     room.api_update_participant(&identity, "", "", &BTreeMap::new(), None, now)
         .unwrap();

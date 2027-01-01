@@ -1694,10 +1694,14 @@ mod webhook_series_tests {
 
         let stats = Arc::new(WebhookStats::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Start sampling once each writer has published its first observation.
+        // Otherwise all four initial samples can precede thread creation.
+        let started = Arc::new(std::sync::Barrier::new(THREADS + 1));
         let scraper = {
-            let (stats, stop, seen) = (Arc::clone(&stats), Arc::clone(&stop), Arc::clone(&seen));
+            let (stats, stop) = (Arc::clone(&stats), Arc::clone(&stop));
+            let started = Arc::clone(&started);
             std::thread::spawn(move || {
+                started.wait();
                 let mut scrapes = 0usize;
                 let mut last = (0u64, 0u64);
                 loop {
@@ -1711,10 +1715,8 @@ mod webhook_series_tests {
                         }
                     };
                     scrapes += 1;
-                    if scrapes <= 4 {
-                        seen.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push(observed.count);
+                    if scrapes == 1 {
+                        assert!(observed.count >= THREADS as u64);
                     }
                     if let Err(why) = observed.check() {
                         stop.store(true, Ordering::Relaxed);
@@ -1740,6 +1742,7 @@ mod webhook_series_tests {
         let producers: Vec<_> = (0..THREADS)
             .map(|thread| {
                 let (stats, stop) = (Arc::clone(&stats), Arc::clone(&stop));
+                let started = Arc::clone(&started);
                 std::thread::spawn(move || {
                     for round in 0..ROUNDS {
                         if stop.load(Ordering::Relaxed) {
@@ -1747,6 +1750,9 @@ mod webhook_series_tests {
                         }
                         stats.record_queue_length(DEPTHS[(round + thread) % DEPTHS.len()]);
                         stats.inc_send_outcome(round % 2 == 0);
+                        if round == 0 {
+                            started.wait();
+                        }
                     }
                 })
             })
@@ -1763,12 +1769,6 @@ mod webhook_series_tests {
             "only {scrapes} scrapes overlapped {} observations, so the legs never ran \
              concurrently",
             THREADS * ROUNDS
-        );
-        let first_counts = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        assert!(
-            first_counts.iter().any(|count| *count > 0),
-            "every scrape saw an empty family, so the scrape loop never observed traffic: \
-             {first_counts:?}"
         );
         let final_block = {
             let mut block = String::new();
