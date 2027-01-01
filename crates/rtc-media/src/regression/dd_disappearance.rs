@@ -313,6 +313,12 @@ fn case(codec: Codec, timing_enabled: bool, startup_missing: bool, require_origi
                 .iter()
                 .all(|(_, _, peer, _)| peer.is_connected());
         if ready && !malformed_sent {
+            // Match the Go physical observer's ForceForwardLayerForTest(0, 0).
+            // Cold VP9 acquisition is exercised separately.
+            for (_, down) in engine.downs.iter_mut() {
+                down.current = 0;
+                down.target = 0;
+            }
             let mut malformed = str0m::rtp::ExtensionValues::default();
             malformed
                 .user_values

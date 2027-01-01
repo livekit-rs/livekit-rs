@@ -911,7 +911,14 @@ impl MediaEngine {
                                 !info.primary_ssrcs.as_ref().is_some_and(|next| next.contains(ssrc))
                             })
                     });
-                    if replaced || previous.is_none_or(|old| old.msid_track_id != info.msid_track_id) {
+                    // Pion updates track IDs in place when the negotiated RIDs
+                    // survive. A label-only reoffer must not split an in-flight
+                    // frame on the bound receiver. A removed RID still retires it.
+                    let retained_rids = previous.is_some_and(|old| !old.rids.is_empty())
+                        && self.up_by_mid.contains_key(&(tid, s.mid));
+                    if replaced || previous.is_none_or(|old| {
+                        old.msid_track_id != info.msid_track_id && !retained_rids
+                    }) {
                         receive_epoch_resets.push(s.mid);
                     }
                     // A packet from a surviving RID still belongs to the retired

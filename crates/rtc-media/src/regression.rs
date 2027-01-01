@@ -8784,14 +8784,15 @@ fn publication_sdp_receiver_identity_is_available_before_rtp() {
         assert_eq!(media.mid, mid.to_string());
         assert_eq!(media.msid_track_id, "c63-video");
         assert_eq!(media.mime_type, "video/VP8");
-        let native = engine
-            .transports
-            .get_mut(&tid)
-            .unwrap()
-            .rtc
-            .direct_api()
-            .stream_rx_by_mid(mid, None)
-            .map(|stream| (*stream.ssrc(), stream.rtx().map(|ssrc| *ssrc).unwrap_or(0)));
+        let mut api = engine.transports.get_mut(&tid).unwrap().rtc.direct_api();
+        // The SSRC/FID pair can exist even though a send RID excludes
+        // that unnamed stream from the negotiated MID lookup.
+        let native = api.stream_rx(&primary.into()).map(|stream| {
+            assert_eq!(stream.mid(), mid);
+            (*stream.ssrc(), stream.rtx().map(|ssrc| *ssrc).unwrap_or(0))
+        });
+        let selected = api.stream_rx_by_mid(mid, None).map(|stream| *stream.ssrc());
+        assert_eq!(selected, matches!(case, "declared" | "primary-only").then_some(primary));
         let expected_native = match case {
             "simulcast" | "undeclared" => None,
             "primary-only" => Some((primary, 0)),
@@ -9731,6 +9732,10 @@ fn publication_generation_case(deliver_old: bool, complete: bool) {
     let mut discard = Vec::new();
     engine.drain_events(&mut discard);
     let stale = held_old.unwrap();
+    let before = engine.transports[&tid].rtc.media_traffic_stats().packets_in;
+    assert_eq!(u32::from_be_bytes(stale[8..12].try_into().unwrap()), *old_ssrc);
+    let old_timestamp = u32::from_be_bytes(stale[4..8].try_into().unwrap());
+    assert_eq!(old_timestamp, 90_000);
     now += Duration::from_millis(1);
     if deliver_old {
         engine.handle_datagram(Datagram {
@@ -9745,20 +9750,16 @@ fn publication_generation_case(deliver_old: bool, complete: bool) {
     engine.handle_timeout(now);
     let mut stale_events = Vec::new();
     engine.drain_events(&mut stale_events);
-    let old_received = engine
-        .transports
-        .get_mut(&tid)
-        .unwrap()
-        .rtc
-        .direct_api()
-        .stream_rx(&old_ssrc)
-        .and_then(|stream| stream.last_time())
-        .map(|value| value.numer());
-    eprintln!("generation old_rx_time={old_received:?}");
+    // Transport counts authenticated packets before source admission. Reading
+    // StreamRx::last_time as proof would require a retired source to update
+    // the media clock of the replacement publication.
+    let after = engine.transports[&tid].rtc.media_traffic_stats().packets_in;
+    assert_eq!(after - before, u64::from(deliver_old));
     assert_eq!(
-        old_received,
-        deliver_old.then_some(90_000),
-        "old source must be authenticated exactly when its held packet is delivered"
+        engine.transports.get_mut(&tid).unwrap().rtc.direct_api()
+            .stream_rx(&old_ssrc).and_then(|stream| stream.last_time()),
+        None,
+        "a stale authenticated packet must not advance the retired media clock"
     );
     assert!(
         !stale_events.iter().any(
@@ -14434,7 +14435,11 @@ fn run_quality_and_padding(
                     .find(|p| p.spec().codec == codec)
                     .unwrap()
                     .pt();
-                let mut frame = rid_frame(index, index == 2 && (4000..4350).contains(&tick), tick);
+                // On resume Go accepts the first available keyframe. Keep all
+                // RIDs sending, with the high RID providing the resume keyframe.
+                let delta = (index == 2 && (4000..4350).contains(&tick))
+                    || (primary_padding && tick == 1740 && index < 2);
+                let mut frame = rid_frame(index, delta, tick);
                 if codec == str0m::format::Codec::H265
                     && index == 2
                     && (1500..=1560).contains(&tick)
