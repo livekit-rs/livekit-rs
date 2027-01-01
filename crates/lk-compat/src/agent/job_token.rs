@@ -222,8 +222,10 @@ macro_rules! read_grants {
             }
             fn visit_map<M: serde::de::MapAccess<'de>>(mut self, mut map: M) -> Result<$name, M::Error> {
                 use serde::de::Error;
-                while let Some(key) = map.next_key::<String>()? {
-                    let raw = map.next_value::<&Raw>()?;
+                // Repair unpaired UTF-16 escapes only in the key. The roomConfig
+                // value must reach its protobuf decoder unchanged.
+                while let Some((key, raw)) = map.next_entry::<&Raw, &Raw>()? {
+                    let key: String = decode_text(key.get().as_bytes()).map_err(M::Error::custom)?;
                     $(
                         if grant_name_matches(&key, stringify!($field)) {
                             self.0.$field.apply(raw,&format!("{}.{}",self.1,key)).map_err(|e|M::Error::custom(grant_error_message(e)))?;
@@ -592,6 +594,22 @@ fn build_job_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_token_unknown_surrogate_keys_do_not_mask_known_grants() {
+        let g = parse_job_token_claims(
+            r#"{"\ud800":true,"identity":"alice","video":{"\udc00":false,"roomJoin":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(g.identity, "alice");
+        assert!(g.video.unwrap().room_join);
+        assert_eq!(
+            parse_job_token_claims(r#"{"video":{"\ud800":null,"agent":true}}"#)
+                .unwrap_err()
+                .to_string(),
+            "claim not allowed: video.agent"
+        );
+    }
 
     #[test]
     fn job_token_attributes_report_first_invalid_entry_in_wire_order() {
