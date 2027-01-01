@@ -4,20 +4,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::OnceLock;
-use prost_reflect::MessageDescriptor;
-use crate::twirp::decode_budget;
 
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
 use lk_protocol::livekit as pb;
 #[cfg(test)]
 use prost::Message as _;
+use prost_reflect::MessageDescriptor;
 use rtc_core::ids::*;
 use rtc_core::permission::Grants;
-use rtc_core::transport_fallback::IcePreference;
 use rtc_core::session::{AddTrack, ClientMeta, JoinParams, SimulcastCodecRequest};
+use rtc_core::transport_fallback::IcePreference;
 
 use crate::convert;
+use crate::twirp::decode_budget;
 
 /// `http.DefaultMaxHeaderBytes`: limit for the decoded/decompressed join request.
 const JOIN_REQUEST_MAX: usize = 1 << 20;
@@ -305,7 +305,6 @@ pub fn parse_join(
     })
 }
 
-/// Go's trigger for the retired `publish=<suffix>` clause: the value is read only while the query has
 /// no non-empty `join_request` (`rtcservice.go:161-167`) and refused when non-empty (`utils.go:432`).
 /// `join_request` is already filtered non-empty by [`parse_join`], so `single_pc` *is* that condition —
 /// an absent or empty `join_request` both reach the clause, a valid one suppresses it.
@@ -1533,25 +1532,9 @@ mod publish_retirement_tests {
     }
 }
 
-#[test]
-fn dtls_sdk_ingress_preserves_only_bounded_future_values() {
-    use rtc_core::session::SdkKind;
-    for (raw, expected) in [
-        (-1, SdkKind::Unknown),
-        (0, SdkKind::Unknown),
-        (20, SdkKind::Other(20)),
-        (46, SdkKind::Other(46)),
-        (47, SdkKind::Unknown),
-    ] {
-        let mut client = ClientMeta {
-            sdk: convert::sdk_from_proto(raw),
-            ..Default::default()
-        };
-        augment_client_info(&mut client, &HeaderMap::new(), None);
-        assert_eq!(client.sdk, expected);
-    }
-}
-
+/// Go walks the join message structurally (`rtcservice.go:196/212`), and the gzip arm is what makes the
+/// walk observable on Rust: the uncompressed arm needs ≥262 144 wire bytes, where Rust's HTTP/1 layer
+/// answers 414/431 before `decode_join_request` runs (SPEC-0079 u1l, `out/join-wrap.json`).
 #[cfg(test)]
 mod join_budget_tests {
     use super::*;
@@ -1733,5 +1716,180 @@ mod join_budget_tests {
         let raw = base64::engine::general_purpose::URL_SAFE.encode([0x0b, 0x0c]);
         let err = decode_join_request(&raw).unwrap_err();
         assert_eq!(err.body, "cannot unmarshal wrapped join request");
+    }
+}
+
+#[cfg(test)]
+/// The v1.14.1 join ingress for `last_pong_timestamp`, whose only consumer is the resume look-back
+/// (`participant_signal.go:294-329`). Go assigns it unconditionally on both branches
+/// (`rtcservice.go:267` query, `:307` `JoinRequest`) with `0 means not known`, and `ParseInt` leaves 0
+/// on a malformed value — so absence, `0`, a negative and an unparseable number all reach the same
+/// "unknown" state, while a *future* stamp stays known and is neutralised by the consumer's `Before`
+/// test. Whether the value participates at all is decided by `pi.Reconnect`, not by the parser.
+mod last_pong_ingress_tests {
+    use super::*;
+    use rtc_core::permission::VideoGrant;
+
+    fn grants() -> Grants {
+        Grants {
+            identity: "pong-user".into(),
+            video: VideoGrant {
+                room_join: true,
+                room: "pong-room".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn from_query(pairs: &[(&str, &str)]) -> JoinParams {
+        let query = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect::<HashMap<String, String>>();
+        parse_join(
+            Some(grants()),
+            &query,
+            &HeaderMap::new(),
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .params
+    }
+
+    fn from_join_request(raw: i64, reconnect: bool) -> JoinParams {
+        let jr = pb::JoinRequest {
+            last_pong_timestamp: raw,
+            reconnect,
+            client_info: Some(pb::ClientInfo {
+                sdk: 1,
+                protocol: 16,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wrapped = pb::WrappedJoinRequest {
+            compression: pb::wrapped_join_request::Compression::None as i32,
+            join_request: jr.encode_to_vec(),
+        };
+        let query = HashMap::from([(
+            "join_request".into(),
+            base64::engine::general_purpose::URL_SAFE.encode(wrapped.encode_to_vec()),
+        )]);
+        parse_join(Some(grants()), &query, &HeaderMap::new(), None, true, true)
+            .unwrap()
+            .params
+    }
+
+    fn secs_ago(secs: u64) -> String {
+        (rtc_core::util::unix_ms() - i64::try_from(secs * 1_000).unwrap()).to_string()
+    }
+
+    /// The age is read from the wall clock, so a cell can only bound it.
+    fn aged(age: Option<std::time::Duration>, secs: u64) -> bool {
+        age.is_some_and(|a| {
+            a >= std::time::Duration::from_secs(secs)
+                && a < std::time::Duration::from_secs(secs + 1)
+        })
+    }
+
+    #[test]
+    fn a_query_stamp_becomes_an_age_and_absence_stays_unknown() {
+        assert_eq!(
+            from_query(&[("room", "pong-room"), ("protocol", "16")]).last_pong_age(),
+            None,
+            "no parameter at all"
+        );
+        // rtcservice.go ignores ParseInt's error. Positive overflow saturates
+        // to MaxInt64, a future timestamp with a known age of zero.
+        assert_eq!(
+            last_pong_age_raw("99999999999999999999999"),
+            Some(std::time::Duration::ZERO)
+        );
+        for raw in ["0", "-5", "", "abc", "1.5"] {
+            assert_eq!(
+                last_pong_age_raw(raw),
+                None,
+                "{raw:?}: Go's ParseInt yields 0, which the consumer treats as not known"
+            );
+        }
+        assert!(
+            aged(
+                from_query(&[
+                    ("room", "pong-room"),
+                    ("protocol", "16"),
+                    ("last_pong_timestamp", &secs_ago(8))
+                ])
+                .last_pong_age(),
+                8
+            ),
+            "a stamp 8 s old is an 8 s age"
+        );
+    }
+
+    /// Helper for the malformed-value table, which has to go through the same parse as the query.
+    fn last_pong_age_raw(raw: &str) -> Option<std::time::Duration> {
+        from_query(&[
+            ("room", "pong-room"),
+            ("protocol", "16"),
+            ("last_pong_timestamp", raw),
+        ])
+        .last_pong_age()
+    }
+
+    #[test]
+    fn a_join_request_stamp_is_parsed_without_the_reconnect_flag() {
+        // Go fills `pi.LastPongTimestamp` before it looks at `pi.Reconnect` (`rtcservice.go:305-307`);
+        // a resume is what reads it, and that is `join.rs`'s decision, not the parser's.
+        assert!(aged(
+            from_join_request(rtc_core::util::unix_ms() - 4_000, false).last_pong_age(),
+            4
+        ));
+        assert!(aged(
+            from_join_request(rtc_core::util::unix_ms() - 4_000, true).last_pong_age(),
+            4
+        ));
+        assert_eq!(from_join_request(0, true).last_pong_age(), None);
+        assert_eq!(from_join_request(-1, true).last_pong_age(), None);
+    }
+
+    #[test]
+    fn a_stamp_from_the_future_or_the_far_past_is_clamped_not_wrapped() {
+        // `time.UnixMilli(future)` is simply not `Before(lastSignalAt)`, and an enormous value cannot
+        // overflow a duration. Both must degrade to the signal-only window, never to a huge look-back.
+        let future = from_join_request(rtc_core::util::unix_ms() + 60_000, true);
+        assert_eq!(future.last_pong_age(), Some(std::time::Duration::ZERO));
+        assert_eq!(
+            from_join_request(i64::MAX, true).last_pong_age(),
+            Some(std::time::Duration::ZERO),
+            "a far-future stamp clamps to zero age"
+        );
+        assert!(
+            from_join_request(1, true).last_pong_age()
+                > Some(std::time::Duration::from_secs(60 * 60 * 24 * 365 * 50)),
+            "an epoch-era stamp is a very long age, never a wrapped or saturating-to-zero one"
+        );
+        assert_eq!(from_join_request(i64::MIN, true).last_pong_age(), None);
+    }
+}
+
+#[test]
+fn dtls_sdk_ingress_preserves_only_bounded_future_values() {
+    use rtc_core::session::SdkKind;
+    for (raw, expected) in [
+        (-1, SdkKind::Unknown),
+        (0, SdkKind::Unknown),
+        (20, SdkKind::Other(20)),
+        (46, SdkKind::Other(46)),
+        (47, SdkKind::Unknown),
+    ] {
+        let mut client = ClientMeta {
+            sdk: convert::sdk_from_proto(raw),
+            ..Default::default()
+        };
+        augment_client_info(&mut client, &HeaderMap::new(), None);
+        assert_eq!(client.sdk, expected);
     }
 }

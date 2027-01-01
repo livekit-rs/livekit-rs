@@ -244,6 +244,17 @@ where
 
         // SAFETY: ReadBuf and poll_read promise not to set any uninitialized
         // bytes onto `dst`.
+        #[cfg(feature = "livekit-server-go-read-limit")]
+        let dst = {
+            // `reserve` grows by doubling, so the spare capacity routinely exceeds the `next` the
+            // strategy asked for, and `parse` only tests the head against `max_buf_size` after a read
+            // that left it incomplete: a head longer than the limit can therefore arrive whole and
+            // parse anyway. Reading at most `next` bytes keeps `max_buf_size` the exact bound.
+            let spare = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
+            let n = cmp::min(spare.len(), next);
+            &mut spare[..n]
+        };
+        #[cfg(not(feature = "livekit-server-go-read-limit"))]
         let dst = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
         let mut buf = ReadBuf::uninit(dst);
         match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {

@@ -8174,6 +8174,74 @@ fn rejected_offer_reconnects_sdk_but_returns_matching_error_to_one_shot() {
 }
 
 #[test]
+fn plan_b_publisher_offer_is_refused_like_the_reference_and_never_applied() {
+    use crate::signaling::PLAN_B_SEMANTICS_ERROR;
+    use rtc_core::media_api::MediaCommand;
+    let now = Instant::now();
+    let mut engine = engine(now);
+    // pion's predicate fires on the second SSRC of one mid, so the control differs by exactly
+    // that attribute line: the same offer with a single track must still be applied.
+    let offer = |extra: &str| {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\n\
+             a=ice-pwd:{}\r\na=fingerprint:sha-256 {}\r\na=setup:actpass\r\na=mid:0\r\n\
+             a=sendonly\r\na=rtcp-mux\r\na=rtpmap:96 VP8/90000\r\na=ssrc:7 cname:c{}\r\n",
+            "a".repeat(32),
+            (0..32)
+                .map(|i| format!("{i:02X}"))
+                .collect::<Vec<_>>()
+                .join(":"),
+            extra
+        )
+    };
+    let unified = transport(&mut engine, PcRole::Single, now);
+    engine.on_remote_description(unified, SdpType::Offer, offer(""), 20, now);
+    assert!(
+        engine.transports[&unified].pc_start_pending,
+        "control: a single-track offer is applied"
+    );
+    let plan_b = transport(&mut engine, PcRole::Single, now);
+    let mut events = Vec::new();
+    engine.on_remote_description(
+        plan_b,
+        SdpType::Offer,
+        offer("\r\na=ssrc:8 cname:c"),
+        21,
+        now,
+    );
+    engine.drain_events(&mut events);
+    assert!(
+        !engine.transports[&plan_b].pc_start_pending,
+        "the Plan B offer must not reach accept_offer"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::RemoteDescriptionRejected { .. })),
+        "an ordinary SDK publisher keeps its existing error behaviour"
+    );
+    engine.transports.get_mut(&plan_b).unwrap().spec.one_shot = true;
+    engine.handle_command(
+        MediaCommand::PrepareOneShotOffer {
+            transport: plan_b,
+            sdp: offer("\r\na=ssrc:8 cname:c"),
+            id: 22,
+        },
+        now,
+    );
+    engine.drain_events(&mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e,MediaEvent::RemoteDescriptionRejected{id:22,message,..} if message==PLAN_B_SEMANTICS_ERROR))
+            .count(),
+        1,
+        "the WHIP receipt carries the reference error text verbatim"
+    );
+}
+
+#[test]
 fn one_shot_real_ice_restart_reuses_transport_and_adopts_native_ufrag() {
     use rtc_core::media_api::MediaCommand;
     let now = Instant::now();

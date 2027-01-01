@@ -67,6 +67,13 @@ subdirectory = false
 from = "capi/include/hyper.h"
 
 [features]
+# Clamp each h1 read to the bytes the read strategy asked for, so `max_buf_size` is an exact bound on an
+# inbound request head rather than a buffer size (see `proto/h1/io.rs`).
+livekit-server-go-read-limit = []
+# Write a refused request head the way Go's `net/http` does -- literal status/`Content-Type`/
+# `Connection: close` plus a body, then FIN and Go's `rstAvoidanceDelay` -- instead of hyper's
+# `content-length: 0` answer that an over-limit head then loses to an RST (see `proto/h1/role.rs`).
+livekit-server-go-refusal-writes = ["tokio/time"]
 capi = []
 client = [
     "dep:want",

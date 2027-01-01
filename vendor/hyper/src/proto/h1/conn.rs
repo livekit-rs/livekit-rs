@@ -3,6 +3,8 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::marker::{PhantomData, Unpin};
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+use std::sync::Arc;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 #[cfg(feature = "server")]
@@ -69,6 +71,10 @@ where
                 date_header: true,
                 #[cfg(feature = "server")]
                 timer: Time::Empty,
+                #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+                go_refusal_dwell: None,
+            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            go_refusal_close: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -876,6 +882,37 @@ where
             if self.has_h2_prefix() {
                 return Err(crate::Error::new_version_h2());
             }
+            // LiveKit/Go parity: write the refusal bytes the way `net/http` does -- literal onto the
+            // socket, no `Date`, no `Content-Length`, body repeating the status text -- instead of
+            // letting the response encoder produce `content-length: 0` with nothing to read.
+            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            if T::is_server() {
+                if let Some(refusal) =
+                    super::role::go_refusal_bytes(&err, self.io.read_buf())
+                {
+                    self.state.go_refusal_close = true;
+                    if refusal.half_close_and_wait {
+                        // Go's `serve` runs on a goroutine with the runtime's own timer; hyper's
+                        // h1 `Conn` starts with `Time::Empty` unless a timeout was configured, and
+                        // `Time::sleep_until` panics there. This arm is only reached inside a polled
+                        // task, so tokio's timer is available and is installed on the state.
+                        if matches!(self.state.timer, Time::Empty) {
+                            self.state.timer =
+                                Time::Timer(Arc::new(crate::rt::GoRefusalTimer::default()));
+                        }
+                        let dwell = self
+                            .state
+                            .timer
+                            .sleep_until(self.state.timer.now() + Duration::from_millis(500));
+                        self.state.go_refusal_dwell = Some(dwell);
+                    }
+                    self.io.buffer(EncodedBuf::raw(refusal.bytes));
+                    self.state.error = Some(err);
+                    // Go returns from the read loop here: nothing else is read or written.
+                    self.state.close();
+                    return Ok(());
+                }
+            }
             if let Some(msg) = T::on_error(&err) {
                 // Drop the cached headers so as to not trigger a debug
                 // assert in `write_head`...
@@ -895,6 +932,45 @@ where
         self.try_keep_alive(cx);
         trace!("flushed({}): {:?}", T::LOG, self.state);
         Poll::Ready(Ok(()))
+    }
+
+    /// Finish a raw head refusal: flush it, send the FIN, then hold the connection open for Go's
+    /// `rstAvoidanceDelay`. Dropping straight away would RST over the client's still-arriving request
+    /// bytes, and a client that has not read the response yet loses it with them.
+    #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+    pub(crate) fn poll_go_refusal_close(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.state.go_refusal_close {
+            return Poll::Ready(());
+        }
+        // A request-line failure leaves the rest of the head unread: `net/http` had already pulled it
+        // into its bufio, so its plain `conn.close()` is a FIN, while a BSD `close()` over received
+        // bytes the application never read answers the client with an RST -- the case Go names in the
+        // comment above `rstAvoidanceDelay`. Reading what the client already sent is therefore what
+        // makes the tail observable as Go's, and it is bounded so a client that keeps writing cannot
+        // pin the task here.
+        for _ in 0..8 {
+            if self.io.read_buf().len() >= 64 * 1024 {
+                break;
+            }
+            match self.io.poll_read_from_io(cx) {
+                Poll::Ready(Ok(0)) | Poll::Pending | Poll::Ready(Err(_)) => break,
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        // Every Go arm ends with `conn.close()`, which is a FIN while nothing is unread; dropping the
+        // socket instead lets the kernel answer the client's next read with an RST. The upgrade path
+        // never reaches `poll_shutdown`, so the half-close is issued here.
+        if self.io.poll_shutdown(cx).is_pending() {
+            return Poll::Pending;
+        }
+        if let Some(dwell) = self.state.go_refusal_dwell.as_mut() {
+            if Pin::new(dwell).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
+        self.state.go_refusal_dwell = None;
+        self.state.go_refusal_close = false;
+        Poll::Ready(())
     }
 
     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1001,6 +1077,12 @@ struct State {
     date_header: bool,
     #[cfg(feature = "server")]
     timer: Time,
+    /// Go's `rstAvoidanceDelay` wait after a raw head refusal has been half-closed, so the client
+    /// takes the response before the socket goes away under the request bytes it is still sending.
+    #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+    go_refusal_dwell: Option<Pin<Box<dyn Sleep>>>,
+    #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+    go_refusal_close: bool,
     preserve_header_case: bool,
     #[cfg(feature = "ffi")]
     preserve_header_order: bool,

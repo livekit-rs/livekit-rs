@@ -13,8 +13,9 @@ use std::{net::UdpSocket, time::Duration};
 
 use bytes::Bytes;
 use lk_webtransport::{
-    Accepted, ServerTls, WtClient, WtServerConnection, client_config, client_endpoint, connect,
-    endpoint, server_config, upgrade_connect,
+    Accepted, ServerTls, WtClient, WtServerConnection, client_config, client_config_insecure,
+    client_endpoint, connect, endpoint, server_config, server_config_with_max_streams,
+    upgrade_connect, worker_receive_windows,
 };
 use rtc_tls::rustls::{
     RootCertStore,
@@ -452,4 +453,120 @@ async fn webtransport_extra_stream_reset_keeps_session_alive() {
         .await
         .expect("server deadline")
         .expect("server task");
+}
+
+/// Go pins a worker session's receive credit in
+/// `WebTransportServer.ConfigureReceiveWindows` (`pkg/service/webtransport.go:259`), which
+/// `InitializeServer` calls unconditionally whenever the listener is enabled (`server.go:199`).
+/// The arithmetic is `streamWindow = 256 KiB`, `receiveBudget = (maxStreams + 1) * streamWindow`
+/// and `connectionWindow = receiveBudget / 0.75`, with `maxStreams` defaulting to
+/// `endpoint.DefaultMaxStreams` (256) and clamped to `limits.MaxWorkerSessionStreams` (1024).
+/// The `/ 0.75` headroom is what keeps streams the node is not reading from consuming the
+/// control stream's credit, because quic-go replenishes connection credit only after a quarter
+/// of the window has been read.
+#[test]
+fn worker_receive_window_arithmetic_matches_go() {
+    let window = 256 << 10;
+    assert_eq!(
+        worker_receive_windows(0),
+        (window, 89_828_011),
+        "unset agents.endpoints.max_streams takes endpoint.DefaultMaxStreams=256"
+    );
+    assert_eq!(
+        worker_receive_windows(2),
+        (window, 1_048_576),
+        "Go webtransport_test.go:91 asserts 4*(256<<10)"
+    );
+    assert_eq!(
+        worker_receive_windows(u32::MAX),
+        (window, 358_263_467),
+        "Go clamps to limits.MaxWorkerSessionStreams before sizing"
+    );
+    assert_eq!(worker_receive_windows(1), (window, 699_051));
+}
+
+/// Push `streams` client-initiated bidi streams at a server that never reads any of them and
+/// return the byte count each one reaches before its write pends. That count is the advertised
+/// window, measured on the wire rather than read back out of a config struct Quinn does not
+/// expose.
+async fn blocked_stream_bytes(max_streams: u32, streams: usize) -> Vec<usize> {
+    let (socket, addr) = bound_socket();
+    let tls = ServerTls::new(
+        vec![
+            CertificateDer::from_pem_slice(LEAF).unwrap(),
+            CertificateDer::from_pem_slice(INTERMEDIATE).unwrap(),
+        ],
+        PrivateKeyDer::from_pem_slice(LEAF_KEY).unwrap(),
+    );
+    let scfg =
+        server_config_with_max_streams(&tls, b"credit-token-master-key-0123456789", max_streams)
+            .unwrap();
+    let server = endpoint(scfg, b"credit-reset-key", socket).unwrap();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let held = tokio::spawn(async move {
+        let incoming = server.accept().await.expect("quic accept");
+        let conn = incoming.await.expect("quic handshake");
+        // Deliberately no stream is ever read: this is the "endpoint streams the node is not
+        // reading" case the reservation is for. The connection must stay up while the client
+        // writes, so teardown waits for the client's signal.
+        let _ = tokio::time::timeout(Duration::from_secs(60), &mut done_rx).await;
+        drop(conn);
+    });
+
+    let client_socket = UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+    client_socket
+        .set_nonblocking(true)
+        .expect("nonblocking for tokio");
+    let client = client_endpoint(
+        client_config_insecure().expect("insecure client config"),
+        b"credit-client-reset-key",
+        client_socket,
+    )
+    .expect("client endpoint");
+    let conn = client
+        .connect(addr, "localhost")
+        .expect("connect")
+        .await
+        .expect("client handshake");
+
+    let chunk = vec![7u8; 16 << 10];
+    let mut out = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        let (mut tx, _rx) = conn.open_bi().await.expect("open_bi");
+        let mut total = 0usize;
+        loop {
+            match tokio::time::timeout(Duration::from_millis(750), tx.write(&chunk)).await {
+                Ok(Ok(n)) => total += n,
+                Ok(Err(e)) => panic!("write on a held session failed: {e}"),
+                Err(_) => break,
+            }
+        }
+        out.push(total);
+    }
+
+    drop(conn);
+    let _ = done_tx.send(());
+    tokio::time::timeout(Duration::from_secs(20), held)
+        .await
+        .expect("server task deadline")
+        .expect("server task");
+    out
+}
+
+/// The same measurement the arithmetic describes: a worker session sized for 2 endpoint streams
+/// advertises 256 KiB per stream and 1 MiB for the connection, so four streams fill the session
+/// and a fifth gets nothing, while the default sizing pins every stream at 256 KiB instead of
+/// Quinn's 1_250_000-byte default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_session_advertises_go_receive_credit() {
+    let window = 256 << 10;
+    let narrow = blocked_stream_bytes(2, 5).await;
+    assert_eq!(
+        narrow,
+        vec![window; 4].into_iter().chain([0]).collect::<Vec<_>>(),
+        "connection credit must stop at (2+1)*window/0.75 while each stream keeps its own window"
+    );
+
+    let wide = blocked_stream_bytes(0, 2).await;
+    assert_eq!(wide, vec![window; 2], "default stream credit is 256 KiB");
 }

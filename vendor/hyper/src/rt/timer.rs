@@ -141,3 +141,45 @@ mod private {
     #![allow(missing_debug_implementations)]
     pub struct Sealed;
 }
+
+/// The timer for Go's post-refusal half-close dwell.
+///
+/// `Time::Empty` cannot sleep, and hyper only installs a `Timer` when a timeout option is configured.
+/// Go's `closeWriteAndWait` waits `rstAvoidanceDelay` between FIN and close, so the refusal arm needs a
+/// timer of its own; this is the `tokio::time` adapter from the module documentation, kept private and
+/// behind the parity feature.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+#[derive(Debug, Default)]
+pub(crate) struct GoRefusalTimer;
+
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+pub(crate) struct GoRefusalSleep {
+    inner: Pin<Box<tokio::time::Sleep>>,
+}
+
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+impl std::future::Future for GoRefusalSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+impl Sleep for GoRefusalSleep {}
+
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+impl Timer for GoRefusalTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        Box::pin(GoRefusalSleep {
+            inner: Box::pin(tokio::time::sleep(duration)),
+        })
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        Box::pin(GoRefusalSleep {
+            inner: Box::pin(tokio::time::sleep_until(deadline.into())),
+        })
+    }
+}

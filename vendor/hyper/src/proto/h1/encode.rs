@@ -55,6 +55,10 @@ enum BufKind<B> {
     Chunked(Chain<Chain<ChunkSize, B>, StaticBuf>),
     ChunkedEnd(StaticBuf),
     Trailers(Chain<Chain<StaticBuf, Bytes>, StaticBuf>),
+    // Go writes a refused request head verbatim, without the framing headers an
+    // `Encoder` would add, so it enters the write queue as bare bytes.
+    #[cfg(feature = "livekit-server-go-refusal-writes")]
+    Raw(StaticBuf),
 }
 
 impl Encoder {
@@ -297,6 +301,8 @@ where
             BufKind::Chunked(b) => b.remaining(),
             BufKind::ChunkedEnd(b) => b.remaining(),
             BufKind::Trailers(b) => b.remaining(),
+            #[cfg(feature = "livekit-server-go-refusal-writes")]
+            BufKind::Raw(b) => b.remaining(),
         }
     }
 
@@ -308,6 +314,8 @@ where
             BufKind::Chunked(b) => b.chunk(),
             BufKind::ChunkedEnd(b) => b.chunk(),
             BufKind::Trailers(b) => b.chunk(),
+            #[cfg(feature = "livekit-server-go-refusal-writes")]
+            BufKind::Raw(b) => b.chunk(),
         }
     }
 
@@ -319,6 +327,8 @@ where
             BufKind::Chunked(b) => b.advance(cnt),
             BufKind::ChunkedEnd(b) => b.advance(cnt),
             BufKind::Trailers(b) => b.advance(cnt),
+            #[cfg(feature = "livekit-server-go-refusal-writes")]
+            BufKind::Raw(b) => b.advance(cnt),
         }
     }
 
@@ -330,6 +340,8 @@ where
             BufKind::Chunked(b) => b.chunks_vectored(dst),
             BufKind::ChunkedEnd(b) => b.chunks_vectored(dst),
             BufKind::Trailers(b) => b.chunks_vectored(dst),
+            #[cfg(feature = "livekit-server-go-refusal-writes")]
+            BufKind::Raw(b) => b.chunks_vectored(dst),
         }
     }
 }
@@ -397,6 +409,15 @@ impl fmt::Write for ChunkSize {
         debug_assert!(u8::try_from(num.len()).is_ok());
         self.len += num.len() as u8; // safe because bytes is never bigger than 255
         Ok(())
+    }
+}
+
+impl<B: Buf> EncodedBuf<B> {
+    #[cfg(feature = "livekit-server-go-refusal-writes")]
+    pub(crate) fn raw(bytes: StaticBuf) -> EncodedBuf<B> {
+        EncodedBuf {
+            kind: BufKind::Raw(bytes),
+        }
     }
 }
 

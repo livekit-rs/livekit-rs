@@ -1,0 +1,608 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -67,6 +67,13 @@
+ from = "capi/include/hyper.h"
+ 
+ [features]
++# Clamp each h1 read to the bytes the read strategy asked for, so `max_buf_size` is an exact bound on an
++# inbound request head rather than a buffer size (see `proto/h1/io.rs`).
++livekit-server-go-read-limit = []
++# Write a refused request head the way Go's `net/http` does -- literal status/`Content-Type`/
++# `Connection: close` plus a body, then FIN and Go's `rstAvoidanceDelay` -- instead of hyper's
++# `content-length: 0` answer that an over-limit head then loses to an RST (see `proto/h1/role.rs`).
++livekit-server-go-refusal-writes = ["tokio/time"]
+ capi = []
+ client = [
+     "dep:want",
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -103,6 +103,24 @@
+     Status,
+     #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
+     Internal,
++    /// The head parsed, but Go's own `readRequest` checks on its `Host` header refuse it.
++    ///
++    /// Only reachable with `livekit-server-go-refusal-writes`, whose raw writer answers with the
++    /// bytes `net/http` puts on the socket for these arms.
++    #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
++    GoHost(GoHostFault),
++}
++
++/// Which of Go's `Host` checks refused the request.
++#[derive(Debug, Clone, Copy)]
++#[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
++pub(crate) enum GoHostFault {
++    /// No `Host` header at all on an HTTP/1.1 request that is neither CONNECT nor an h2 upgrade.
++    Missing,
++    /// Exactly one `Host`, holding a byte outside `httpguts.validHostByte`.
++    Malformed,
++    /// More than one `Host` header.
++    Multiple,
+ }
+ 
+ #[derive(Debug)]
+@@ -523,6 +541,12 @@
+             }
+             #[cfg(any(feature = "http1", feature = "http2"))]
+             Kind::Parse(Parse::TooLarge) => "message head is too large",
++            #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            Kind::Parse(Parse::GoHost(GoHostFault::Missing)) => "missing required Host header",
++            #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            Kind::Parse(Parse::GoHost(GoHostFault::Malformed)) => "malformed Host header",
++            #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            Kind::Parse(Parse::GoHost(GoHostFault::Multiple)) => "too many Host headers",
+             Kind::Parse(Parse::Status) => "invalid HTTP status-code parsed",
+             #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
+             Kind::Parse(Parse::Internal) => {
+--- a/src/proto/h1/conn.rs
++++ b/src/proto/h1/conn.rs
+@@ -3,6 +3,8 @@
+ use std::future::Future;
+ use std::io;
+ use std::marker::{PhantomData, Unpin};
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++use std::sync::Arc;
+ use std::pin::Pin;
+ use std::task::{Context, Poll};
+ #[cfg(feature = "server")]
+@@ -69,6 +71,10 @@
+                 date_header: true,
+                 #[cfg(feature = "server")]
+                 timer: Time::Empty,
++                #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++                go_refusal_dwell: None,
++            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            go_refusal_close: false,
+                 preserve_header_case: false,
+                 #[cfg(feature = "ffi")]
+                 preserve_header_order: false,
+@@ -876,6 +882,37 @@
+             if self.has_h2_prefix() {
+                 return Err(crate::Error::new_version_h2());
+             }
++            // LiveKit/Go parity: write the refusal bytes the way `net/http` does -- literal onto the
++            // socket, no `Date`, no `Content-Length`, body repeating the status text -- instead of
++            // letting the response encoder produce `content-length: 0` with nothing to read.
++            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            if T::is_server() {
++                if let Some(refusal) =
++                    super::role::go_refusal_bytes(&err, self.io.read_buf())
++                {
++                    self.state.go_refusal_close = true;
++                    if refusal.half_close_and_wait {
++                        // Go's `serve` runs on a goroutine with the runtime's own timer; hyper's
++                        // h1 `Conn` starts with `Time::Empty` unless a timeout was configured, and
++                        // `Time::sleep_until` panics there. This arm is only reached inside a polled
++                        // task, so tokio's timer is available and is installed on the state.
++                        if matches!(self.state.timer, Time::Empty) {
++                            self.state.timer =
++                                Time::Timer(Arc::new(crate::rt::GoRefusalTimer::default()));
++                        }
++                        let dwell = self
++                            .state
++                            .timer
++                            .sleep_until(self.state.timer.now() + Duration::from_millis(500));
++                        self.state.go_refusal_dwell = Some(dwell);
++                    }
++                    self.io.buffer(EncodedBuf::raw(refusal.bytes));
++                    self.state.error = Some(err);
++                    // Go returns from the read loop here: nothing else is read or written.
++                    self.state.close();
++                    return Ok(());
++                }
++            }
+             if let Some(msg) = T::on_error(&err) {
+                 // Drop the cached headers so as to not trigger a debug
+                 // assert in `write_head`...
+@@ -895,6 +932,45 @@
+         self.try_keep_alive(cx);
+         trace!("flushed({}): {:?}", T::LOG, self.state);
+         Poll::Ready(Ok(()))
++    }
++
++    /// Finish a raw head refusal: flush it, send the FIN, then hold the connection open for Go's
++    /// `rstAvoidanceDelay`. Dropping straight away would RST over the client's still-arriving request
++    /// bytes, and a client that has not read the response yet loses it with them.
++    #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++    pub(crate) fn poll_go_refusal_close(&mut self, cx: &mut Context<'_>) -> Poll<()> {
++        if !self.state.go_refusal_close {
++            return Poll::Ready(());
++        }
++        // A request-line failure leaves the rest of the head unread: `net/http` had already pulled it
++        // into its bufio, so its plain `conn.close()` is a FIN, while a BSD `close()` over received
++        // bytes the application never read answers the client with an RST -- the case Go names in the
++        // comment above `rstAvoidanceDelay`. Reading what the client already sent is therefore what
++        // makes the tail observable as Go's, and it is bounded so a client that keeps writing cannot
++        // pin the task here.
++        for _ in 0..8 {
++            if self.io.read_buf().len() >= 64 * 1024 {
++                break;
++            }
++            match self.io.poll_read_from_io(cx) {
++                Poll::Ready(Ok(0)) | Poll::Pending | Poll::Ready(Err(_)) => break,
++                Poll::Ready(Ok(_)) => {}
++            }
++        }
++        // Every Go arm ends with `conn.close()`, which is a FIN while nothing is unread; dropping the
++        // socket instead lets the kernel answer the client's next read with an RST. The upgrade path
++        // never reaches `poll_shutdown`, so the half-close is issued here.
++        if self.io.poll_shutdown(cx).is_pending() {
++            return Poll::Pending;
++        }
++        if let Some(dwell) = self.state.go_refusal_dwell.as_mut() {
++            if Pin::new(dwell).poll(cx).is_pending() {
++                return Poll::Pending;
++            }
++        }
++        self.state.go_refusal_dwell = None;
++        self.state.go_refusal_close = false;
++        Poll::Ready(())
+     }
+ 
+     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+@@ -1001,6 +1077,12 @@
+     date_header: bool,
+     #[cfg(feature = "server")]
+     timer: Time,
++    /// Go's `rstAvoidanceDelay` wait after a raw head refusal has been half-closed, so the client
++    /// takes the response before the socket goes away under the request bytes it is still sending.
++    #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++    go_refusal_dwell: Option<Pin<Box<dyn Sleep>>>,
++    #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++    go_refusal_close: bool,
+     preserve_header_case: bool,
+     #[cfg(feature = "ffi")]
+     preserve_header_order: bool,
+--- a/src/proto/h1/dispatch.rs
++++ b/src/proto/h1/dispatch.rs
+@@ -156,6 +156,10 @@
+         ready!(self.poll_loop(cx))?;
+ 
+         if self.is_done() {
++            // A raw head refusal keeps the connection alive for Go's `rstAvoidanceDelay`, and the
++            // upgrade path never reaches `poll_shutdown`, so this cannot ride on `should_shutdown`.
++            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            ready!(self.conn.poll_go_refusal_close(cx));
+             if let Some(pending) = self.conn.pending_upgrade() {
+                 self.conn.take_error()?;
+                 return Poll::Ready(Ok(Dispatched::Upgrade(pending)));
+--- a/src/proto/h1/encode.rs
++++ b/src/proto/h1/encode.rs
+@@ -55,6 +55,10 @@
+     Chunked(Chain<Chain<ChunkSize, B>, StaticBuf>),
+     ChunkedEnd(StaticBuf),
+     Trailers(Chain<Chain<StaticBuf, Bytes>, StaticBuf>),
++    // Go writes a refused request head verbatim, without the framing headers an
++    // `Encoder` would add, so it enters the write queue as bare bytes.
++    #[cfg(feature = "livekit-server-go-refusal-writes")]
++    Raw(StaticBuf),
+ }
+ 
+ impl Encoder {
+@@ -297,6 +301,8 @@
+             BufKind::Chunked(b) => b.remaining(),
+             BufKind::ChunkedEnd(b) => b.remaining(),
+             BufKind::Trailers(b) => b.remaining(),
++            #[cfg(feature = "livekit-server-go-refusal-writes")]
++            BufKind::Raw(b) => b.remaining(),
+         }
+     }
+ 
+@@ -308,6 +314,8 @@
+             BufKind::Chunked(b) => b.chunk(),
+             BufKind::ChunkedEnd(b) => b.chunk(),
+             BufKind::Trailers(b) => b.chunk(),
++            #[cfg(feature = "livekit-server-go-refusal-writes")]
++            BufKind::Raw(b) => b.chunk(),
+         }
+     }
+ 
+@@ -319,6 +327,8 @@
+             BufKind::Chunked(b) => b.advance(cnt),
+             BufKind::ChunkedEnd(b) => b.advance(cnt),
+             BufKind::Trailers(b) => b.advance(cnt),
++            #[cfg(feature = "livekit-server-go-refusal-writes")]
++            BufKind::Raw(b) => b.advance(cnt),
+         }
+     }
+ 
+@@ -330,6 +340,8 @@
+             BufKind::Chunked(b) => b.chunks_vectored(dst),
+             BufKind::ChunkedEnd(b) => b.chunks_vectored(dst),
+             BufKind::Trailers(b) => b.chunks_vectored(dst),
++            #[cfg(feature = "livekit-server-go-refusal-writes")]
++            BufKind::Raw(b) => b.chunks_vectored(dst),
+         }
+     }
+ }
+@@ -397,6 +409,15 @@
+         debug_assert!(u8::try_from(num.len()).is_ok());
+         self.len += num.len() as u8; // safe because bytes is never bigger than 255
+         Ok(())
++    }
++}
++
++impl<B: Buf> EncodedBuf<B> {
++    #[cfg(feature = "livekit-server-go-refusal-writes")]
++    pub(crate) fn raw(bytes: StaticBuf) -> EncodedBuf<B> {
++        EncodedBuf {
++            kind: BufKind::Raw(bytes),
++        }
+     }
+ }
+ 
+--- a/src/proto/h1/io.rs
++++ b/src/proto/h1/io.rs
+@@ -244,6 +244,17 @@
+ 
+         // SAFETY: ReadBuf and poll_read promise not to set any uninitialized
+         // bytes onto `dst`.
++        #[cfg(feature = "livekit-server-go-read-limit")]
++        let dst = {
++            // `reserve` grows by doubling, so the spare capacity routinely exceeds the `next` the
++            // strategy asked for, and `parse` only tests the head against `max_buf_size` after a read
++            // that left it incomplete: a head longer than the limit can therefore arrive whole and
++            // parse anyway. Reading at most `next` bytes keeps `max_buf_size` the exact bound.
++            let spare = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
++            let n = cmp::min(spare.len(), next);
++            &mut spare[..n]
++        };
++        #[cfg(not(feature = "livekit-server-go-read-limit"))]
+         let dst = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
+         let mut buf = ReadBuf::uninit(dst);
+         match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
+--- a/src/proto/h1/role.rs
++++ b/src/proto/h1/role.rs
+@@ -187,6 +187,10 @@
+                     }
+                     len = parsed_len;
+                     let uri = req.path.expect("httparse completed");
++                    // `MAX_URI_LEN` is hyper's own cap, earlier than the Go-aligned head budget, and the
++                    // same number `http::Uri` enforces on its own path offsets: lifting it here only moves
++                    // the refusal into `http::Uri::from_maybe_shared`. The status is the part Go never
++                    // says, so `go_refusal_bytes` answers it with `net/http`'s plain 400 instead of a 414.
+                     if uri.len() > MAX_URI_LEN {
+                         return Err(Parse::UriTooLong);
+                     }
+@@ -262,6 +266,10 @@
+ 
+         let mut headers = ctx.cached_headers.take().unwrap_or_default();
+         let mut saw_connection_close = false;
++        #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++        let mut host_lines: u8 = 0;
++        #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++        let mut host_bad_bytes = false;
+ 
+         headers.reserve(headers_len);
+ 
+@@ -335,6 +343,15 @@
+                     // Upgrades are only allowed with HTTP/1.1
+                     wants_upgrade = is_http_11;
+                 }
++                #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++                header::HOST => {
++                    // Go counts the raw `Host` lines and validates the single one itself
++                    // (`net/http/server.go:1065-1068`, `request.go:1161`); see `go_host_fault`.
++                    host_lines = host_lines.saturating_add(1);
++                    if !go_valid_host(value.as_bytes()) {
++                        host_bad_bytes = true;
++                    }
++                }
+ 
+                 _ => (),
+             }
+@@ -349,6 +366,23 @@
+             }
+ 
+             headers.append(name, value);
++        }
++
++        // Go's own pre-handler `Host` checks, in the order it applies them: the duplicate count inside
++        // `ReadRequest` (`request.go:1161`), then the absent/malformed pair in `readRequest`
++        // (`server.go:1065-1068`). The `isH2Upgrade` exemption Go grants the missing-Host check needs a
++        // `PRI * HTTP/2.0` request line, which httparse rejects before reaching here.
++        #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++        {
++            if host_lines > 1 {
++                return Err(Parse::GoHost(crate::error::GoHostFault::Multiple));
++            }
++            if host_lines == 0 && is_http_11 && subject.0 != Method::CONNECT {
++                return Err(Parse::GoHost(crate::error::GoHostFault::Missing));
++            }
++            if host_lines == 1 && host_bad_bytes {
++                return Err(Parse::GoHost(crate::error::GoHostFault::Malformed));
++            }
+         }
+ 
+         if is_te && !is_te_chunked {
+@@ -502,6 +536,8 @@
+             | Kind::Parse(Parse::Version) => StatusCode::BAD_REQUEST,
+             Kind::Parse(Parse::TooLarge) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+             Kind::Parse(Parse::UriTooLong) => StatusCode::URI_TOO_LONG,
++            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++            Kind::Parse(Parse::GoHost(_)) => StatusCode::BAD_REQUEST,
+             _ => return None,
+         };
+ 
+@@ -1042,15 +1078,25 @@
+ 
+         // Loop to skip information status code headers (100 Continue, etc).
+         loop {
++            // A high field limit should not allocate two full-size scratch arrays
++            // for every short response. Even an empty field needs "X:\n"; allow
++            // one extra slot for a partial field and keep small heads inline.
++            let header_slots = ctx.h1_max_headers.and_then(|limit| {
++                if limit <= DEFAULT_MAX_HEADERS {
++                    return Some(limit);
++                }
++                let slots = limit.min(buf.len() / 3 + 1);
++                (slots > DEFAULT_MAX_HEADERS).then_some(slots)
++            });
+             let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
+-                match ctx.h1_max_headers {
++                match header_slots {
+                     Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
+                 };
+             let (len, status, reason, version, headers_len) = {
+                 let mut headers: SmallVec<
+                     [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
+-                > = match ctx.h1_max_headers {
++                > = match header_slots {
+                     Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
+                 };
+@@ -1695,6 +1741,174 @@
+ #[inline]
+ fn extend(dst: &mut Vec<u8>, data: &[u8]) {
+     dst.extend_from_slice(data);
++}
++
++// ===== LiveKit/Go parity: the refusal a Go node writes for an undecodable request head =====
++//
++// `net/http` answers these with `fmt.Fprintf(c.rwc, ...)` inside its read loop
++// (`GOROOT/src/net/http/server.go:2088-2119`, go1.27.4), before any handler exists. That block is
++// literal: a status line, `errorHeaders` (`Content-Type: text/plain; charset=utf-8` plus
++// `Connection: close`), then the same text again as the body -- no `Date`, no `Content-Length`.
++// hyper instead routes the refusal through its response encoder, which writes `content-length: 0`
++// with no body, and then drops the socket; with a head this size still unread in the kernel that
++// close becomes an RST that takes the response with it, so a client that sent an over-limit head
++// sees nothing where Go sees a 431 it can read.
++//
++// Arms are keyed on hyper's parse error, falling back to the head bytes where httparse collapses two
++// of Go's faults into one code: `Error::Version` covers both `HTTP/9.9` (Go: 505) and `HTTP/1.5`
++// (Go: serves it), and `Error::Header` covers both a bad field name (Go: `invalid header name`) and
++// a bad field value (Go: plain 400 from `textproto`).
++
++/// Go's `errTooLarge` arm: `publicErr` is repeated as the body, then `closeWriteAndWait()`.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_431: &[u8] =
++    b"HTTP/1.1 431 Request Header Fields Too Large\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      431 Request Header Fields Too Large";
++/// Go's default arm: `const publicErr = "400 Bad Request"`, written the same way.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_400: &[u8] = b"HTTP/1.1 400 Bad Request\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      400 Bad Request";
++/// Go's `statusError{400, "missing required Host header"}` (`server.go:1068`).
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_400_HOST_MISSING: &[u8] =
++    b"HTTP/1.1 400 Bad Request: missing required Host header\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      400 Bad Request: missing required Host header";
++/// Go's `statusError{400, "malformed Host header"}` (`server.go:1071`).
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_400_HOST_MALFORMED: &[u8] =
++    b"HTTP/1.1 400 Bad Request: malformed Host header\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      400 Bad Request: malformed Host header";
++/// Go's `statusError{400, "invalid header name"}` (`server.go:1075`).
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_400_HEADER_NAME: &[u8] =
++    b"HTTP/1.1 400 Bad Request: invalid header name\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      400 Bad Request: invalid header name";
++/// Go's `isUnsupportedTEError` arm (`server.go:2098-2105`): the reason phrase differs from the body.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_501_TE: &[u8] = b"HTTP/1.1 501 Not Implemented\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      Unsupported transfer encoding";
++/// Go's `statusError{505, "unsupported protocol version"}` from `http1ServerSupportsRequest`.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++const GO_505_VERSION: &[u8] =
++    b"HTTP/1.1 505 HTTP Version Not Supported: unsupported protocol version\
++      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
++      505 HTTP Version Not Supported: unsupported protocol version";
++
++/// The bytes to write, and whether to end the connection the way that Go arm does.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++pub(crate) struct GoRefusal {
++    pub(crate) bytes: &'static [u8],
++    /// Go calls `closeWriteAndWait()` only for `errTooLarge`: half-close (FIN), wait
++    /// `rstAvoidanceDelay` (500 ms) so the client can take the response, then close. Every other arm
++    /// returns straight to the deferred `conn.close()`.
++    pub(crate) half_close_and_wait: bool,
++}
++
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++pub(crate) fn go_refusal_bytes(err: &crate::Error, head: &[u8]) -> Option<GoRefusal> {
++    use crate::error::{GoHostFault, Header, Kind, Parse};
++
++    let (bytes, wait) = match *err.kind() {
++        Kind::Parse(Parse::TooLarge) => (GO_431, true),
++        // Go has no 414 arm at all: `net/http` bounds a target by the same head budget and otherwise
++        // routes it, so the only faithful bytes for hyper's earlier target cap are the default refusal.
++        Kind::Parse(Parse::UriTooLong) => (GO_400, false),
++        Kind::Parse(Parse::Header(Header::TransferEncodingInvalid)) => (GO_501_TE, false),
++        Kind::Parse(Parse::GoHost(GoHostFault::Multiple)) => (GO_400, false),
++        Kind::Parse(Parse::GoHost(GoHostFault::Missing)) => (GO_400_HOST_MISSING, false),
++        Kind::Parse(Parse::GoHost(GoHostFault::Malformed)) => (GO_400_HOST_MALFORMED, false),
++        Kind::Parse(Parse::Version) => (
++            if go_version_unservable(head) { GO_505_VERSION } else { GO_400 },
++            false,
++        ),
++        Kind::Parse(Parse::Header(Header::Token)) => (
++            if go_bad_field_name(head) { GO_400_HEADER_NAME } else { GO_400 },
++            false,
++        ),
++        Kind::Parse(Parse::Method)
++        | Kind::Parse(Parse::Uri)
++        | Kind::Parse(Parse::Header(_)) => (GO_400, false),
++        _ => return None,
++    };
++
++    Some(GoRefusal { bytes, half_close_and_wait: wait })
++}
++
++/// `http1ServerSupportsRequest` (`server.go:1125`): any `HTTP/1.x` is served, anything else with a
++/// well-formed version token gets the 505 arm. A version `textproto` will not read at all
++/// (`HTTP/x.y`) is the plain-400 default instead.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++fn go_version_unservable(head: &[u8]) -> bool {
++    let Some(line) = head.split(|b| *b == b'\n').next() else { return false };
++    let Some(token) = line
++        .split(|b| *b == b' ')
++        .nth(2)
++        .map(|t| if t.last() == Some(&b'\r') { &t[..t.len() - 1] } else { t })
++    else {
++        return false;
++    };
++    // `HTTP/m.m` is the only shape Go's `readHTTPVersion` accepts.
++    if token.len() != 8 || !token.starts_with(b"HTTP/") {
++        return false;
++    }
++    token[5].is_ascii_digit() && token[6] == b'.' && token[7].is_ascii_digit() && token[5] != b'1'
++}
++
++/// Go validates each field name with `httpguts.ValidHeaderFieldName` after `textproto` has already
++/// split the line (`server.go:1073-1075`), so a name holding a space is a `statusError` while an
++/// illegal *value* byte is rejected earlier by `textproto` and lands in the plain-400 default.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++fn go_bad_field_name(head: &[u8]) -> bool {
++    let Some(first) = head.iter().position(|b| *b == b'\n') else { return false };
++    for line in head[first + 1..].split(|b| *b == b'\n') {
++        let line = if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line };
++        if line.is_empty() {
++            break; // end of the head
++        }
++        let Some(colon) = line.iter().position(|b| *b == b':') else {
++            continue; // no colon: `textproto` errors, which is Go's default 400
++        };
++        if line[..colon].iter().all(|b| go_tchar(*b)) {
++            continue;
++        }
++        return true;
++    }
++    false
++}
++
++/// RFC 7230 `tchar`, the set `httpguts.isTokenTable` uses for a field name.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++fn go_tchar(b: u8) -> bool {
++    matches!(
++        b,
++        b'0'..=b'9'
++            | b'a'..=b'z'
++            | b'A'..=b'Z'
++            | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
++            | b'^' | b'_' | b'`' | b'|' | b'~'
++    )
++}
++
++/// `httpguts.ValidHostHeader`: the bytes of `uri-host [ ":" port ]`, kept as a lenient table
++/// (`httplex.go`'s `validHostByte`) rather than a URL parse.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++fn go_valid_host(value: &[u8]) -> bool {
++    value.iter().all(|b| {
++        matches!(
++            b,
++            b'0'..=b'9'
++                | b'a'..=b'z'
++                | b'A'..=b'Z'
++                | b'!' | b'$' | b'%' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'-' | b'.'
++                | b':' | b';' | b'=' | b'[' | b'\'' | b']' | b'_' | b'~'
++        )
++    })
+ }
+ 
+ #[cfg(test)]
+--- a/src/rt/mod.rs
++++ b/src/rt/mod.rs
+@@ -19,6 +19,8 @@
+ 
+ pub use self::io::{Read, ReadBuf, ReadBufCursor, Write};
+ pub use self::timer::{Sleep, Timer};
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++pub(crate) use self::timer::GoRefusalTimer;
+ 
+ /// An executor of futures.
+ ///
+--- a/src/rt/timer.rs
++++ b/src/rt/timer.rs
+@@ -141,3 +141,45 @@
+     #![allow(missing_debug_implementations)]
+     pub struct Sealed;
+ }
++
++/// The timer for Go's post-refusal half-close dwell.
++///
++/// `Time::Empty` cannot sleep, and hyper only installs a `Timer` when a timeout option is configured.
++/// Go's `closeWriteAndWait` waits `rstAvoidanceDelay` between FIN and close, so the refusal arm needs a
++/// timer of its own; this is the `tokio::time` adapter from the module documentation, kept private and
++/// behind the parity feature.
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++#[derive(Debug, Default)]
++pub(crate) struct GoRefusalTimer;
++
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++pub(crate) struct GoRefusalSleep {
++    inner: Pin<Box<tokio::time::Sleep>>,
++}
++
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++impl std::future::Future for GoRefusalSleep {
++    type Output = ();
++
++    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
++        self.inner.as_mut().poll(cx)
++    }
++}
++
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++impl Sleep for GoRefusalSleep {}
++
++#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
++impl Timer for GoRefusalTimer {
++    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
++        Box::pin(GoRefusalSleep {
++            inner: Box::pin(tokio::time::sleep(duration)),
++        })
++    }
++
++    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
++        Box::pin(GoRefusalSleep {
++            inner: Box::pin(tokio::time::sleep_until(deadline.into())),
++        })
++    }
++}

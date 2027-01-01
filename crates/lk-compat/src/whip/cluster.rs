@@ -515,13 +515,29 @@ impl ParticipantTopics for Topics {
         room: &'a RoomKey,
         identity: &'a Identity,
         sid: &'a ParticipantSid,
+        deadline: std::time::Instant,
     ) -> futures_util::future::BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
-            self.0
-                .upgrade()
-                .ok_or(Failure::RoomGone)?
-                .register_participant(room, identity, sid)
-                .await
+            let this = self.0.upgrade().ok_or(Failure::RoomGone)?;
+            this.register_participant(room, identity, sid).await?;
+            // `roommanager.go:622` stores the participant before the WHIP 201 is written, so the
+            // first RoomService call a client makes after publishing resolves it. Here that row is
+            // written by the control-plane projection, so the join has to wait for its own store
+            // attempt; without the wait the 201 leads the row and `GetParticipant` answers 404.
+            // A profile with no catalog has no projection to wait for, exactly as the signal start
+            // path keys its own receipt on `room_control`.
+            if this.state.room_control.is_some() {
+                let admitted = this.state.routing_events.wait_participant_admitted(
+                    &room.name.0,
+                    &identity.0,
+                    &sid.0,
+                );
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), admitted)
+                    .await
+                    .map_err(|_| Failure::Deadline)?
+                    .map_err(|error| Failure::Internal(error.message))?;
+            }
+            Ok(())
         })
     }
     fn closed<'a>(

@@ -615,3 +615,185 @@ fn unsupported_client_preference_still_reaches_a_stronger_learned_cache() {
         "the raw TLS request is kept for a later resume even though it was not honoured"
     );
 }
+
+#[test]
+fn an_unparsable_answer_still_seeds_the_signaling_cost() {
+    // Go drops the parse error (`participant.go:1425`: `answer, answerId, _ := ...`), so a description the
+    // transport will reject still rewrites the signaling RTT before `HandleAnswer` runs.
+    let (mut room, now) = room();
+    let joined = room
+        .join(params("answer-garbage", 16, false), now)
+        .expect("join");
+    room.take_effects();
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::Answer {
+            sdp: String::new(),
+            id: 7,
+        },
+        now + Duration::from_millis(250),
+    );
+    assert_eq!(room.participants[&joined.sid].signal_rtt_ms, 250);
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SetSignalingRtt{participant,rtt_ms:250}) if *participant == joined.sid
+    )));
+}
+
+#[test]
+fn an_answer_for_a_session_without_a_subscriber_pc_still_seeds() {
+    // The stamp sits above the transport lookup in Go, so a single-PC session — whose answer has no
+    // subscriber PC to reach — is still measured. Seeding inside the dispatch branch silently loses it.
+    let (mut room, now) = room();
+    let joined = room
+        .join(params("answer-single", 16, true), now)
+        .expect("join");
+    room.take_effects();
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::Answer {
+            sdp: "v=0\r\n".into(),
+            id: 3,
+        },
+        now + Duration::from_millis(250),
+    );
+    assert_eq!(
+        room.participants[&joined.sid].signal_rtt_ms, 250,
+        "the answer cost is a participant-level measurement"
+    );
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SetSignalingRtt{participant,rtt_ms:250}) if *participant == joined.sid
+    )));
+}
+
+#[test]
+fn the_seed_measures_from_the_participant_instant_not_the_admission() {
+    // Go stamps `connectedAt` inside `NewParticipant` (`participant.go:413`), which runs when the room
+    // actor handles the join. Rust additionally keeps the earlier owner-service admission instant
+    // (`session_started_at`), and only the participant instant may feed the answer cost.
+    let (mut room, admitted) = room();
+    let actor_now = admitted + Duration::from_secs(2);
+    let joined = room
+        .join_with_session_start(params("answer-admission", 16, false), actor_now, admitted)
+        .expect("join");
+    room.take_effects();
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::Answer {
+            sdp: "v=0\r\n".into(),
+            id: 1,
+        },
+        actor_now + Duration::from_millis(150),
+    );
+    assert_eq!(
+        room.participants[&joined.sid].signal_rtt_ms, 150,
+        "queue and allocation delay before the participant exists is not signaling cost"
+    );
+}
+
+#[test]
+fn a_late_answer_closes_the_tcp_step_that_an_early_answer_opens() {
+    // The seed is not cosmetic: `canUseICETCP` compares it against
+    // `rtc.tcp_fallback_rtt_threshold` (`transportmanager.go:1139`), so the answer timing decides whether
+    // a later failure may step onto TCP at all.
+    for (answer_ms, expected) in [(199u64, IcePreference::Tcp), (200, IcePreference::Any)] {
+        let (mut room, now) = room();
+        Arc::make_mut(&mut room.policy)
+            .transport_fallback
+            .rtt_threshold_ms = 200;
+        let joined = room
+            .join(params("answer-threshold", 16, false), now)
+            .expect("join");
+        let initial = room.take_effects();
+        let publisher = transport_of(&initial, &joined.sid, PcRole::Publisher);
+        let subscriber = transport_of(&initial, &joined.sid, PcRole::Subscriber);
+        for transport in [publisher, subscriber] {
+            room.handle_media_event(
+                MediaEvent::IcePath {
+                    transport,
+                    connection: IceConnection::Udp,
+                    first_connected: Some(now),
+                },
+                now,
+            );
+        }
+        room.take_effects();
+        room.handle_request(
+            &joined.sid,
+            joined.generation,
+            SessionRequest::Answer {
+                sdp: "v=0\r\n".into(),
+                id: 1,
+            },
+            now + Duration::from_millis(answer_ms),
+        );
+        room.take_effects();
+        room.handle_media_event(
+            MediaEvent::TransportFailed {
+                recovery_epoch: 0,
+                participant: joined.sid.clone(),
+                transport: publisher,
+            },
+            now + Duration::from_millis(answer_ms + 1),
+        );
+        assert_eq!(
+            room.participants[&joined.sid].fallback.preference, expected,
+            "answer at {answer_ms} ms against a 200 ms threshold"
+        );
+        let applied: Vec<IcePreference> = room
+            .take_effects()
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Media(MediaCommand::SetIcePreference { preference, .. }) => {
+                    Some(*preference)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            applied.contains(&IcePreference::Tcp),
+            expected == IcePreference::Tcp,
+            "the native PCs must follow the ladder decision, got {applied:?}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_at_the_join_instant_resets_a_value_a_ping_seeded() {
+    // Only the ping is guarded (`signalhandler.go:132`: `if msg.PingReq.Rtt > 0`); the answer arm stamps
+    // unconditionally (`participant.go:1431`), so a same-instant answer writes the value back to zero and
+    // reopens the TCP step. Reusing the ping's guard on the answer is a real bug, not a style choice.
+    let (mut room, now) = room();
+    let joined = room
+        .join(params("answer-zero", 16, false), now)
+        .expect("join");
+    room.take_effects();
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::SignalRtt(250),
+        now,
+    );
+    assert_eq!(room.participants[&joined.sid].signal_rtt_ms, 250);
+    room.handle_request(
+        &joined.sid,
+        joined.generation,
+        SessionRequest::Answer {
+            sdp: "v=0\r\n".into(),
+            id: 1,
+        },
+        now,
+    );
+    assert_eq!(
+        room.participants[&joined.sid].signal_rtt_ms, 0,
+        "a zero-cost answer is still an answer: Go stores the measured value, guard or no guard"
+    );
+    assert!(room.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::SetSignalingRtt{participant,rtt_ms:0}) if *participant == joined.sid
+    )));
+}

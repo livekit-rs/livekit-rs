@@ -5744,3 +5744,7 @@ mod subscription_settings_lifetime;
 
 #[cfg(test)]
 mod stored_room_projection;
+
+#[cfg(test)]
+#[path = "room_task/join_egress_gate.rs"]
+mod join_egress_gate;

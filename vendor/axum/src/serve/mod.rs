@@ -392,6 +392,22 @@ async fn handle_connection<L, M, S>(
         // CONNECT protocol needed for HTTP/2 websockets
         #[cfg(feature = "http2")]
         builder.http2().enable_connect_protocol();
+        // LiveKit server compatibility: Go's `net/http` reads a request head up to
+        // `Server.initialReadLimitSize()` = `DefaultMaxHeaderBytes` (1 << 20) + 4096
+        // "bufio slop" (`net/http/server.go:935,957`) and permits
+        // `DefaultMaxHeaderValueCount` = 500 values (`server.go:940`), while hyper's h1
+        // defaults stop at a ~417 KiB buffer (observed acceptance edge 524 288 after
+        // capacity doubling) and 100 header lines. Without this, every handler-side gate
+        // in that band (LiveKit's own 1 MiB head checks included) is unreachable because
+        // the transport answers 431 first. The bound is exact only together with the matching
+        // `livekit-server-go-read-limit` feature of the vendored hyper, which clamps each read to the
+        // bytes the strategy asked for -- the way Go's `timeoutReader` spends `initialReadLimitSize` --
+        // so `max_buf_size` bounds an inbound head instead of merely sizing a buffer.
+        #[cfg(feature = "livekit-server-go-request-limits")]
+        builder
+            .http1()
+            .max_buf_size((1 << 20) + 4096)
+            .max_headers(500);
 
         let mut conn = pin!(builder.serve_connection_with_upgrades(io, hyper_service));
         let mut signal_closed = pin!(signal_tx.closed().fuse());

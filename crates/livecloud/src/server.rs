@@ -588,12 +588,13 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     // enables it, and the store kind follows the object store — Redis routing shares the process
     // pool, otherwise the record lives in this node only.
     if cfg.token_revocation.enabled {
-        let store: Arc<dyn lk_compat::token_revocation::TokenRevocationStore> = match redis_base.as_ref() {
-            Some(base) => Arc::new(lk_compat::token_revocation::RedisRevocationStore::new(
-                base.command_connection(),
-            )),
-            None => Arc::new(lk_compat::token_revocation::LocalRevocationStore::default()),
-        };
+        let store: Arc<dyn lk_compat::token_revocation::TokenRevocationStore> =
+            match redis_base.as_ref() {
+                Some(base) => Arc::new(lk_compat::token_revocation::RedisRevocationStore::new(
+                    base.command_connection(),
+                )),
+                None => Arc::new(lk_compat::token_revocation::LocalRevocationStore::default()),
+            };
         state.enable_token_revocation(store);
     }
     if !redis_enabled {
@@ -679,14 +680,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
             stats_intervals,
             loaded.official.node_stats.host_cpu,
         )
-        .map_err(
-            |e| {
-                ServerError::Media(std::io::Error::new(
-                    e.kind(),
-                    format!("could not initialize node statistics: {e}"),
-                ))
-            },
-        )?,
+        .map_err(|e| {
+            ServerError::Media(std::io::Error::new(
+                e.kind(),
+                format!("could not initialize node statistics: {e}"),
+            ))
+        })?,
     ));
 
     let turn_handle = turn::start(&cfg, &loaded.official.rtc, state.turn_auth().clone()).await?;
@@ -890,9 +889,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
         }
         let wt_listener = match wt_tls {
             Some(tls) => Some(
-                crate::webtransport::bind(&tls, &bind_hosts, wt.port as u16)
-                    .await
-                    .map_err(|error| ServerError::WebTransport(error.to_string()))?,
+                crate::webtransport::bind(
+                    &tls,
+                    &bind_hosts,
+                    wt.port as u16,
+                    loaded.official.agents.endpoints.max_streams,
+                )
+                .await
+                .map_err(|error| ServerError::WebTransport(error.to_string()))?,
             ),
             None => None,
         };

@@ -97,12 +97,12 @@
     "tests/panic_location.rs": "6d0d3602c1b080d888c1c4a3683beaa7551961efc739e7fb54cee2e1e38477fb"
   },
   "patch": "livekit-permessage-deflate.patch",
-  "patch_sha256": "73450d2fc574caf3ffdb944289f0aea684160ae520a60acf3927f11c44054a9f",
+  "patch_sha256": "35ac70fd570f2efcbcfe5735329cea8b8ee7b9415484b2393b8e6be998e0e9c6",
   "exact_files_sha256": {
     ".cargo_vcs_info.json": "b0a9e5ef3087d547e82a857367b154860c5a8984947a26efde53bc5dd54926e2",
     "CHANGELOG.md": "3226641ee081e76ef9d0591bc080f9b3881846354ffaaf2aad9018bd662df6b5",
     "Cargo.lock": "8ad40ce1d6f3c380bb66e17665a27ce061cbdb5f274e4f509de68b71edbf52c9",
-    "Cargo.toml": "ed35dc0f840f27c8b953d9789fff678c0f5b2f10229c8f50d70a1a5857bdd83f",
+    "Cargo.toml": "7bca0402fd4d35eed5e0d5ea96acc609cae9b43836ef3c1d87833a3e747621d9",
     "Cargo.toml.orig": "33fa07ebf37f268bfb4c0ccbf1245a80c58a92884789e358c695329772f0b9fc",
     "LICENSE": "6a13bc24a100a6812f053879ec51b126b103af7cda6dbf48c4188722da44da9f",
     "README.md": "0e8950436ad984d610e7cf1db354b634767f698b8352de247ad9156594c44218",
@@ -179,7 +179,7 @@
     "src/routing/tests/nest.rs": "ae253d891d2c8e4517ef0d7ce4d8387b54631dbfb9c65ffa025d35cab7107e29",
     "src/routing/url_params.rs": "8113a01bcd12af313fbf592840c8b764495cde4a2bae521f98d63db9b39c5ca8",
     "src/serve/listener.rs": "ebb73d7994afc802adc5ad6bd187abb3e0d64b8bca59c237852c8610254c524e",
-    "src/serve/mod.rs": "063ccc352890e97c82d497b32888cf261921bb99687240120643d1d85c59324a",
+    "src/serve/mod.rs": "74b664d68fb9cb80b6ad0c40b9d25939f5e832d3e2f9a2674cacef3e5228b8f4",
     "src/service_ext.rs": "e212b899108791b586d442e9c0a294ef908cfa97652b68c8770c782d1efd07cb",
     "src/test_helpers/counting_cloneable_state.rs": "72bb0bc19cf7c3b9967cea896395c35dfa033ffbf3eb6ea999de66481dc3621a",
     "src/test_helpers/mod.rs": "e1abdb0671b2d63bbbef4a938b280fd578449003a6e5459427d666311cde6e78",
@@ -188,6 +188,6 @@
     "src/util.rs": "687ea91590f562caa0459455fabbc91a69ae152f8910d55241503969938a764b",
     "tests/panic_location.rs": "6d0d3602c1b080d888c1c4a3683beaa7551961efc739e7fb54cee2e1e38477fb"
   },
-  "scope": "Only ws extractor/upgrade extension negotiation and native codec config. Default disabled; enabled only by authenticated RTC route. Actual compression lives in vendored tungstenite. Runtime acceptance pending. Authenticated LiveKit RTC routes additionally opt into Gorilla reserved-bit compatibility; the default upgrade is unchanged.",
+  "scope": "WS extractor/upgrade extension negotiation and native codec config. Default disabled; enabled only by authenticated RTC route. Actual compression lives in vendored tungstenite. Authenticated LiveKit RTC routes additionally opt into Gorilla reserved-bit compatibility; the default upgrade is unchanged. The optional livekit-server-go-request-limits feature sets HTTP/1 request head limits for axum::serve.",
   "reference": "references/crates/axum-0.8.9"
 }

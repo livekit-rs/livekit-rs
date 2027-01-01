@@ -103,6 +103,24 @@ pub(super) enum Parse {
     Status,
     #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
     Internal,
+    /// The head parsed, but Go's own `readRequest` checks on its `Host` header refuse it.
+    ///
+    /// Only reachable with `livekit-server-go-refusal-writes`, whose raw writer answers with the
+    /// bytes `net/http` puts on the socket for these arms.
+    #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
+    GoHost(GoHostFault),
+}
+
+/// Which of Go's `Host` checks refused the request.
+#[derive(Debug, Clone, Copy)]
+#[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
+pub(crate) enum GoHostFault {
+    /// No `Host` header at all on an HTTP/1.1 request that is neither CONNECT nor an h2 upgrade.
+    Missing,
+    /// Exactly one `Host`, holding a byte outside `httpguts.validHostByte`.
+    Malformed,
+    /// More than one `Host` header.
+    Multiple,
 }
 
 #[derive(Debug)]
@@ -523,6 +541,12 @@ impl Error {
             }
             #[cfg(any(feature = "http1", feature = "http2"))]
             Kind::Parse(Parse::TooLarge) => "message head is too large",
+            #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            Kind::Parse(Parse::GoHost(GoHostFault::Missing)) => "missing required Host header",
+            #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            Kind::Parse(Parse::GoHost(GoHostFault::Malformed)) => "malformed Host header",
+            #[cfg(all(feature = "http1", feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            Kind::Parse(Parse::GoHost(GoHostFault::Multiple)) => "too many Host headers",
             Kind::Parse(Parse::Status) => "invalid HTTP status-code parsed",
             #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
             Kind::Parse(Parse::Internal) => {

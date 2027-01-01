@@ -477,3 +477,44 @@ fn tcp_fallback_three_inputs_feed_actual_room_policy_with_signed_threshold_and_p
     assert_eq!(policy.rtt_threshold_ms, -11);
     assert!(policy.allow_udp_unstable);
 }
+
+#[test]
+fn the_ice_tcp_port_config_feeds_the_room_policy_node_listener_gate() {
+    // Go builds `TCPMuxListener` only for a nonzero `rtc.tcp_port` and aborts startup when the bind
+    // fails (`mediatransportutil webrtc_config.go:178-196`, `:247`), and both consumers of that
+    // predicate — `supportedCandidateProtocol` and `canUseICETCP` — read the listener rather than the
+    // port. So the one Rust input for `node_tcp` has to be the same port, including the cases where
+    // the node provably cannot have a listener: port 0 (disabled) and a value outside `u16` (unbound).
+    let default = loaded("livecloud", &[], &Env::default());
+    assert_eq!(default.server.rtc.tcp_port, Some(7881));
+    assert!(
+        rtc_core::config::RoomPolicy::from(&default.server)
+            .transport_fallback
+            .node_tcp
+    );
+    for body in ["rtc:\n  tcp_port: 0\n", "rtc:\n  tcp_port: 70000\n"] {
+        let off = loaded("livekit-server", &["--config-body", body], &Env::default());
+        assert_eq!(off.server.rtc.tcp_port, None, "{body}");
+        assert!(
+            !rtc_core::config::RoomPolicy::from(&off.server)
+                .transport_fallback
+                .node_tcp,
+            "{body} must gate the ICE/TCP ladder step"
+        );
+    }
+    let from_cli = loaded(
+        "livecloud",
+        &[
+            "--config-body",
+            "rtc:\n  tcp_port: 0\n",
+            "--rtc.tcp_port=9999",
+        ],
+        &Env::default(),
+    );
+    assert!(
+        rtc_core::config::RoomPolicy::from(&from_cli.server)
+            .transport_fallback
+            .node_tcp,
+        "a CLI port overrides the disabled body value, as Go's layered config does"
+    );
+}

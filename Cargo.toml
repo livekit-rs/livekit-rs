@@ -85,7 +85,7 @@ bytes = "=1.12.1"
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 
 # http
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "ws", "query"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "ws", "query", "livekit-server-go-request-limits"] }
 hyper = "=1.12.0"
 tower = "=0.5.3"
 tower-http = { version = "=0.7.1", features = ["limit", "trace"] }

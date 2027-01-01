@@ -26,9 +26,10 @@ pub use client::{
 };
 pub use h3::webtransport::SessionId;
 pub use server::{
-    Accepted, H3_ALPN, ServerTls, WT_BUFFERED_STREAM_REJECTED_ERROR_CODE, WtServerConnection,
+    Accepted, DEFAULT_WORKER_MAX_STREAMS, H3_ALPN, MAX_WORKER_SESSION_STREAMS, ServerTls,
+    WORKER_STREAM_RECEIVE_WINDOW, WT_BUFFERED_STREAM_REJECTED_ERROR_CODE, WtServerConnection,
     accept_datagram, endpoint, is_webtransport_connect, reject, reject_with_body, serve,
-    server_config, upgrade_connect,
+    server_config, server_config_with_max_streams, upgrade_connect, worker_receive_windows,
 };
 pub use session::{
     BufBidi, BufRecv, BufSend, CLOSE_SESSION_CAPSULE_TYPE, ClientConnect, ConnectStream,

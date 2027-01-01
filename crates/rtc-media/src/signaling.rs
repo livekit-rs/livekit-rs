@@ -228,6 +228,61 @@ fn sdp_receiver_sources(section: &str) -> (Vec<u32>, bool) {
     (streams, uses_rids)
 }
 
+// Copyright (c) 2026 The Pion community. Source-derived MIT code; see
+// LICENSES/webrtc-pion-receiver-MIT.txt.
+/// Source-derived Pion sdp.go getPeerDirection: the first direction attribute of the media
+/// section, then of the session, otherwise sendrecv.
+fn sdp_direction(section: &str, session: &str) -> Direction {
+    for text in [section, session] {
+        for line in text.lines() {
+            match line.strip_prefix("a=").unwrap_or("") {
+                "sendrecv" => return Direction::SendRecv,
+                "sendonly" => return Direction::SendOnly,
+                "recvonly" => return Direction::RecvOnly,
+                "inactive" => return Direction::Inactive,
+                _ => {}
+            }
+        }
+    }
+    Direction::SendRecv
+}
+
+/// `descriptionIsPlanB` (sdp.go:836-852): the offer is Plan B once two tracks share a mid.
+/// `trackDetailsFromSDP` yields one track per distinct `a=ssrc:` value of a sending audio/video
+/// section that carries a mid, minus the repair flows of a well-formed `FID`/`FEC-FR` group,
+/// collapsed to a single simulcast track once `a=rid:` and `a=msid:` are both present.
+fn description_is_plan_b(sdp: &str) -> bool {
+    let (session, sections) = sdp_munge::split_sections(sdp);
+    let mut mids = std::collections::HashSet::<String>::new();
+    for section in sections {
+        let kind = sdp_munge::section_kind(section);
+        if !matches!(kind, Some("audio") | Some("video")) {
+            continue;
+        }
+        let mid = sdp_munge::section_mid(section).unwrap_or("");
+        let direction = sdp_direction(section, session);
+        if mid.is_empty() || matches!(direction, Direction::RecvOnly | Direction::Inactive) {
+            continue;
+        }
+        let (streams, uses_rids) = sdp_receiver_sources(section);
+        // One entry per track, in section order: the collision the reference looks for is a
+        // second track on a mid that already has one, whether from the same section or another.
+        for _ in 0..if uses_rids { 1 } else { streams.len() } {
+            if !mids.insert(mid.to_owned()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// pion peerconnection.go:3388-3396 for `SDPSemanticsUnifiedPlan`, which is what the reference
+/// configures (`pkg/rtc/transport.go:2313`). The WHIP front-end relays it verbatim as
+/// `{"error": "…"}` with status 503 (`pkg/service/whipservice.go:265-268,540-550`).
+pub(crate) const PLAN_B_SEMANTICS_ERROR: &str = "TypeError: remote SessionDescription semantics \
+                                                 does not match configuration: Expected \
+                                                 UnifiedPlan, but RemoteDescription is PlanB";
+
 /// Negotiated mime of a media: first remote PT (remote preference order) known to
 /// the session codec config.
 pub(crate) fn mime_of_media(rtc: &Rtc, m: &Media) -> &'static str {
@@ -672,6 +727,14 @@ impl MediaEngine {
                 return;
             }
         };
+        // The reference asks this inside `SetRemoteDescription` (peerconnection.go:3316), after its
+        // own SDP parse and before any transceiver is created, so a Plan B publisher offer never
+        // reaches the SFU.
+        if description_is_plan_b(sdp) {
+            tracing::warn!(transport = %tid, "client offer is Plan B for UnifiedPlan semantics");
+            self.reject_remote_offer(tid, id, PLAN_B_SEMANTICS_ERROR.to_string());
+            return;
+        }
         // Use the transport's credential selection for restart accounting.
         // A non-tagged section can change without restarting bundled ICE.
         let offer_ice = offer.ice_creds().map(|c| (c.ufrag, c.pass));
@@ -3222,6 +3285,194 @@ mod tests {
         assert_eq!(s[0].mid_str, "0");
         assert_eq!(s[0].msid_track.as_deref(), Some("t-audio"));
         assert_eq!(s[1].rids, vec!["q".to_string(), "h".into(), "f".into()]);
+    }
+
+    #[test]
+    fn plan_b_detection_follows_the_pion_track_predicate() {
+        const DUP: [&str; 2] = ["a=ssrc:7 cname:c", "a=ssrc:7 msid:s t"];
+        const TWO: [&str; 2] = ["a=ssrc:7 cname:c", "a=ssrc:8 cname:c"];
+        fn offer(sess: &[&str], specs: &[(&str, &str, &[&str])]) -> String {
+            let mut out = String::from("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n");
+            for a in sess {
+                out.push_str(a);
+                out.push_str("\r\n");
+            }
+            for (kind, mid, attrs) in specs {
+                let head = format!("m={kind} 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:{mid}\r\n");
+                out.push_str(&head);
+                for a in *attrs {
+                    out.push_str(a);
+                    out.push_str("\r\n");
+                }
+            }
+            out
+        }
+        /// One section: optional direction attribute, then extra attributes, then the SSRC pair.
+        fn video(dir: &str, extra: &[&str], ssrcs: &[&str], sess: &[&str]) -> String {
+            let mut attrs: Vec<&str> = Vec::new();
+            if !dir.is_empty() {
+                attrs.push(dir);
+            }
+            attrs.extend_from_slice(extra);
+            attrs.extend_from_slice(ssrcs);
+            offer(sess, &[("video", "0", &attrs)])
+        }
+        let mut table: Vec<(String, bool, &str)> = vec![
+            (
+                video("a=sendonly", &[], &DUP, &[]),
+                false,
+                "one SSRC named twice is one track",
+            ),
+            (
+                video("a=sendonly", &[], &TWO, &[]),
+                true,
+                "a second distinct SSRC collides on mid 0",
+            ),
+            (
+                video("", &[], &TWO, &[]),
+                true,
+                "no direction attribute defaults to sendrecv",
+            ),
+            (
+                video("a=recvonly", &[], &TWO, &[]),
+                false,
+                "recvonly sections yield no track at all",
+            ),
+            (
+                video("a=inactive", &[], &TWO, &[]),
+                false,
+                "inactive sections yield no track at all",
+            ),
+            (
+                video("a=sendonly", &[], &TWO, &["a=recvonly"]),
+                true,
+                "the media direction wins over the session one",
+            ),
+            (
+                video("", &[], &TWO, &["a=recvonly"]),
+                false,
+                "the session direction is the fallback",
+            ),
+            (
+                video("a=sendonly", &["a=ssrc-group:FID 7 8"], &TWO, &[]),
+                false,
+                "a three-token FID group blacklists the repair flow",
+            ),
+            (
+                video("a=sendonly", &["a=ssrc-group:FEC-FR 7 8"], &TWO, &[]),
+                false,
+                "a three-token FEC-FR group blacklists the repair flow",
+            ),
+            (
+                offer(
+                    &[],
+                    &[(
+                        "video",
+                        "0",
+                        &[&TWO[..], &["a=ssrc-group:FID 7 8"][..]].concat(),
+                    )],
+                ),
+                false,
+                "the blacklist also applies to attributes seen before the group line",
+            ),
+            (
+                video(
+                    "a=sendonly",
+                    &["a=msid:s t", "a=rid:h send", "a=rid:q send"],
+                    &TWO,
+                    &[],
+                ),
+                false,
+                "rid negotiation collapses the section to the simulcast track",
+            ),
+            (
+                video("a=sendonly", &["a=rid:h send"], &TWO, &[]),
+                true,
+                "a rid without a msid does not collapse",
+            ),
+            (
+                video(
+                    "a=sendonly",
+                    &[],
+                    &["a=ssrc:7 cname:c", "a=ssrc:9999999999 cname:c"],
+                    &[],
+                ),
+                false,
+                "an SSRC over uint32 is a warning, not a track",
+            ),
+            (
+                offer(
+                    &[],
+                    &[
+                        ("video", "0", &[&["a=sendonly"][..], &DUP[..]].concat()),
+                        (
+                            "video",
+                            "0",
+                            &[&["a=sendonly"][..], &["a=ssrc:8 cname:c"]].concat(),
+                        ),
+                    ],
+                ),
+                true,
+                "one track per section still collides when both sections carry mid 0",
+            ),
+            (
+                offer(
+                    &[],
+                    &[
+                        ("audio", "0", &[&["a=sendonly"][..], &DUP[..]].concat()),
+                        ("video", "1", &[&["a=sendonly"][..], &DUP[..]].concat()),
+                    ],
+                ),
+                false,
+                "distinct mids never collide",
+            ),
+            (
+                video("a=sendonly", &[], &TWO, &[]),
+                true,
+                "control for the two rows below",
+            ),
+            (
+                offer(&[], &[("", "0", &[&["a=sendonly"][..], &TWO[..]].concat())]),
+                false,
+                "a section without a kind yields no track",
+            ),
+            (
+                offer(
+                    &[],
+                    &[(
+                        "application",
+                        "0",
+                        &[&["a=sendonly"][..], &TWO[..]].concat(),
+                    )],
+                ),
+                false,
+                "a data section is not a track source",
+            ),
+        ];
+        table.extend(
+            [
+                "a=ssrc-group:FEC-FR 7",
+                "a=ssrc-group:FEC-FR 7 notanumber",
+                "a=ssrc-group:FEC-FR 9999999999 8",
+                "a=ssrc-group:SIM 7 8",
+                "a=ssrc-group:FID 7 8 9",
+                "a=ssrc-group:FID 7",
+            ]
+            .iter()
+            .map(|g| (video("a=sendonly", &[*g], &TWO, &[]), true, *g)),
+        );
+        // A mid-less section is skipped by trackDetailsFromSDP, so it cannot collide either.
+        table.push((
+            offer(
+                &[],
+                &[("video", "", &[&["a=sendonly"][..], &TWO[..]].concat())],
+            ),
+            false,
+            "a section without a mid yields no track",
+        ));
+        for (sdp, want, why) in table {
+            assert_eq!(description_is_plan_b(&sdp), want, "{why}: {sdp}");
+        }
     }
 }
 

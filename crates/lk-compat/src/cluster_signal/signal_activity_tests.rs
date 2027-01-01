@@ -279,3 +279,69 @@ async fn real_closed_reply_writer_still_attempts_bounded_owner_before_session_cl
         net.shutdown();
     }
 }
+
+#[tokio::test]
+async fn a_wire_answer_seeds_a_positive_signaling_cost_on_the_real_owner() {
+    // Go reaches the seed only through the `SignalRequest_Answer` dispatch
+    // (`signalhandler.go:61-62` -> `participant.go:1431-1432`), so the arm's reachability is a decoder
+    // property. A room-level unit cannot show that a genuine wire answer arrives at all.
+    let (state, net) = crate::test_support::state().await;
+    let room = "answer-seed-wire";
+    let identity = "answer-owner";
+    // Isolate wire dispatch from the dual-PC media engine, which disconnects a
+    // participant on this incomplete SDP before debug snapshots can observe it.
+    let mut params = super::tests::join(room, identity);
+    params.single_pc = true;
+    let handle = state.manager.join(params).await.unwrap();
+    assert_eq!(
+        owner(&state, room, identity).await.signaling_rtt_ms,
+        0,
+        "a fresh participant has no signaling sample"
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut cache = RequestCache::default();
+    let inbound = decode_request(
+        pb::SignalRequest {
+            message: Some(pb::signal_request::Message::Answer(
+                pb::SessionDescription {
+                    r#type: "answer".into(),
+                    sdp: "v=0\r\n".into(),
+                    ..Default::default()
+                },
+            )),
+        },
+        &ClientMeta::default(),
+        &mut cache,
+    );
+    let request = match inbound {
+        Inbound::Forward(value) => value,
+        other => panic!("an answer must forward without a local reply, got {other:?}"),
+    };
+    assert!(handle.send(request).await);
+    let after = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let value = owner(&state, room, identity).await;
+            if value.signaling_rtt_ms > 0 {
+                break value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the answer arm must stamp the join-to-answer cost");
+    assert!(
+        (25..5_000).contains(&after.signaling_rtt_ms),
+        "the cost is measured from the participant instant, got {}",
+        after.signaling_rtt_ms
+    );
+    state
+        .manager
+        .delete_room(&rtc_core::ids::RoomKey::new(
+            rtc_core::ids::ProjectId::local(),
+            room,
+        ))
+        .await
+        .unwrap();
+    drop(handle);
+    net.shutdown();
+}

@@ -1575,3 +1575,441 @@ async fn public_create_room_cross_node_reads_are_whole_snapshots() {
     net_a.shutdown_and_wait().await;
     net_b.shutdown_and_wait().await;
 }
+
+/// The two internal fields the room configuration defaults, read back off a
+/// durable record: `(enabled, min, max, sync_streams)`.
+fn filled_defaults(room: &catalog::SharedRoom) -> (bool, u32, u32, bool) {
+    let internal = room.internal.as_ref().expect("record after create");
+    let delay = internal.message.playout_delay;
+    (
+        delay.is_some_and(|d| d.enabled),
+        delay.map(|d| d.min).unwrap_or(0),
+        delay.map(|d| d.max).unwrap_or(0),
+        internal.message.sync_streams,
+    )
+}
+
+/// `roomallocator.go:89-93` repairs a stored room whose `room_internal` hash field
+/// is missing — the comment names a delete racing a store, and `pkg/service/redisstore.go:149-151`
+/// reaches it on every `StoreRoom(nil)` — by synthesising a fresh `RoomInternal` and
+/// running `applyDefaultRoomInternalConfig` (`:214-221`) over it. Rust used to insert an
+/// empty message, so the repaired room lost the configured playout delay and
+/// `sync_streams`, which `runtime_config` feeds into the owner's room defaults
+/// (`rtc-core/src/room/mod.rs:348-355`) and from there into the down-track stream ids
+/// (`room/mod.rs:789`) and the sender's playout-delay header.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; room hash without its room_internal field"]
+async fn public_create_room_default_internal_fill_replaces_a_missing_record() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.playout_delay = Some((30, 90));
+    cfg.room.sync_streams = true;
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let name = rtc_core::ids::new_sid("lost-internal-");
+    let now = rtc_core::util::unix_ms();
+    control
+        .allocator
+        .catalog
+        .store(&catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: rtc_core::ids::new_sid("RM_"),
+                name: name.clone(),
+                creation_time: now / 1000,
+                creation_time_ms: now,
+                metadata: "persisted".into(),
+                ..Default::default()
+            }),
+            internal: None,
+            version: None,
+        })
+        .await
+        .unwrap();
+    let before: Option<Vec<u8>> = redis::cmd("HGET")
+        .arg("room_internal")
+        .arg(&name)
+        .query_async(
+            &mut redis::Client::open(url.as_str())
+                .unwrap()
+                .get_multiplexed_async_connection()
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        before.is_none(),
+        "the fixture must really lack the hash field"
+    );
+
+    control
+        .allocator
+        .create_for_owner(
+            pb::CreateRoomRequest {
+                name: name.clone(),
+                ..Default::default()
+            },
+            &node,
+        )
+        .await
+        .unwrap();
+    let stored = control.allocator.catalog.load(&name).await.unwrap();
+    assert_eq!(stored.room.message.metadata, "persisted");
+    assert_eq!(
+        filled_defaults(&stored),
+        (true, 30, 90, true),
+        "a missing internal record takes the configured defaults, not zeros"
+    );
+    let policy = catalog::runtime_config(&stored);
+    assert_eq!(
+        (policy.min_playout_delay, policy.max_playout_delay),
+        (Some(30), Some(90)),
+        "the fill is what the owner's room defaults are built from"
+    );
+    assert_eq!(policy.sync_streams, Some(true));
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
+/// Absence and emptiness are different states in Go: `redisstore.go:186-191` leaves
+/// the pointer nil only on a hash miss, while a zero-length value decodes into a
+/// non-nil `RoomInternal{}` and therefore skips `roomallocator.go:89-93` entirely.
+/// A fill that keyed on "the message is empty" instead of "the field is missing"
+/// would rewrite a record another deployment deliberately left at zeros.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; empty-valued room_internal field"]
+async fn public_create_room_default_internal_fill_skips_a_record_that_is_present_but_empty() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.playout_delay = Some((30, 90));
+    cfg.room.sync_streams = true;
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let name = rtc_core::ids::new_sid("empty-internal-");
+    let now = rtc_core::util::unix_ms();
+    control
+        .allocator
+        .catalog
+        .store(&catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: rtc_core::ids::new_sid("RM_"),
+                name: name.clone(),
+                creation_time: now / 1000,
+                creation_time_ms: now,
+                ..Default::default()
+            }),
+            internal: None,
+            version: None,
+        })
+        .await
+        .unwrap();
+    let mut probe = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    redis::cmd("HSET")
+        .arg("room_internal")
+        .arg(&name)
+        .arg("")
+        .query_async::<()>(&mut probe)
+        .await
+        .unwrap();
+
+    control
+        .allocator
+        .create_for_owner(
+            pb::CreateRoomRequest {
+                name: name.clone(),
+                ..Default::default()
+            },
+            &node,
+        )
+        .await
+        .unwrap();
+    let stored = control.allocator.catalog.load(&name).await.unwrap();
+    assert!(
+        stored.internal.is_some(),
+        "the field still exists after the create"
+    );
+    assert_eq!(
+        filled_defaults(&stored),
+        (false, 0, 0, false),
+        "an empty record is a record, so no default fill runs"
+    );
+    let raw: Option<Vec<u8>> = redis::cmd("HGET")
+        .arg("room_internal")
+        .arg(&name)
+        .query_async(&mut probe)
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.unwrap_or_default().len(),
+        0,
+        "the untouched zeros must not gain a playout-delay field"
+    );
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
+/// The repair is gated on `internal == nil` alone (`roomallocator.go:89`), so a stored
+/// record with other legs but no delay pair keeps its zeros — and its legs — intact.
+/// Together with the empty-valued cell above this pins the boundary: the fill fires on
+/// a missing hash field and on nothing else.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; stored internal with other legs only"]
+async fn public_create_room_default_internal_fill_never_rewrites_a_stored_record() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.playout_delay = Some((30, 90));
+    cfg.room.sync_streams = true;
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let name = rtc_core::ids::new_sid("kept-internal-");
+    let now = rtc_core::util::unix_ms();
+    control
+        .allocator
+        .catalog
+        .store(&catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: rtc_core::ids::new_sid("RM_"),
+                name: name.clone(),
+                creation_time: now / 1000,
+                creation_time_ms: now,
+                ..Default::default()
+            }),
+            internal: Some(WireValue::from_message(pb::RoomInternal {
+                participant_egress: Some(leg("persisted-participant.mp4")),
+                ..Default::default()
+            })),
+            version: None,
+        })
+        .await
+        .unwrap();
+    control
+        .allocator
+        .create_for_owner(
+            pb::CreateRoomRequest {
+                name: name.clone(),
+                ..Default::default()
+            },
+            &node,
+        )
+        .await
+        .unwrap();
+    let stored = control.allocator.catalog.load(&name).await.unwrap();
+    assert_eq!(
+        filled_defaults(&stored),
+        (false, 0, 0, false),
+        "a present record is never re-defaulted, however incomplete it looks"
+    );
+    assert_eq!(
+        stored
+            .internal
+            .as_ref()
+            .unwrap()
+            .message
+            .participant_egress
+            .as_ref()
+            .unwrap()
+            .file_outputs[0]
+            .filepath,
+        "persisted-participant.mp4"
+    );
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
+/// Order is part of the contract: the repair runs at `roomallocator.go:89-93` and the
+/// request overrides at `:131-140`, so the fill is the *base* the request replaces. Go
+/// replaces the whole delay pair when either endpoint is set, which a merge-style
+/// implementation (keep the configured min, take the requested max) would not do.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; fill then request overrides"]
+async fn public_create_room_default_internal_fill_runs_before_the_request_overrides() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.playout_delay = Some((30, 90));
+    cfg.room.sync_streams = false;
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let now = rtc_core::util::unix_ms();
+    for (prefix, request, want) in [
+        (
+            "both",
+            pb::CreateRoomRequest {
+                min_playout_delay: 5,
+                max_playout_delay: 60,
+                sync_streams: true,
+                ..Default::default()
+            },
+            (true, 5, 60, true),
+        ),
+        (
+            "max-only",
+            pb::CreateRoomRequest {
+                max_playout_delay: 900,
+                ..Default::default()
+            },
+            // the configured min does not survive a pair the request replaces
+            (true, 0, 900, false),
+        ),
+        (
+            "min-only",
+            pb::CreateRoomRequest {
+                min_playout_delay: 12,
+                ..Default::default()
+            },
+            (true, 12, 0, false),
+        ),
+        (
+            "neither",
+            pb::CreateRoomRequest::default(),
+            (true, 30, 90, false),
+        ),
+    ] {
+        let name = rtc_core::ids::new_sid(&format!("order-{prefix}-"));
+        control
+            .allocator
+            .catalog
+            .store(&catalog::SharedRoom {
+                room: WireValue::from_message(pb::Room {
+                    sid: rtc_core::ids::new_sid("RM_"),
+                    name: name.clone(),
+                    creation_time: now / 1000,
+                    creation_time_ms: now,
+                    ..Default::default()
+                }),
+                internal: None,
+                version: None,
+            })
+            .await
+            .unwrap();
+        control
+            .allocator
+            .create_for_owner(
+                pb::CreateRoomRequest {
+                    name: name.clone(),
+                    ..request.clone()
+                },
+                &node,
+            )
+            .await
+            .unwrap();
+        let stored = control.allocator.catalog.load(&name).await.unwrap();
+        assert_eq!(
+            filled_defaults(&stored),
+            want,
+            "`{prefix}`: fill at :89-93 first, request at :131-140 after"
+        );
+    }
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}
+
+/// Go reaches one helper from both branches — `applyDefaultRoomConfig` for a create that
+/// found no room (`:86`, `:211`) and the direct call for the repair (`:92`) — so a room
+/// written by another deployment converges onto exactly the defaults a room this server
+/// created carries. If either call site drifts, the two records disagree.
+#[tokio::test]
+#[ignore = "requires dedicated CLUSTER_CONTROL_REDIS_URL; create branch vs repair branch"]
+async fn public_create_room_default_internal_fill_agrees_with_the_new_room_branch() {
+    let url = std::env::var("CLUSTER_CONTROL_REDIS_URL").expect("exclusive broker");
+    let node = rtc_core::ids::new_sid("ND_");
+    let (_, net) = state(&node).await;
+    let mut cfg = loaded(1, "10s", &node);
+    cfg.room.playout_delay = Some((40, 100));
+    cfg.room.sync_streams = true;
+    let mut app =
+        crate::state::CompatServices::new(Arc::new(cfg)).assemble(net.clone(), Arc::new(NullSink));
+    let control = app
+        .enable_room_control_component(actual_bus(&url).await, config(&node, &url))
+        .await
+        .unwrap();
+    let fresh = rtc_core::ids::new_sid("fresh-create-");
+    control
+        .allocator
+        .create_for_owner(
+            pb::CreateRoomRequest {
+                name: fresh.clone(),
+                ..Default::default()
+            },
+            &node,
+        )
+        .await
+        .unwrap();
+    let repaired = rtc_core::ids::new_sid("repaired-create-");
+    let now = rtc_core::util::unix_ms();
+    control
+        .allocator
+        .catalog
+        .store(&catalog::SharedRoom {
+            room: WireValue::from_message(pb::Room {
+                sid: rtc_core::ids::new_sid("RM_"),
+                name: repaired.clone(),
+                creation_time: now / 1000,
+                creation_time_ms: now,
+                ..Default::default()
+            }),
+            internal: None,
+            version: None,
+        })
+        .await
+        .unwrap();
+    control
+        .allocator
+        .create_for_owner(
+            pb::CreateRoomRequest {
+                name: repaired.clone(),
+                ..Default::default()
+            },
+            &node,
+        )
+        .await
+        .unwrap();
+    let fresh_record = control.allocator.catalog.load(&fresh).await.unwrap();
+    let repaired_record = control.allocator.catalog.load(&repaired).await.unwrap();
+    assert_eq!(
+        fresh_record.internal.as_ref().unwrap().encode(),
+        repaired_record.internal.as_ref().unwrap().encode(),
+        "both branches end on the same internal defaults"
+    );
+    assert_eq!(filled_defaults(&fresh_record), (true, 40, 100, true));
+    assert_eq!(filled_defaults(&repaired_record), (true, 40, 100, true));
+    control.shutdown().await.unwrap();
+    app.manager.close_all().await;
+    app.shutdown_workers().await;
+    net.shutdown_and_wait().await;
+}

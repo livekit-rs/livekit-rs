@@ -187,6 +187,10 @@ impl Http1Transaction for Server {
                     }
                     len = parsed_len;
                     let uri = req.path.expect("httparse completed");
+                    // `MAX_URI_LEN` is hyper's own cap, earlier than the Go-aligned head budget, and the
+                    // same number `http::Uri` enforces on its own path offsets: lifting it here only moves
+                    // the refusal into `http::Uri::from_maybe_shared`. The status is the part Go never
+                    // says, so `go_refusal_bytes` answers it with `net/http`'s plain 400 instead of a 414.
                     if uri.len() > MAX_URI_LEN {
                         return Err(Parse::UriTooLong);
                     }
@@ -262,6 +266,10 @@ impl Http1Transaction for Server {
 
         let mut headers = ctx.cached_headers.take().unwrap_or_default();
         let mut saw_connection_close = false;
+        #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+        let mut host_lines: u8 = 0;
+        #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+        let mut host_bad_bytes = false;
 
         headers.reserve(headers_len);
 
@@ -335,6 +343,15 @@ impl Http1Transaction for Server {
                     // Upgrades are only allowed with HTTP/1.1
                     wants_upgrade = is_http_11;
                 }
+                #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+                header::HOST => {
+                    // Go counts the raw `Host` lines and validates the single one itself
+                    // (`net/http/server.go:1065-1068`, `request.go:1161`); see `go_host_fault`.
+                    host_lines = host_lines.saturating_add(1);
+                    if !go_valid_host(value.as_bytes()) {
+                        host_bad_bytes = true;
+                    }
+                }
 
                 _ => (),
             }
@@ -349,6 +366,23 @@ impl Http1Transaction for Server {
             }
 
             headers.append(name, value);
+        }
+
+        // Go's own pre-handler `Host` checks, in the order it applies them: the duplicate count inside
+        // `ReadRequest` (`request.go:1161`), then the absent/malformed pair in `readRequest`
+        // (`server.go:1065-1068`). The `isH2Upgrade` exemption Go grants the missing-Host check needs a
+        // `PRI * HTTP/2.0` request line, which httparse rejects before reaching here.
+        #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+        {
+            if host_lines > 1 {
+                return Err(Parse::GoHost(crate::error::GoHostFault::Multiple));
+            }
+            if host_lines == 0 && is_http_11 && subject.0 != Method::CONNECT {
+                return Err(Parse::GoHost(crate::error::GoHostFault::Missing));
+            }
+            if host_lines == 1 && host_bad_bytes {
+                return Err(Parse::GoHost(crate::error::GoHostFault::Malformed));
+            }
         }
 
         if is_te && !is_te_chunked {
@@ -502,6 +536,8 @@ impl Http1Transaction for Server {
             | Kind::Parse(Parse::Version) => StatusCode::BAD_REQUEST,
             Kind::Parse(Parse::TooLarge) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Kind::Parse(Parse::UriTooLong) => StatusCode::URI_TOO_LONG,
+            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            Kind::Parse(Parse::GoHost(_)) => StatusCode::BAD_REQUEST,
             _ => return None,
         };
 
@@ -1705,6 +1741,174 @@ impl fmt::Write for FastWrite<'_> {
 #[inline]
 fn extend(dst: &mut Vec<u8>, data: &[u8]) {
     dst.extend_from_slice(data);
+}
+
+// ===== LiveKit/Go parity: the refusal a Go node writes for an undecodable request head =====
+//
+// `net/http` answers these with `fmt.Fprintf(c.rwc, ...)` inside its read loop
+// (`GOROOT/src/net/http/server.go:2088-2119`, go1.27.4), before any handler exists. That block is
+// literal: a status line, `errorHeaders` (`Content-Type: text/plain; charset=utf-8` plus
+// `Connection: close`), then the same text again as the body -- no `Date`, no `Content-Length`.
+// hyper instead routes the refusal through its response encoder, which writes `content-length: 0`
+// with no body, and then drops the socket; with a head this size still unread in the kernel that
+// close becomes an RST that takes the response with it, so a client that sent an over-limit head
+// sees nothing where Go sees a 431 it can read.
+//
+// Arms are keyed on hyper's parse error, falling back to the head bytes where httparse collapses two
+// of Go's faults into one code: `Error::Version` covers both `HTTP/9.9` (Go: 505) and `HTTP/1.5`
+// (Go: serves it), and `Error::Header` covers both a bad field name (Go: `invalid header name`) and
+// a bad field value (Go: plain 400 from `textproto`).
+
+/// Go's `errTooLarge` arm: `publicErr` is repeated as the body, then `closeWriteAndWait()`.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_431: &[u8] =
+    b"HTTP/1.1 431 Request Header Fields Too Large\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      431 Request Header Fields Too Large";
+/// Go's default arm: `const publicErr = "400 Bad Request"`, written the same way.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_400: &[u8] = b"HTTP/1.1 400 Bad Request\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      400 Bad Request";
+/// Go's `statusError{400, "missing required Host header"}` (`server.go:1068`).
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_400_HOST_MISSING: &[u8] =
+    b"HTTP/1.1 400 Bad Request: missing required Host header\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      400 Bad Request: missing required Host header";
+/// Go's `statusError{400, "malformed Host header"}` (`server.go:1071`).
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_400_HOST_MALFORMED: &[u8] =
+    b"HTTP/1.1 400 Bad Request: malformed Host header\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      400 Bad Request: malformed Host header";
+/// Go's `statusError{400, "invalid header name"}` (`server.go:1075`).
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_400_HEADER_NAME: &[u8] =
+    b"HTTP/1.1 400 Bad Request: invalid header name\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      400 Bad Request: invalid header name";
+/// Go's `isUnsupportedTEError` arm (`server.go:2098-2105`): the reason phrase differs from the body.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_501_TE: &[u8] = b"HTTP/1.1 501 Not Implemented\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      Unsupported transfer encoding";
+/// Go's `statusError{505, "unsupported protocol version"}` from `http1ServerSupportsRequest`.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+const GO_505_VERSION: &[u8] =
+    b"HTTP/1.1 505 HTTP Version Not Supported: unsupported protocol version\
+      \r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n\
+      505 HTTP Version Not Supported: unsupported protocol version";
+
+/// The bytes to write, and whether to end the connection the way that Go arm does.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+pub(crate) struct GoRefusal {
+    pub(crate) bytes: &'static [u8],
+    /// Go calls `closeWriteAndWait()` only for `errTooLarge`: half-close (FIN), wait
+    /// `rstAvoidanceDelay` (500 ms) so the client can take the response, then close. Every other arm
+    /// returns straight to the deferred `conn.close()`.
+    pub(crate) half_close_and_wait: bool,
+}
+
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+pub(crate) fn go_refusal_bytes(err: &crate::Error, head: &[u8]) -> Option<GoRefusal> {
+    use crate::error::{GoHostFault, Header, Kind, Parse};
+
+    let (bytes, wait) = match *err.kind() {
+        Kind::Parse(Parse::TooLarge) => (GO_431, true),
+        // Go has no 414 arm at all: `net/http` bounds a target by the same head budget and otherwise
+        // routes it, so the only faithful bytes for hyper's earlier target cap are the default refusal.
+        Kind::Parse(Parse::UriTooLong) => (GO_400, false),
+        Kind::Parse(Parse::Header(Header::TransferEncodingInvalid)) => (GO_501_TE, false),
+        Kind::Parse(Parse::GoHost(GoHostFault::Multiple)) => (GO_400, false),
+        Kind::Parse(Parse::GoHost(GoHostFault::Missing)) => (GO_400_HOST_MISSING, false),
+        Kind::Parse(Parse::GoHost(GoHostFault::Malformed)) => (GO_400_HOST_MALFORMED, false),
+        Kind::Parse(Parse::Version) => (
+            if go_version_unservable(head) { GO_505_VERSION } else { GO_400 },
+            false,
+        ),
+        Kind::Parse(Parse::Header(Header::Token)) => (
+            if go_bad_field_name(head) { GO_400_HEADER_NAME } else { GO_400 },
+            false,
+        ),
+        Kind::Parse(Parse::Method)
+        | Kind::Parse(Parse::Uri)
+        | Kind::Parse(Parse::Header(_)) => (GO_400, false),
+        _ => return None,
+    };
+
+    Some(GoRefusal { bytes, half_close_and_wait: wait })
+}
+
+/// `http1ServerSupportsRequest` (`server.go:1125`): any `HTTP/1.x` is served, anything else with a
+/// well-formed version token gets the 505 arm. A version `textproto` will not read at all
+/// (`HTTP/x.y`) is the plain-400 default instead.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+fn go_version_unservable(head: &[u8]) -> bool {
+    let Some(line) = head.split(|b| *b == b'\n').next() else { return false };
+    let Some(token) = line
+        .split(|b| *b == b' ')
+        .nth(2)
+        .map(|t| if t.last() == Some(&b'\r') { &t[..t.len() - 1] } else { t })
+    else {
+        return false;
+    };
+    // `HTTP/m.m` is the only shape Go's `readHTTPVersion` accepts.
+    if token.len() != 8 || !token.starts_with(b"HTTP/") {
+        return false;
+    }
+    token[5].is_ascii_digit() && token[6] == b'.' && token[7].is_ascii_digit() && token[5] != b'1'
+}
+
+/// Go validates each field name with `httpguts.ValidHeaderFieldName` after `textproto` has already
+/// split the line (`server.go:1073-1075`), so a name holding a space is a `statusError` while an
+/// illegal *value* byte is rejected earlier by `textproto` and lands in the plain-400 default.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+fn go_bad_field_name(head: &[u8]) -> bool {
+    let Some(first) = head.iter().position(|b| *b == b'\n') else { return false };
+    for line in head[first + 1..].split(|b| *b == b'\n') {
+        let line = if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line };
+        if line.is_empty() {
+            break; // end of the head
+        }
+        let Some(colon) = line.iter().position(|b| *b == b':') else {
+            continue; // no colon: `textproto` errors, which is Go's default 400
+        };
+        if line[..colon].iter().all(|b| go_tchar(*b)) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// RFC 7230 `tchar`, the set `httpguts.isTokenTable` uses for a field name.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+fn go_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+            | b'^' | b'_' | b'`' | b'|' | b'~'
+    )
+}
+
+/// `httpguts.ValidHostHeader`: the bytes of `uri-host [ ":" port ]`, kept as a lenient table
+/// (`httplex.go`'s `validHostByte`) rather than a URL parse.
+#[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+fn go_valid_host(value: &[u8]) -> bool {
+    value.iter().all(|b| {
+        matches!(
+            b,
+            b'0'..=b'9'
+                | b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b'!' | b'$' | b'%' | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b'-' | b'.'
+                | b':' | b';' | b'=' | b'[' | b'\'' | b']' | b'_' | b'~'
+        )
+    })
 }
 
 #[cfg(test)]

@@ -358,6 +358,8 @@ pub fn decode_request(
         }
         Req::PublishDataTrackRequest(r) => {
             let token = cache.store(Echo::PublishDataTrack(r.clone()));
+            // Go bounds `proto.Size(req)`; prost measures the same encoding of the same message,
+            // apart from any fields this build's schema does not know and therefore does not keep.
             let description_size = prost::Message::encoded_len(&r);
             Inbound::Forward(SessionRequest::PublishDataTrack(PublishDataTrack {
                 token,
@@ -478,10 +480,7 @@ pub fn encode_signal(
             })
         }
         SignalEvent::ParticipantUpdate(infos) => Resp::Update(pb::ParticipantUpdate {
-            participants: infos
-                .iter()
-                .map(convert::client_participant_info)
-                .collect(),
+            participants: infos.iter().map(convert::client_participant_info).collect(),
         }),
         SignalEvent::TrackPublished { cid, track } => {
             Resp::TrackPublished(pb::TrackPublishedResponse {
@@ -1317,6 +1316,83 @@ mod profile_leave_tests {
         };
         assert_eq!(reply.sub_handles[&65535].track_sid, "DTR_x");
         assert_eq!(reply.sub_handles[&65535].publisher_sid, "PA_x");
+    }
+
+    /// Go bounds `proto.Size(req)` on the request the participant received, so the room needs the same
+    /// number the socket carried. `AddTrack` already hands `description_size` up (`params.rs:540`); this is
+    /// the same seam on the data-track route.
+    #[test]
+    fn publish_data_track_carries_the_wire_size_of_the_request() {
+        use prost::Message;
+        let original = pb::PublishDataTrackRequest {
+            pub_handle: 65535,
+            name: "位置".into(),
+            encryption: pb::encryption::Type::Gcm as i32,
+            frame_encoding: Some(pb::DataTrackFrameEncoding {
+                value: Some(pb::data_track_frame_encoding::Value::Custom("x".repeat(40))),
+            }),
+            schema: Some(pb::DataTrackSchemaId {
+                name: "schema".into(),
+                encoding: Some(pb::DataTrackSchemaEncoding {
+                    value: Some(pb::data_track_schema_encoding::Value::Custom("e".into())),
+                }),
+            }),
+        };
+        let wire = original.encode_to_vec();
+        let Inbound::Forward(SessionRequest::PublishDataTrack(request)) = decode_request(
+            pb::SignalRequest {
+                message: Some(Req::PublishDataTrackRequest(original)),
+            },
+            &ClientMeta::default(),
+            &mut RequestCache::default(),
+        ) else {
+            panic!("publish must reach room")
+        };
+        assert_eq!(
+            request.description_size,
+            wire.len(),
+            "the bound must be measured on this message, not on a re-derived one"
+        );
+    }
+
+    /// The ladder v1.14.1's `:70` was read against: `VERDICT B custom=4084 size=4096 created=true` and
+    /// `custom=4085 size=4097 delivered=1[INVALID_REQUEST:...]`. Each row is 12 bytes of encoding overhead
+    /// plus the custom string, and 12 is also what distinguishes the sub-message from the `SignalRequest`
+    /// wrapper (which would add the tag-19 header and land on 4099 for the same input).
+    #[test]
+    fn the_carried_size_matches_the_oracle_rows_at_the_description_bound() {
+        for (custom, oracle_size) in [
+            (1, 11),
+            (2000, 2012),
+            (4083, 4095),
+            (4084, 4096),
+            (4085, 4097),
+            (5000, 5012),
+        ] {
+            let original = pb::PublishDataTrackRequest {
+                pub_handle: 1,
+                name: "ok".into(),
+                frame_encoding: Some(pb::DataTrackFrameEncoding {
+                    value: Some(pb::data_track_frame_encoding::Value::Custom(
+                        "x".repeat(custom),
+                    )),
+                }),
+                ..Default::default()
+            };
+            let Inbound::Forward(SessionRequest::PublishDataTrack(request)) = decode_request(
+                pb::SignalRequest {
+                    message: Some(Req::PublishDataTrackRequest(original)),
+                },
+                &ClientMeta::default(),
+                &mut RequestCache::default(),
+            ) else {
+                panic!("publish must reach room")
+            };
+            assert_eq!(
+                request.description_size, oracle_size,
+                "custom={custom}: pinned Go reports size={oracle_size} for this request"
+            );
+        }
     }
 
     #[test]

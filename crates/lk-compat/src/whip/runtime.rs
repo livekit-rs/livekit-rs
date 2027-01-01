@@ -73,6 +73,7 @@ pub(super) trait ParticipantTopics: Send + Sync {
         room: &'a RoomKey,
         identity: &'a Identity,
         sid: &'a ParticipantSid,
+        deadline: Instant,
     ) -> futures_util::future::BoxFuture<'a, Result<(), Failure>>;
     fn closed<'a>(
         &'a self,
@@ -166,9 +167,11 @@ impl WhipSessions {
         let lifecycle = self.lifecycle.read().expect("WHIP topics lock").clone();
         self.resources.lock().await.insert(sid.clone(), resource);
         if let Some(topics) = &lifecycle
-            && let Err(error) = topics.opened(&room, &identity, &sid).await
+            && let Err(error) = topics.opened(&room, &identity, &sid, deadline).await
         {
             self.resources.lock().await.remove(&sid);
+            // Admission can fail after the RPC topics have already been registered.
+            topics.closed(&room, &identity, &sid).await;
             // Registration failure must release the actual participant too.
             session
                 .apply(SessionRequest::Leave {

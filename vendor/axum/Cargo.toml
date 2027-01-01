@@ -67,6 +67,8 @@ allowed = [
 ]
 
 [features]
+# Opt-in Go `net/http` request-head limits for `axum::serve` (see `serve/mod.rs`).
+livekit-server-go-request-limits = ["http1", "hyper?/livekit-server-go-read-limit", "hyper?/livekit-server-go-refusal-writes"]
 __private = [
     "tokio",
     "http1",

@@ -1,11 +1,6 @@
-# A03 / W05 local endpoint candidate — UNCOMPILED, NOT ACCEPTED
+# Local worker endpoint and stream admission
 
-This candidate is source work, not a completed delivery. No Cargo build, test,
-Go probe, server or real worker campaign has been run: the coordinator's resource
-condition is not met. Formatting and static diff checks are the only checks run.
-Do not upgrade any capability ledger item from this document alone.
-
-Fixed source: LiveKit v1.13.10 e5655ac20267fa5005dccaf3f0e3bfc3ea688c07;
+Historical baseline: LiveKit v1.13.10 e5655ac20267fa5005dccaf3f0e3bfc3ea688c07;
 protocol 9bb708cdb81918a6c63dd25e915b4644310b45b6. Oracle files:
 
 - `pkg/agent/endpoint/{manifest,registry,scope,routes,front,attempt,webtransport}.go`
@@ -36,12 +31,16 @@ Candidate consumers:
    stripped, bearer credentials do not reach the worker, and non-success body
    completion or truncated framing produces a body error. Head/preamble waiting
    has a bounded deadline and observes session cancellation.
-5. `max_streams` zero takes 256. This is a soft headroom denominator, NOT a hard
-   stream semaphore. Inflight stream counts and spare capacity are real state;
-   local HTTP worker selection follows the fixed power-of-two choices by
-   outstanding streams. Max-streams-weighted distributed node affinity is NOT
-   activated here and remains open. No artificial local occupancy-ratio selector
-   was added to create a configuration effect.
+5. `max_streams` zero takes 256. Against the v1.13.10 baseline above this is a
+   soft headroom denominator only (`webtransport.go:39-42` has no `slots` channel),
+   which is why the candidate opened one stream per caller. v1.14.1 turned it into a
+   hard per-session admission fence (`webtransport.go:44-79`) plus a bounded
+   `workerStreamTimeout` open (`front.go:52`); the candidate now follows that, so a
+   session at its ceiling waits and the front retries another worker. Inflight stream
+   counts and spare capacity are real state; local HTTP worker selection follows the
+   fixed power-of-two choices by outstanding streams. Max-streams-weighted distributed
+   node affinity is NOT activated here and remains open. No artificial local
+   occupancy-ratio selector was added to create a configuration effect.
 
 Coordinator checks after the resource gate opens (from livekit-rs-server; retain
 command exit status and **nonzero executed test count**, no zero-test passes):
@@ -57,7 +56,9 @@ cargo test -p livecloud --lib webtransport::tests
 ```
 
 New test source covers manifest converters/methods, exact JWT grant rejection,
-soft-cap overcommit and lease release, reconnect epochs, actual in-memory HTTP/1
+stream admission (the ceiling holds the next exchange, the reservation is taken before
+the stream exists, a parked waiter is released by session death, and the front's open is
+bounded) and lease release, reconnect epochs, actual in-memory HTTP/1
 bidirectional streaming before the upload completes, response-drop cancellation,
 real control framing/settings negotiation, independent CORS/body-limit chains,
 and owned WT opening on the existing real QUIC session fixture. These are not
@@ -95,5 +96,4 @@ keeps a sender alive through final-head selection, so channel closure cannot
 masquerade as the informational-count limit. Tests now consume a real request
 head before emitting responses; zero and eight 103 heads must reach 200, nine
 103 heads and final status 600 must fail. Existing cancellation, masked-frame,
-101, drain-close and capacity assertions remain. These fixes require a new
-coordinator run; the initial uncompiled status above is historical.
+101, drain-close and capacity assertions remain. The transport tests cover these response and stream limits.

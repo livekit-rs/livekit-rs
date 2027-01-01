@@ -156,6 +156,10 @@ where
         ready!(self.poll_loop(cx))?;
 
         if self.is_done() {
+            // A raw head refusal keeps the connection alive for Go's `rstAvoidanceDelay`, and the
+            // upgrade path never reaches `poll_shutdown`, so this cannot ride on `should_shutdown`.
+            #[cfg(all(feature = "server", feature = "livekit-server-go-refusal-writes"))]
+            ready!(self.conn.poll_go_refusal_close(cx));
             if let Some(pending) = self.conn.pending_upgrade() {
                 self.conn.take_error()?;
                 return Poll::Ready(Ok(Dispatched::Upgrade(pending)));

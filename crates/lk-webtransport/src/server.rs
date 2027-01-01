@@ -88,12 +88,60 @@ impl ServerTls {
     }
 }
 
+/// `pkg/agent/endpoint/registry.go:36` `DefaultMaxStreams`: the stream count Go
+/// sizes the worker windows with when `agents.endpoints.max_streams` is unset.
+pub const DEFAULT_WORKER_MAX_STREAMS: u32 = 256;
+
+/// `pkg/limits/agentstreams.go:20` `MaxWorkerSessionStreams`: the ceiling Go
+/// clamps `agents.endpoints.max_streams` to before sizing the windows.
+pub const MAX_WORKER_SESSION_STREAMS: u32 = 1024;
+
+/// The `streamWindow` literal in `ConfigureReceiveWindows`. quic-go is pinned
+/// with `Initial == Max`, so no autotuning ever grows a stream window past this.
+pub const WORKER_STREAM_RECEIVE_WINDOW: u32 = 256 << 10;
+
+/// Receive credit for one worker session, mirroring
+/// `WebTransportServer.ConfigureReceiveWindows` (`pkg/service/webtransport.go:259`):
+/// a fixed window per endpoint stream plus the control stream, then that budget
+/// divided by 0.75 at the connection level, because quic-go only replenishes
+/// connection credit once a quarter of the window has been read. Reserving the
+/// extra quarter is what keeps streams the node is not reading from starving the
+/// control stream.
+///
+/// The `MAX_WORKER_SESSION_STREAMS` clamp bounds the connection window at
+/// `358_263_466`, so both halves fit a `u32` transport parameter.
+#[must_use]
+pub fn worker_receive_windows(max_streams: u32) -> (u32, u32) {
+    let streams = u64::from(if max_streams == 0 {
+        DEFAULT_WORKER_MAX_STREAMS
+    } else {
+        max_streams.min(MAX_WORKER_SESSION_STREAMS)
+    });
+    let budget = (streams + 1) * u64::from(WORKER_STREAM_RECEIVE_WINDOW);
+    (WORKER_STREAM_RECEIVE_WINDOW, ((budget * 4 + 2) / 3) as u32)
+}
+
 /// Build the Quinn `ServerConfig` over the `rtc-tls` pure-Rust QUIC crypto
-/// adapter (custom provider, no ring/aws-lc).
+/// adapter (custom provider, no ring/aws-lc), with the worker receive windows
+/// sized for `endpoint.DefaultMaxStreams`.
 ///
 /// # Errors
 /// Returns a rustls error if the certificate/key pair is invalid.
 pub fn server_config(tls: &ServerTls, token_master: &[u8]) -> Result<quinn::ServerConfig> {
+    server_config_with_max_streams(tls, token_master, 0)
+}
+
+/// As [`server_config`], sizing the flow-control windows for `max_streams`
+/// endpoint streams per worker session, i.e. Go's
+/// `ConfigureReceiveWindows(conf.Agents.Endpoints.MaxStreams)`.
+///
+/// # Errors
+/// Returns a rustls error if the certificate/key pair is invalid.
+pub fn server_config_with_max_streams(
+    tls: &ServerTls,
+    token_master: &[u8],
+    max_streams: u32,
+) -> Result<quinn::ServerConfig> {
     let crypto = Arc::new(
         QuinnServerConfig::new(
             tls.cert_chain.clone(),
@@ -109,6 +157,12 @@ pub fn server_config(tls: &ServerTls, token_master: &[u8]) -> Result<quinn::Serv
     );
     let mut config = quinn::ServerConfig::new(crypto, Arc::new(TokenKey::new(token_master)));
     let mut transport = quinn::TransportConfig::default();
+    // Go leaves quic-go's `MaxIncomingStreams`/`MaxIncomingUniStreams` at their
+    // 100 defaults, which is also the Quinn default, so only the two receive
+    // windows are set here.
+    let (stream_window, connection_window) = worker_receive_windows(max_streams);
+    transport.stream_receive_window(quinn::VarInt::from(stream_window));
+    transport.receive_window(quinn::VarInt::from(connection_window));
     transport.datagram_receive_buffer_size(tls.datagram_queue);
     if !tls.mtu_discovery {
         transport.mtu_discovery_config(None);

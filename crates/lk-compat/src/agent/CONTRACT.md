@@ -25,7 +25,7 @@ Internal limits (4096 workers, 256 pending and 4096 jobs per worker; 50 concurre
 ## Required proof before delivery
 
 1. Actual same fixed Go and Rust WebSocket transcript: no-upgrade404; missing/invalid/agent grant; proto/JSON switch; ping before register; unknown type/deployment; fixed deadline; endpoint fields on WS; status seq0/stale. Compare actual messages, codes and closes, avoiding generated-writer-only assumptions.
-2. Source-derived worker-state oracle: positive/negative availability, duplicate pending, unknown response, real assignment output, status transitions, termination, disconnect and backpressure cancellation. Time is injectable for exact source timestamp comparison.
+2. Source-derived worker-state oracle: positive/negative availability, duplicate pending, unknown response, real assignment output, status transitions, termination, disconnect and backpressure cancellation. Time is injectable for exact source timestamp comparison, and an attempt's stamps move only forward past the value they replace (`advance`, `worker.go:76-78`): a retry clears the previous `AcceptedAt`/`AssignedAt` and measures both as offsets from `StartedAt`, while the assignment token names the attempt it was minted for (`lk.agent.job_attempt`, `worker.go:534`).
 3. Unmodified official Python or JS agent worker registration and accepted job; real assigned token connects an official RTC SDK as AGENT, then leaves/terminates. A wire probe alone is insufficient SDK evidence.
 4. Actual room dispatch CRUD and close integration, generation/cancel negatives, and token claims source oracle. No worker/no availability must leave jobs pending or fail honestly.
 5. All existing functional API/TLS/SVC regressions remain; ordinary SDK clients require no changes. Performance thresholds are not a completion gate for this functional slice, but bounded memory and lifecycle correctness remain required.
@@ -55,6 +55,10 @@ main-executable launch and paired locked-Go differential remain separate open ga
 The endpoint continuation adds transparent WebSocket upgrades and raw frame
 splicing, actual per-worker tunnel admission (default max_streams/2, minimum1),
 frame-boundary1001 draining and owned early-start/force/shutdown drain tasks.
-The ordinary HTTP max_streams cap stays soft. Informational responses are now
+`max_streams` is a hard per-session admission fence, as v1.14.1 declares it: the
+exchange is reserved before its stream exists and the slot returns with the lease
+(`webtransport.go:44-79`), a waiter parked on a dead session fails instead of waiting,
+and an attempt parked at the ceiling is abandoned at `workerStreamTimeout` = 10 s so the
+front tries another worker (`front.go:52,488-492`). Informational responses are now
 bounded to8 and invalid final statuses rejected; forwarding allowed1xx heads to
 the final HTTP client remains a separate Hyper-server integration gap.
