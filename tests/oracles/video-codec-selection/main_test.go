@@ -64,6 +64,36 @@ type observation struct {
 	Output        map[string]any `json:"output"`
 }
 
+// The legacy fixture runner requires an immutable request and an ACK for every
+// row. LIVEKIT_ADDTRACK_CONTRACT=server-owned-layers exercises the newer gate
+// against the same inputs, including complete echoed requests on rejection.
+func expectedRefusal(id string, req *livekit.AddTrackRequest) (string, bool) {
+	// The audio fixtures use CAMERA. Source validation precedes mode validation.
+	if req.Source == livekit.TrackSource_CAMERA && req.Type == livekit.TrackType_AUDIO {
+		return "track source CAMERA does not match kind AUDIO", true
+	}
+	switch id {
+	case "case-distinct-exact-dedup", "identical-fallback-dedup",
+		"svc-explicit-99-retained", "video-negative-mode-retained":
+		return "", true
+	}
+	return "", false
+}
+
+func refusal(t *testing.T, f fixture, original *livekit.AddTrackRequest, got *livekit.RequestResponse) observation {
+	t.Helper()
+	message, _ := expectedRefusal(f.Case, original)
+	want := &livekit.RequestResponse{
+		Message: message,
+		Reason:  livekit.RequestResponse_INVALID_REQUEST,
+		Request: &livekit.RequestResponse_AddTrack{AddTrack: original},
+	}
+	if !proto.Equal(want, got) {
+		t.Fatalf("%s: wrong rejection: %v", f.Case, got)
+	}
+	return observation{f.SchemaVersion, f.Case, f.Input, map[string]any{"reason": got.Reason.String(), "message": got.Message}}
+}
+
 func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -166,7 +196,24 @@ func observe(t *testing.T, f fixture) observation {
 	synctest.Test(t, func(t *testing.T) {
 		var req livekit.AddTrackRequest
 		check(t, protojson.Unmarshal(f.Input.Request, &req))
-		original := proto.Clone(&req)
+		// addPendingTrack clears the server-owned fields in-place. Pass the
+		// unmodified wire input and require the exact postcondition on the full
+		// protobuf, including nested codec layers and unknown fields.
+		original := proto.CloneOf(&req)
+		current := os.Getenv("LIVEKIT_ADDTRACK_CONTRACT") == "server-owned-layers"
+		_, refused := expectedRefusal(f.Case, original)
+		refused = current && refused
+		if current && !refused {
+			clearRouting := func(layers []*livekit.VideoLayer) {
+				for _, l := range layers {
+					l.SpatialLayer, l.Rid, l.Ssrc, l.RepairSsrc = 0, "", 0, 0
+				}
+			}
+			clearRouting(original.Layers)
+			for _, c := range original.SimulcastCodecs {
+				clearRouting(c.Layers)
+			}
+		}
 		grants := &auth.ClaimGrants{Video: &auth.VideoGrant{}}
 		grants.Video.SetCanPublish(true)
 		grants.Video.SetCanSubscribe(false)
@@ -186,6 +233,7 @@ func observe(t *testing.T, f fixture) observation {
 		var mu sync.Mutex
 		var captured, source []*livekit.TrackPublishedResponse
 		var unexpected []string
+		var denied []*livekit.RequestResponse
 		joins := 0
 		sink.WriteMessageCalls(func(message proto.Message) error {
 			mu.Lock()
@@ -193,6 +241,10 @@ func observe(t *testing.T, f fixture) observation {
 			signal, ok := message.(*livekit.SignalResponse)
 			if ok && signal.GetJoin() != nil {
 				joins++
+				return nil
+			}
+			if ok && signal.GetRequestResponse() != nil {
+				denied = append(denied, proto.CloneOf(signal.GetRequestResponse()))
 				return nil
 			}
 			if !ok || signal.GetTrackPublished() == nil {
@@ -237,11 +289,18 @@ func observe(t *testing.T, f fixture) observation {
 			t.Fatal("observer crossed ACK-only boundary into connected/published media")
 		}
 		if !proto.Equal(&req, original) {
-			t.Fatal("AddTrack mutated source request")
+			t.Fatal("unexpected AddTrack request mutation")
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if joins != 1 || len(captured) != 1 || len(unexpected) != 0 {
+		if refused {
+			if joins != 1 || len(captured) != 0 || len(unexpected) != 0 || len(denied) != 1 {
+				t.Fatal("expected one refusal and no ACK")
+			}
+			result = refusal(t, f, original, denied[0])
+			return
+		}
+		if len(denied) != 0 || joins != 1 || len(captured) != 1 || len(unexpected) != 0 {
 			t.Fatalf("expected exactly one TrackPublished: captured=%d unexpected=%v", len(captured), unexpected)
 		}
 		ack := captured[0]
@@ -288,7 +347,11 @@ func observe(t *testing.T, f fixture) observation {
 			delete(c, "video_layer_mode")
 		}
 		result = observation{f.SchemaVersion, f.Case, f.Input, map[string]any{"cid": ack.Cid, "track": track}}
-		t.Logf("case=%s actual_TrackPublished=1 request_immutable=true ack_independent=true", f.Case)
+		if current {
+			t.Logf("case=%s actual_TrackPublished=1 request_sanitized=true ack_independent=true", f.Case)
+		} else {
+			t.Logf("case=%s actual_TrackPublished=1 request_immutable=true ack_independent=true", f.Case)
+		}
 	})
 	return result
 }

@@ -155,20 +155,7 @@ mod c63_publication_metadata {
     /// v1.14.1 added this gate (`participant.go:1541`), so four of the twelve C64 rows recorded at
     /// the v1.13.10 pin (`PROVENANCE.json` `reference_head e5655ac2…`) never reach a publication.
     fn layers_admitted(case: &MetadataCase) -> bool {
-        let list = |layers: &[Layer]| {
-            let mut seen = [false; 3];
-            layers.iter().all(|layer| match layer.quality {
-                0..=2 => !std::mem::replace(&mut seen[layer.quality as usize], true),
-                _ => false,
-            })
-        };
-        list(&case.input.request.layers)
-            && case
-                .input
-                .request
-                .simulcast_codecs
-                .iter()
-                .all(|codec| list(&codec.layers) && (0..=3).contains(&codec.video_layer_mode))
+        admitted(&case.input.request)
     }
 
     /// The refusal shape for a row the v1.14.1 gate rejects: one bare `INVALID_REQUEST`, no
@@ -213,6 +200,8 @@ mod c63_publication_metadata {
             "{}: one bare refusal, got {signals:?}",
             case.case
         );
+        assert_eq!(effects.len(), 1);
+        assert!(room.participants[&publisher.sid].pending.is_empty());
         assert!(publications(&effects, &publisher.sid).is_empty());
         assert_eq!(room.published_track_count(), 0);
         assert!(room.participants[&publisher.sid].info.tracks.is_empty());
@@ -560,13 +549,32 @@ mod c63_publication_metadata {
         assert_eq!(compared, 8, "only the admitted rows are comparable");
     }
 
-    /// NOTE: this paired cell compares against a recording whose `PROVENANCE.json` pins
-    /// `reference_head e5655ac2…` (v1.13.10). The v1.14.1 layer gate refuses four of its twelve
-    /// rows, so `observe_metadata` no longer produces a row for them; re-running this cell needs a
-    /// C63 recording taken at the v1.14.1 pin, which is a separate unit from the gate port.
+    // Keep the historical success-only recording separate from live observations.
+    strict_object!(LiveObservation {
+        schema_version: u32,
+        case: String,
+        input: MetadataInput,
+        output: Admission<MetadataOutput>,
+    });
+
+    fn observe_live(case: &MetadataCase) -> LiveObservation {
+        let output = if layers_admitted(case) {
+            Admission::Accepted(Box::new(observe_metadata(case).output))
+        } else {
+            assert_refused_at_add_track(case);
+            invalid_request("")
+        };
+        LiveObservation {
+            schema_version: case.schema_version,
+            case: case.case.clone(),
+            input: case.input.clone(),
+            output,
+        }
+    }
+
     fn compare_rows(
-        rust: &[MetadataObservation],
-        go: &[MetadataObservation],
+        rust: &[LiveObservation],
+        go: &[LiveObservation],
         cases: &[MetadataCase; 12],
     ) {
         assert_eq!(rust.len(), cases.len(), "exact Rust membership");
@@ -596,7 +604,7 @@ mod c63_publication_metadata {
             .create_new(true)
             .open(&rust_path)
             .expect("exclusively create C63_RUST_RESULTS");
-        let rust = cases.iter().map(observe_metadata).collect::<Vec<_>>();
+        let rust = cases.iter().map(observe_live).collect::<Vec<_>>();
         let mut writer = BufWriter::new(file);
         for row in &rust {
             serde_json::to_writer(&mut writer, row).expect("write actual Rust row");
@@ -617,7 +625,7 @@ mod c63_publication_metadata {
             .lines()
             .enumerate()
             .map(|(index, line)| {
-                serde_json::from_str::<MetadataObservation>(line)
+                serde_json::from_str::<LiveObservation>(line)
                     .unwrap_or_else(|error| panic!("C63 Go line {}: {error}", index + 1))
             })
             .collect::<Vec<_>>();

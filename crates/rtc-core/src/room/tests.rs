@@ -949,11 +949,65 @@ mod c61_video_quality_publish {
         cid: String,
         track: Track,
     });
+    // Both variants require exact object schemas. Never synthesize an ACK for
+    // the invalid rows retained in the original publication matrices.
+    strict_object!(Refusal {
+        reason: String,
+        message: String,
+    });
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Admission<T> {
+        Accepted(Box<T>),
+        Refused(Refusal),
+    }
+
+    fn invalid_request<T>(message: &str) -> Admission<T> {
+        Admission::Refused(Refusal {
+            reason: "INVALID_REQUEST".into(),
+            message: message.into(),
+        })
+    }
+
+    #[test]
+    fn refusal_requires_exact_fields_and_cannot_mask_an_ack() {
+        type ResultRow = Admission<Output>;
+        let refusal = invalid_request::<Output>("");
+        assert_eq!(
+            serde_json::from_str::<ResultRow>(r#"{"reason":"INVALID_REQUEST","message":""}"#).unwrap(),
+            refusal
+        );
+        for malformed in [
+            r#"{"reason":"INVALID_REQUEST"}"#,
+            r#"{"reason":"INVALID_REQUEST","message":"","track":{}}"#,
+            r#"{"reason":"INVALID_REQUEST","message":"","message":""}"#,
+            r#"["INVALID_REQUEST",""]"#,
+        ] {
+            assert!(serde_json::from_str::<ResultRow>(malformed).is_err());
+        }
+    }
+
+    fn admitted(request: &Request) -> bool {
+        let list = |layers: &[Layer]| {
+            let mut seen = [false; 3];
+            layers.iter().all(|layer| match layer.quality {
+                0..=2 => !std::mem::replace(&mut seen[layer.quality as usize], true),
+                _ => false,
+            })
+        };
+        list(&request.layers)
+            && request
+                .simulcast_codecs
+                .iter()
+                .all(|codec| list(&codec.layers) && (0..=3).contains(&codec.video_layer_mode))
+    }
+
     strict_object!(Observation {
         schema_version: u32,
         case: String,
         input: Input,
-        output: Output,
+        output: Admission<Output>,
     });
 
     impl Layer {
@@ -1180,6 +1234,39 @@ mod c61_video_quality_publish {
             })
             .collect::<Vec<_>>();
         assert_eq!(signals.len(), 1, "{} actual signals", case.case);
+        let input = &case.input.request;
+        let refusal = if input.layers.len() > 3
+            || input.simulcast_codecs.iter().any(|c| c.layers.len() > 3)
+        {
+            Some("track description exceeds limits")
+        } else if request.kind == TrackKind::Audio && request.source == TrackSource::Camera {
+            Some("track source CAMERA does not match kind AUDIO")
+        } else {
+            (!admitted(input)).then_some("")
+        };
+        if let Some(expected) = refusal {
+            assert_eq!(effects.len(), 1, "{} unexpected publication effects", case.case);
+            assert_eq!(signals[0].0, &publisher.sid);
+            assert!(matches!(
+                signals[0].1,
+                SignalEvent::RequestResponse {
+                    outcome: RequestOutcome::InvalidRequest,
+                    request_id: 0,
+                    message,
+                    ..
+                } if message == expected
+            ));
+            assert_eq!(room.published_track_count(), 0);
+            assert!(room.participants[&publisher.sid].pending.is_empty());
+            assert_eq!(request, original_request);
+            assert_eq!(case.input, original_input);
+            return Observation {
+                schema_version: case.schema_version,
+                case: case.case.clone(),
+                input: case.input.clone(),
+                output: invalid_request(expected),
+            };
+        }
         let (to, SignalEvent::TrackPublished { cid, track }) = signals[0] else {
             panic!("{} did not emit TrackPublished", case.case);
         };
@@ -1247,10 +1334,10 @@ mod c61_video_quality_publish {
             schema_version: case.schema_version,
             case: case.case.clone(),
             input: case.input.clone(),
-            output: Output {
+            output: Admission::Accepted(Box::new(Output {
                 cid: cid.clone(),
                 track: Track::from(track),
-            },
+            })),
         }
     }
 
@@ -1272,7 +1359,7 @@ mod c61_video_quality_publish {
         schema_version: u32,
         case: String,
         input: CodecInput,
-        output: Output,
+        output: Admission<Output>,
     });
 
     #[test]
@@ -1333,6 +1420,11 @@ mod c61_video_quality_publish {
                 }
             })
             .collect::<Vec<_>>();
+        assert_eq!(
+            observations.iter().filter(|r| matches!(r.output, Admission::Refused(_))).count(),
+            18,
+            "unexpected refusal count"
+        );
         let mut writer = BufWriter::new(file);
         for observation in &observations {
             serde_json::to_writer(&mut writer, observation).expect("write actual Rust observation");
@@ -1387,6 +1479,11 @@ mod c61_video_quality_publish {
             .open(&rust_path)
             .expect("exclusively create C61_RUST_RESULTS");
         let observations = cases.iter().map(observe).collect::<Vec<_>>();
+        assert_eq!(
+            observations.iter().filter(|r| matches!(r.output, Admission::Refused(_))).count(),
+            3,
+            "unexpected refusal count"
+        );
         let mut writer = BufWriter::new(file);
         for observation in &observations {
             serde_json::to_writer(&mut writer, observation).expect("write Rust observation");

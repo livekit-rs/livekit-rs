@@ -82,6 +82,31 @@ type observation struct {
 	Output        map[string]any `json:"output"`
 }
 
+// The legacy fixture runner requires an immutable request and an ACK for every
+// row. LIVEKIT_ADDTRACK_CONTRACT=server-owned-layers exercises the newer gate
+// against the same inputs, including complete echoed requests on rejection.
+func expectedRefusal(id string, req *livekit.AddTrackRequest) (string, bool) {
+	switch id {
+	case "c64-sdp-low-low-high", "c64-rtp-low-low-high", "c64-sdp-low-high-99", "c64-rtp-low-high-99":
+		return "", true
+	}
+	return "", false
+}
+
+func refusal(t *testing.T, f fixture, original *livekit.AddTrackRequest, got *livekit.RequestResponse) observation {
+	t.Helper()
+	message, _ := expectedRefusal(f.Case, original)
+	want := &livekit.RequestResponse{
+		Message: message,
+		Reason:  livekit.RequestResponse_INVALID_REQUEST,
+		Request: &livekit.RequestResponse_AddTrack{AddTrack: original},
+	}
+	if !proto.Equal(want, got) {
+		t.Fatalf("%s: wrong rejection: %v", f.Case, got)
+	}
+	return observation{f.SchemaVersion, f.Case, f.Input, map[string]any{"reason": got.Reason.String(), "message": got.Message}}
+}
+
 func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -183,7 +208,24 @@ func observe(t *testing.T, f fixture, j *journal) observation {
 	j.write(f.Case, "input", f.Input)
 	var req livekit.AddTrackRequest
 	check(t, protojson.Unmarshal(f.Input.Request, &req))
-	original := proto.Clone(&req)
+	// addPendingTrack clears the server-owned fields in-place. Pass the
+	// unmodified wire input and require the exact postcondition on the full
+	// protobuf, including nested codec layers and unknown fields.
+	original := proto.CloneOf(&req)
+	current := os.Getenv("LIVEKIT_ADDTRACK_CONTRACT") == "server-owned-layers"
+	_, refused := expectedRefusal(f.Case, original)
+	refused = current && refused
+	if current && !refused {
+		clearRouting := func(layers []*livekit.VideoLayer) {
+			for _, l := range layers {
+				l.SpatialLayer, l.Rid, l.Ssrc, l.RepairSsrc = 0, "", 0, 0
+			}
+		}
+		clearRouting(original.Layers)
+		for _, c := range original.SimulcastCodecs {
+			clearRouting(c.Layers)
+		}
+	}
 	if len(f.Input.Rids) != 0 || f.Input.Simulcast {
 		t.Fatal("only declared-SSRC/no-RID stimuli are implemented")
 	}
@@ -244,6 +286,7 @@ func observe(t *testing.T, f fixture, j *journal) observation {
 		enabled = append(enabled, &livekit.Codec{Mime: c.Mime, FmtpLine: c.Fmtp})
 	}
 	answers := make(chan *livekit.SessionDescription, 8)
+	denied := make(chan *livekit.RequestResponse, 8)
 	acks := make(chan *livekit.TrackPublishedResponse, 8)
 	candidates := make(chan *livekit.TrickleRequest, 64)
 	sink := &routingfakes.FakeMessageSink{}
@@ -252,6 +295,9 @@ func observe(t *testing.T, f fixture, j *journal) observation {
 		if signal, ok := message.(*livekit.SignalResponse); ok {
 			if answer := signal.GetAnswer(); answer != nil {
 				answers <- proto.Clone(answer).(*livekit.SessionDescription)
+			}
+			if r := signal.GetRequestResponse(); r != nil {
+				denied <- proto.CloneOf(r)
 			}
 			if ack := signal.GetTrackPublished(); ack != nil {
 				acks <- proto.Clone(ack).(*livekit.TrackPublishedResponse)
@@ -302,6 +348,16 @@ func observe(t *testing.T, f fixture, j *journal) observation {
 	// Normal non-migrating participant setup, via the public lifecycle API.
 	p.SetMigrateState(types.MigrateStateComplete)
 	p.AddTrack(&req)
+	if !proto.Equal(original, &req) {
+		t.Fatal("unexpected AddTrack request mutation")
+	}
+	if refused {
+		response := await(t, denied, "layer refusal")
+		if len(denied) != 0 || len(acks) != 0 || publicationCount.Load() != 0 || len(p.GetPublishedTracks()) != 0 {
+			t.Fatal("refusal must not publish")
+		}
+		return refusal(t, f, original, response)
+	}
 	ack := await(t, acks, "AddTrack ACK")
 	if ack.Cid != req.Cid || ack.Track == nil || ack.Track.Sid == "" {
 		t.Fatal("incomplete AddTrack ACK")
@@ -447,12 +503,19 @@ connection:
 	settled := publication.track.ToProto()
 	j.write(f.Case, "settled_track", settled)
 	if !proto.Equal(original, &req) {
-		t.Fatal("public methods mutated AddTrack request")
+		t.Fatal("unexpected publication request mutation")
 	}
 	if publicationCount.Load() != 1 || len(p.GetPublishedTracks()) != 1 {
 		t.Fatal("expected one real publication")
 	}
-	j.write(f.Case, "request_immutable", true)
+	if len(denied) != 0 {
+		t.Fatal("refusal after ACK")
+	}
+	if current {
+		j.write(f.Case, "request_sanitized", true)
+	} else {
+		j.write(f.Case, "request_immutable", true)
+	}
 	return observation{f.SchemaVersion, f.Case, f.Input, map[string]any{
 		"ack": projection(t, ack.Track), "callback": projection(t, publication.snapshot),
 		"settled": projection(t, settled), "callback_before_rtp": publication.writesAtCall == 0,
