@@ -43,6 +43,19 @@ We follow upstream changes to the CLI, configuration, SDK signaling, server APIs
 
 Read the [comparison methodology and results](https://livekit-rs.com/compatibility/) and [machine-readable evidence](https://livekit-rs.com/evidence/nat-recovery-2026-11-11.json).
 
+### Server API method coverage
+
+| Service | Official APIs | Covered in Rust |
+| --- | ---: | ---: |
+| RoomService | 14 | 14 |
+| AgentDispatchService | 3 | 3 |
+| Egress | 10 | 10 |
+| Ingress | 4 | 4 |
+| SIP | 19 | 19 |
+| **Total** | **50** | **50** |
+
+Rust has handlers for all 50 Twirp methods registered by the open-source LiveKit Server. Like the upstream server, Rust returns an unimplemented response for `ForwardParticipant`, `MoveParticipant`, and the three SIP sensitive input methods. Media and cluster behavior are verified separately.
+
 ## Verify locally
 
 ```sh

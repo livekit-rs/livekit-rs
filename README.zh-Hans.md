@@ -43,6 +43,19 @@ curl --fail http://127.0.0.1:7880/
 
 查看[对照方法和结果](https://livekit-rs.com/zh-hans/compatibility/)及[机器可读证据](https://livekit-rs.com/evidence/nat-recovery-2026-11-11.json)。
 
+### 服务端 API 方法覆盖
+
+| 服务 | 官方 API | Rust 已覆盖 |
+| --- | ---: | ---: |
+| RoomService | 14 | 14 |
+| AgentDispatchService | 3 | 3 |
+| Egress | 10 | 10 |
+| Ingress | 4 | 4 |
+| SIP | 19 | 19 |
+| **合计** | **50** | **50** |
+
+按官方开源 LiveKit Server 注册的 Twirp 方法统计。Rust 为全部 50 个方法提供了处理入口。其中，官方开源版对 `ForwardParticipant`、`MoveParticipant` 和 3 个 SIP 敏感输入方法返回未实现，Rust 保留相同行为。媒体和集群行为另行验收。
+
 ## 本地验证
 
 ```sh
