@@ -48,41 +48,29 @@ fn typed_out_of_date_is_not_reconstructed_from_code_or_text() {
     );
     assert!(!IoError::ordinary(IoError::out_of_date().message).is_ingress_out_of_date());
 }
-#[tokio::test]
-#[ignore = "requires actual fixed Go HTTP recovery boundary output"]
-async fn nil_state_matches_actual_go_http_failure_category() {
-    use axum::body::to_bytes;
-    let file = std::env::var("INGRESS_BOUNDARY_GO_RESULTS").unwrap();
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    let mut count = 0;
-    for row in rows
-        .iter()
-        .filter(|r| r["kind"] == "nil_state" || r["kind"] == "nil_store")
-    {
-        let response = super::failure::IngressFailure::PanicRecovery
-            .panic_response()
-            .unwrap();
-        assert_eq!(
-            u64::from(response.status().as_u16()),
-            row["status"].as_u64().unwrap()
-        );
-        assert_eq!(
-            response.headers()[axum::http::header::CONTENT_TYPE]
-                .to_str()
-                .unwrap(),
-            row["content_type"].as_str().unwrap()
-        );
-        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-        let text = std::str::from_utf8(&bytes).unwrap();
-        assert_eq!(
-            text.lines().next().unwrap(),
-            row["first_line"].as_str().unwrap()
-        );
-        assert!(row["dynamic_stack_omitted"].as_bool().unwrap());
-        count += 1;
-    }
-    assert_eq!(count, 4);
+#[test]
+#[ignore = "requires GO_BIN, RS_BIN, fresh INGRESS_WIRE_OUTPUT, Python, Redis and lsof"]
+fn nil_state_matches_actual_go_http_failure_category() {
+    // Go handles a missing Redis state key separately from a disconnected store.
+    // Exercise both through real Twirp handlers on the same connection.
+    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/interop/ingress-panic-transport/run-owned.py");
+    let output = std::path::PathBuf::from(std::env::var_os("INGRESS_WIRE_OUTPUT").unwrap());
+    let status = std::process::Command::new("python3")
+        .arg(runner)
+        .arg("--go")
+        .arg(std::env::var_os("GO_BIN").unwrap())
+        .arg("--rust")
+        .arg(std::env::var_os("RS_BIN").unwrap())
+        .arg("--output")
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success(), "see {}", output.display());
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("execution.json")).unwrap()).unwrap();
+    assert_eq!(receipt["status"], "PASS");
+    assert_eq!(receipt["cases"].as_array().unwrap().len(), 4);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Physical no-Redis Ingress Twirp panic connection parity on owned sockets."""
+"""Compare real Ingress Twirp responses with a missing store or missing state key."""
 import argparse
 import base64
 import hashlib
@@ -12,8 +12,8 @@ import subprocess
 import time
 from pathlib import Path
 
-EXPECTED_BODY = b'{"code":"internal","msg":"Internal service panic"}'
-PANIC_METHODS = ("UpdateIngress", "DeleteIngress")
+EXPECTED_BODY = b'{"code":"internal","msg":"ingress not connected (redis required)"}'
+METHODS = ("UpdateIngress", "DeleteIngress")
 
 
 def sha(path):
@@ -40,11 +40,11 @@ def token():
     ).rstrip(b"=")
 
 
-def request(method=None, auth=None):
+def request(method=None, auth=None, ingress_id="IN_owned_no_store"):
     if method is None:
         return b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
     path = "/twirp/livekit.Ingress/" + method
-    body = b'{"ingressId":"IN_owned_no_store"}'
+    body = compact({"ingressId": ingress_id})
     parts = [f"POST {path} HTTP/1.1", "Host: 127.0.0.1",
              "Content-Type: application/json", f"Content-Length: {len(body)}"]
     if auth is not None:
@@ -104,18 +104,34 @@ class Wire:
             raise AssertionError("no explicit HTTP body framing")
         return status, headers, body
 
-    def retired(self, following=None):
-        assert not self.buf, "second request returned bytes"
-        try:
-            if following is not None:
-                self.sock.sendall(following)
-            chunk = self.sock.recv(1)
-        except ConnectionResetError:
-            return "reset"
-        except BrokenPipeError:
-            return "broken_pipe"
-        assert not chunk, "second request returned bytes"
-        return "eof"
+
+def verify_listener(process, port, protocol="TCP"):
+    args = ["lsof", "-nP", "-t", f"-i{protocol}:{port}"]
+    if protocol == "TCP":
+        args.append("-sTCP:LISTEN")
+    pids = subprocess.check_output(args, text=True, timeout=5).split()
+    assert process.poll() is None and set(pids) == {str(process.pid)}, (port, pids)
+
+
+def seed(redis, method, ingress_id):
+    # IngressInfo fields from livekit_ingress.proto. Write the durable record
+    # and its indexes only, exactly as after losing the separate state key.
+    def field(tag, value):
+        data = value.encode()
+        assert len(data) < 128
+        return bytes([tag * 8 + 2, len(data)]) + data
+
+    update = method == "UpdateIngress"
+    stream_key = "SK_" + ingress_id
+    info = field(1, ingress_id) + field(8, "room-f6") + field(9, "participant")
+    if update:
+        info += field(3, stream_key) + field(4, "https://host/whip") + bytes([40, 1, 88, 1])
+        assert redis("HSET", "{ingress}_stream_key", stream_key, ingress_id) == "1"
+    else:
+        info += field(4, "https://host/live.m3u8") + bytes([40, 2])
+    assert redis("-x", "HSET", "ingress", ingress_id, data=info) == "1"
+    assert redis("SADD", "room_{ingress}:room-f6", ingress_id) == "1"
+    assert redis("EXISTS", "{ingress}_state:" + ingress_id) == "0"
 
 
 def reserve(kind):
@@ -131,7 +147,7 @@ def assert_free(port, kind):
         sock.bind(("127.0.0.1", port))
 
 
-def case(binary, label, output):
+def case(binary, label, output, broker=None):
     tcp = [reserve(socket.SOCK_STREAM) for _ in range(2)]
     udp = reserve(socket.SOCK_DGRAM)
     port, rtc_tcp, rtc_udp = [sock.getsockname()[1] for sock in [*tcp, udp]]
@@ -146,6 +162,19 @@ def case(binary, label, output):
                 "ips": {"includes": ["127.0.0.1/32"]}},
         "turn": {"enabled": False}, "logging": {"level": "info"},
     }))
+    if broker:
+        process, redis_port = broker
+        settings = json.loads(config.read_bytes())
+        settings["redis"] = {"address": f"127.0.0.1:{redis_port}"}
+        config.write_bytes(compact(settings))
+
+        def redis(*args, data=None):
+            verify_listener(process, redis_port)
+            return subprocess.check_output(
+                ["redis-cli", "-h", "127.0.0.1", "-p", str(redis_port), "--raw", *args],
+                input=data, timeout=5,
+            ).decode().strip()
+
     env = {k: v for k, v in os.environ.items() if not k.startswith("LIVEKIT_")
            and k not in ("REDIS_HOST", "REDIS_PASSWORD")}
     result = {"server": label, "binary": str(binary), "binary_sha256": sha(binary),
@@ -176,6 +205,13 @@ def case(binary, label, output):
         # Go starts its listener before publishing running=true after 100ms.
         # Do not signal Stop during that startup window.
         time.sleep(.25)
+        verify_listener(proc, port)
+        verify_listener(proc, rtc_tcp)
+        verify_listener(proc, rtc_udp, "UDP")
+        result["ports"] = [port, rtc_tcp, rtc_udp]
+        if broker:
+            result["redis_pid"] = process.pid
+            result["redis_port"] = redis_port
         auth = token()
         with connect() as sock:
             wire = Wire(sock)
@@ -185,30 +221,44 @@ def case(binary, label, output):
             sock.sendall(request())
             assert wire.response()[0] == 200, "ordinary failure must allow reuse"
         result["ordinary_error_reused"] = True
-        for method in PANIC_METHODS:
+        for method in METHODS:
             for followup in ("sequential", "pipelined"):
+                ingress_id = f"IN_{method}_{followup}"
+                if broker:
+                    seed(redis, method, ingress_id)
                 with connect() as sock:
                     wire = Wire(sock)
                     sock.sendall(request())
                     assert wire.response()[0] == 200
-                    sock.sendall(request(method, auth) + (request() if followup == "pipelined" else b""))
+                    sock.sendall(request(method, auth, ingress_id) + (request() if followup == "pipelined" else b""))
                     status, headers, body = wire.response()
                     row = {"method": method, "followup": followup, "status": status,
                            "connection_headers": headers.get("connection", []),
                            "content_type": headers.get("content-type", []),
                            "body": body.decode(), "content_length": headers.get("content-length", [])}
                     result["cases"].append(row)
-                    assert status == 500 and body == EXPECTED_BODY, row
-                    assert headers.get("content-length") == [str(len(EXPECTED_BODY))], row
                     assert headers.get("content-type") == ["application/json"], row
-                    row["same_connection_retirement"] = wire.retired(
-                        request() if followup == "sequential" else None)
-                    row["fresh_health"] = health()
-                    assert row["fresh_health"]
-        result["silent_retirement"] = all(not row["connection_headers"] for row in result["cases"])
-        result["status"] = "PASS" if result["silent_retirement"] else "FAIL"
-        if not result["silent_retirement"]:
-            result["error"] = "Twirp panic retired the wire but advertised Connection"
+                    assert not row["connection_headers"], row
+                    if broker:
+                        assert status == 200, row
+                        info = json.loads(body)
+                        assert info["ingress_id"] == ingress_id and info["room_name"] == "room-f6"
+                        assert info["state"]["status"] == "ENDPOINT_INACTIVE", info
+                        assert redis("EXISTS", "{ingress}_state:" + ingress_id) == "0"
+                        present = "1" if method == "UpdateIngress" else "0"
+                        assert redis("HEXISTS", "ingress", ingress_id) == present
+                        assert redis("SISMEMBER", "room_{ingress}:room-f6", ingress_id) == present
+                        if method == "UpdateIngress":
+                            assert redis("HGET", "{ingress}_stream_key", "SK_" + ingress_id) == ingress_id
+                    else:
+                        assert status == 500 and body == EXPECTED_BODY, row
+                        assert headers.get("content-length") == [str(len(EXPECTED_BODY))], row
+                    if followup == "sequential":
+                        sock.sendall(request())
+                    assert wire.response()[0] == 200, row
+                    row["reused"] = True
+                    assert health()
+        result["status"] = "PASS"
     except Exception as exc:
         result["status"] = "FAIL"
         result["error"] = f"{type(exc).__name__}: {exc}"
@@ -240,14 +290,51 @@ def case(binary, label, output):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("assertions must be enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", type=Path, required=True)
     parser.add_argument("--rust", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    cases = [case(binary.resolve(strict=True), label, args.output)
-             for label, binary in [("go", args.go), ("rust", args.rust)]]
+    cases = []
+    for label, path in [("go", args.go), ("rust", args.rust)]:
+        binary = path.resolve(strict=True)
+        cases.append(case(binary, label, args.output))
+        with reserve(socket.SOCK_STREAM) as sock:
+            port = sock.getsockname()[1]
+        with (args.output / (label + "-redis.log")).open("wb") as log:
+            broker = subprocess.Popen([
+                "redis-server", "--bind", "127.0.0.1", "--port", str(port),
+                "--save", "", "--appendonly", "no", "--dir", str(args.output.resolve()),
+            ], stdout=log, stderr=subprocess.STDOUT)
+            try:
+                for _ in range(100):
+                    assert broker.poll() is None
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=.1):
+                            break
+                    except OSError:
+                        time.sleep(.05)
+                verify_listener(broker, port)
+                cases.append(case(binary, label + "-state", args.output, (broker, port)))
+            finally:
+                broker.terminate()
+                broker.wait(timeout=10)
+    # Compare complete response objects, including optional and default fields.
+    # The two implementations can serialize JSON object members in different orders.
+    for go, rust in zip(cases[:2], cases[2:]):
+        if go["status"] == rust["status"] == "PASS":
+            assert len(go["cases"]) == len(rust["cases"]) == 4
+            for a, b in zip(go["cases"], rust["cases"]):
+                for key in ("method", "followup", "status", "content_type", "reused"):
+                    if a[key] != b[key]:
+                        rust["error"] = f"{a['method']} differs in {key}"
+                        rust["status"] = "FAIL"
+                if json.loads(a["body"]) != json.loads(b["body"]):
+                    rust["error"] = f"{a['method']} body differs"
+                    rust["status"] = "FAIL"
     result = {"cases": cases, "script_sha256": sha(Path(__file__)),
               "status": "PASS" if all(row["status"] == "PASS" for row in cases) else "FAIL"}
     (args.output / "execution.json").write_text(json.dumps(result, indent=2) + "\n")
