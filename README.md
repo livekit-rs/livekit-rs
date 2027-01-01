@@ -28,18 +28,32 @@ Connect a LiveKit client to `ws://127.0.0.1:7880` with the returned token. Use d
 - **LiveKit interfaces** including client signaling, JWT authorization, Twirp Server APIs, and webhooks in the tested configurations.
 - **Single-node deployment** with direct UDP media, ICE/TCP, built-in TURN/UDP, and HTTPS/WSS through a reverse proxy or native TLS.
 - **Rust runtime** built on Tokio and Axum. A standalone deployment does not require a Go runtime, Redis, or a database.
+- **Media recovery** includes RTX budgets for audio and video, downstream FlexFEC encoding and repair packets, and VP8 simulcast and VP9 temporal layer selection.
+- **Cluster operation** uses Redis for room routing across Go and Rust nodes. Nodes can drain before rolling replacement or rollback.
+- **Access control** supports token revocation, TURN allocation and permission limits, and optional blocking of private webhook destinations.
+- **Agent workers** support protocol 2, dispatch with a thread ID, scoped job tokens, and per-session HTTP stream limits over WebTransport.
 
 ## Compatibility with the official Go server
 
 We follow upstream changes to the CLI, configuration, SDK signaling, server APIs, media forwarding, and cluster protocols. Each comparison pins a Go release and a Rust build so the results can be reproduced. Verify your deployment against the versions and scenarios covered by the report.
 
-| Area | Evidence or current scope |
+### Verified scenarios
+
+The comparison used Go LiveKit Server v1.14.1, Rust [04fbadb7](https://github.com/livekit-rs/livekit-rs/commit/04fbadb7) and LiveKit JS SDK 2.23.0 for browser tests.
+
+| Area | What the comparison verified |
 | --- | --- |
-| CLI and configuration | The published comparison covers the CLI options tested at the time. Check your flags against both binaries with `help-verbose`. |
-| SDK and media | Verified SDK campaigns cover scoped signaling, media, data, and recovery scenarios. Check the exact profile before migrating. |
-| Network recovery | In the published isolated IPv4 NAT campaign, Go passed 4 of 4 attempts and Rust passed 3 of 4. The first Rust single-PC attempt timed out before joining. Two Rust reruns passed. |
-| Full parity | Full compatibility remains under verification, including mixed Go and Rust clusters. |
-| Video stability | The goal is more stable streams on equal hardware. The published recovery campaign does not measure an overall stability advantage. |
+| CLI and protocol | Both servers exposed the same 315 long option names. All 23 schema files matched the protocol snapshot at `74479d5d`. |
+| [Media recovery](tests/interop/media-recovery) | Downstream FlexFEC packets recovered lost media. With packet loss and explicit subscriber quality changes, both servers delivered VP8 screen sharing at 1280×720 → 320×180 → 1280×720. |
+| [Mixed clusters](tests/interop/cluster-sdk) | Eight SDK scenarios covered room ownership, two-way decoding, ordered data and reconnection. Three nodes were replaced one at a time from Go to Rust and back. Drain and restart after an abnormal exit were also tested. |
+| [Cross-node room control](tests/interop/cluster-room-api) | Four combinations exercised participant updates, mute, subscriptions, targeted data and leave cleanup through a node other than the room owner. |
+| Agent endpoints | Both servers rejected invalid thread IDs, dispatched valid jobs and issued verifiable tokens. With `max_streams=1`, a second request waited for release. With `2`, it completed while the first was still open. |
+| Ingress and SIP | HTTP statuses and error codes matched in 101 Ingress and 246 SIP cases, including connection limits, missing Ingress state, phone number normalization and IP/CIDR validation. |
+| [Automatic recording](tests/interop/egress-linux) | Official Egress v1.16.0 recorded an audio track automatically in two runs per server. Each Ogg/Opus file decoded to the expected test tone. |
+
+**Verification limits.** The workspace run had 4,804 passes, zero failures and 294 ignored tests. Across separate runs and builds, 292 passed independently and two ran as helpers. Cold-start bandwidth recovery remains inconsistent. A separate Egress and webhook comparison recorded nine differences, including event ordering, timing and generated media fields. Some error messages and metric labels also differ. These results cover the scenarios above and do not establish full parity.
+
+In the earlier isolated IPv4 NAT campaign, Go passed 4 of 4 attempts and Rust passed 3 of 4. The first Rust single-PC attempt timed out before joining. Two Rust reruns passed.
 
 Read the [comparison methodology and results](https://livekit-rs.com/compatibility/) and [machine-readable evidence](https://livekit-rs.com/evidence/nat-recovery-2026-11-11.json).
 
