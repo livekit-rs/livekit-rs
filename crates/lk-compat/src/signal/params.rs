@@ -403,11 +403,55 @@ fn decode_join_request(raw: &str) -> Result<pb::JoinRequest, HttpFailure> {
         .map_err(|_| HttpFailure::new(StatusCode::BAD_REQUEST, "cannot unmarshal join request"))
 }
 
+// Go encoding/json replaces each malformed UTF-8 byte and unpaired UTF-16
+// escape in a string. Keep syntax and type validation in the normal decoder.
+fn repair_attribute_text(bytes: &[u8]) -> Vec<u8> {
+    fn code_unit(bytes: &[u8]) -> Option<u16> {
+        let hex = bytes.strip_prefix(br"\u")?.get(..4)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+
+    let mut repaired = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        repaired.extend_from_slice(chunk.valid().as_bytes());
+        for _ in chunk.invalid() {
+            repaired.extend_from_slice("�".as_bytes());
+        }
+    }
+    let mut pos = 0;
+    while pos < repaired.len() {
+        if repaired[pos] != b'\\' {
+            pos += 1;
+            continue;
+        }
+        match code_unit(&repaired[pos..]) {
+            Some(0xd800..=0xdbff)
+                if matches!(code_unit(&repaired[pos + 6..]), Some(0xdc00..=0xdfff)) =>
+            {
+                pos += 12;
+            }
+            Some(0xd800..=0xdfff) => {
+                repaired[pos + 2..pos + 6].copy_from_slice(b"fffd");
+                pos += 6;
+            }
+            Some(_) => pos += 6,
+            // Includes a literal escaped backslash before a uXXXX sequence.
+            None => pos += 2,
+        }
+    }
+    repaired
+}
+
 /// `attributes` query param: base64URL(JSON object of strings).
 fn decode_attributes(enc: &str) -> Option<BTreeMap<String, String>> {
     let bytes = decode_rtc_query(enc).ok()?;
     // encoding/json accepts null maps and leaves null string entries at their zero value.
-    let attrs: Option<BTreeMap<String, Option<String>>> = serde_json::from_slice(&bytes).ok()?;
+    let attrs: Option<BTreeMap<String, Option<String>>> = serde_json::from_slice(&bytes)
+        .or_else(|_| serde_json::from_slice(&repair_attribute_text(&bytes)))
+        .ok()?;
     Some(
         attrs
             .unwrap_or_default()
@@ -1585,6 +1629,36 @@ mod join_budget_tests {
         assert!(decode_attributes(&enc.encode("null")).unwrap().is_empty());
         assert_eq!(decode_attributes(&enc.encode(r#"{"a":null}"#)).unwrap()["a"], "");
         assert!(decode_attributes(&enc.encode(r#"{"a":42}"#)).is_none());
+    }
+
+    #[test]
+    fn rtc_attribute_unicode_replacement_preserves_claim_checks() {
+        let enc = base64::engine::general_purpose::URL_SAFE;
+        let query = HashMap::from([(
+            "attributes".to_owned(),
+            enc.encode(r#"{"name":"\ud800","region":"广州","device":"\ud83d\ude03","escaped":"\\ud800"}"#),
+        )]);
+        let mut grants = Grants { identity: "alice".into(), ..Default::default() };
+        grants.video.room = "r".into();
+        grants.video.room_join = true;
+        for strict in [false, true] {
+            let join = |allowed| {
+                let mut claims = grants.clone();
+                claims.video.can_update_own_metadata = Some(allowed);
+                parse_join(Some(claims), &query, &HeaderMap::new(), None, false, strict)
+                    .unwrap().finish()
+            };
+            assert_eq!(join(false).unwrap_err().status, StatusCode::UNAUTHORIZED);
+            let attrs = join(true).unwrap().attributes;
+            assert_eq!(attrs["name"], "�");
+            assert_eq!(attrs["region"], "广州");
+            assert_eq!(attrs["device"], "😃");
+            assert_eq!(attrs["escaped"], r"\ud800");
+        }
+        let broken = enc.encode(b"{\"key\xff\":\"x\xe2\x82\"}");
+        assert_eq!(decode_attributes(&broken).unwrap()["key�"], "x��");
+        assert!(decode_attributes(&enc.encode(r#"{"name":"\udc01","n":42}"#)).is_none());
+        assert!(decode_attributes(&enc.encode(r#"{"name":"\uZZZZ"}"#)).is_none());
     }
 
     #[test]
