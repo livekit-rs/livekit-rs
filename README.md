@@ -22,6 +22,17 @@ curl --fail http://127.0.0.1:7880/
 
 Connect a LiveKit client to `ws://127.0.0.1:7880` with the returned token. Use development credentials only for local testing. For deployment, start with the [standalone configuration](examples/standalone.yaml) and follow the [deployment guide](https://livekit-rs.com/guides/#deploy-a-single-node).
 
+## Startup memory
+
+| Median process RSS | livekit-rs | Go LiveKit Server v1.14.1 |
+| --- | ---: | ---: |
+| First HTTP 200 | 143.3 MiB | 46.5 MiB |
+| Idle 5 seconds later | 143.3 MiB | 46.7 MiB |
+
+Matching Go’s ASCII digit and word classes in User-Agent filters reduced Rust’s idle median from 165.6 to 143.3 MiB (13.4%). Rust still used 3.07× the Go process RSS in this test.
+
+Six alternating starts per server on one Apple M1 Max with macOS 27.2.1, optimized builds, local development mode, no clients or Redis. This measures idle memory only. [Method and raw samples](benchmarks/startup.md).
+
 ## Features
 
 - **WebRTC SFU** for audio, video, and reliable data, with tested simulcast and selected scalable-video profiles.

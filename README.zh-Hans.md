@@ -22,6 +22,17 @@ curl --fail http://127.0.0.1:7880/
 
 用返回的令牌将 LiveKit 客户端连接到 `ws://127.0.0.1:7880`。开发凭据仅供本机测试。部署请从[单机配置模板](examples/standalone.yaml)开始，并参考[部署指南](https://livekit-rs.com/zh-hans/guides/#单机部署)。
 
+## 启动内存对比
+
+| 进程常驻内存（RSS 中位数） | livekit-rs | 官方 Go LiveKit Server v1.14.1 |
+| --- | ---: | ---: |
+| 首次 HTTP 200 | 143.3 MiB | 46.5 MiB |
+| 就绪后空载 5 秒 | 143.3 MiB | 46.7 MiB |
+
+User-Agent 过滤规则采用 Go 的 ASCII 数字和单词字符范围后，Rust 空载中位数从 165.6 降至 143.3 MiB，下降 13.4%。本轮 Rust 仍占用 Go 的 3.07 倍内存。
+
+同一台 Apple M1 Max，macOS 27.2.1，优化构建，本地开发模式，两端交替各启动 6 次，无客户端和 Redis。数据仅反映空载表现。[复测方法与原始数据](benchmarks/startup.md)。
+
 ## 功能
 
 - **WebRTC SFU** 转发音频、视频和可靠数据。已测试 Simulcast 和指定的可伸缩视频配置。

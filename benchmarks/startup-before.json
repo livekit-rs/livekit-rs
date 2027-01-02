@@ -1,0 +1,84 @@
+{
+  "Rust": {
+    "sha256": "5f71d8f256499747451959d33fb77662565984922ec660a3904e017d78483592",
+    "bytes": 45909632,
+    "runs": [
+      {
+        "ready_ms": 855.5,
+        "ready_KiB": 178896,
+        "idle_5s_KiB": 178976
+      },
+      {
+        "ready_ms": 231.1,
+        "ready_KiB": 179904,
+        "idle_5s_KiB": 179984
+      },
+      {
+        "ready_ms": 219.4,
+        "ready_KiB": 176176,
+        "idle_5s_KiB": 176256
+      },
+      {
+        "ready_ms": 214.6,
+        "ready_KiB": 179632,
+        "idle_5s_KiB": 162928
+      },
+      {
+        "ready_ms": 300.3,
+        "ready_KiB": 177104,
+        "idle_5s_KiB": 147760
+      },
+      {
+        "ready_ms": 205.2,
+        "ready_KiB": 176608,
+        "idle_5s_KiB": 159280
+      }
+    ],
+    "median": {
+      "ready_ms": 225.25,
+      "ready_KiB": 178000.0,
+      "idle_5s_KiB": 169592.0
+    }
+  },
+  "Go": {
+    "sha256": "f86a4752ca94c99be55a09e7a50f7ec931ebdb744501ea040f4f99c71c913ac7",
+    "bytes": 86485234,
+    "runs": [
+      {
+        "ready_ms": 64.4,
+        "ready_KiB": 46448,
+        "idle_5s_KiB": 46592
+      },
+      {
+        "ready_ms": 211.6,
+        "ready_KiB": 47392,
+        "idle_5s_KiB": 47568
+      },
+      {
+        "ready_ms": 44.0,
+        "ready_KiB": 46016,
+        "idle_5s_KiB": 46144
+      },
+      {
+        "ready_ms": 32.5,
+        "ready_KiB": 47648,
+        "idle_5s_KiB": 48496
+      },
+      {
+        "ready_ms": 61.5,
+        "ready_KiB": 48032,
+        "idle_5s_KiB": 48096
+      },
+      {
+        "ready_ms": 36.6,
+        "ready_KiB": 48176,
+        "idle_5s_KiB": 48224
+      }
+    ],
+    "median": {
+      "ready_ms": 52.75,
+      "ready_KiB": 47520.0,
+      "idle_5s_KiB": 47832.0
+    }
+  }
+}
