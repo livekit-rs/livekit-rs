@@ -4,6 +4,8 @@
 
 **livekit-rs 是用 Rust 编写的开源 WebRTC 服务器。** 它转发实时音频、视频和数据，持续对标官方开源 LiveKit Server，目标是在单机和集群部署中实现 100% 兼容。
 
+**空载内存比官方 Go LiveKit Server v1.14.1 低 46.6%**。在同一台 Mac 上[各启动 10 次](benchmarks/startup.md)，就绪 5 秒后的常驻内存（RSS）中位数为 **livekit-rs 24.5 MiB，Go 45.9 MiB**。
+
 ## 快速开始
 
 在仓库根目录使用锁定的 Rust 工具链和依赖构建。

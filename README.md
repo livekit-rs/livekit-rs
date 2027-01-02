@@ -4,6 +4,8 @@
 
 **livekit-rs is an open-source WebRTC server written in Rust.** It forwards real-time audio, video, and data. We track the official open-source LiveKit Server and aim for 100% compatibility in both standalone and clustered deployments.
 
+**46.6% less idle memory than Go LiveKit Server v1.14.1** in our [10-run macOS benchmark](benchmarks/startup.md). Five seconds after readiness, median RSS was **24.5 MiB** for livekit-rs and **45.9 MiB** for Go.
+
 ## Quick start
 
 Build from the repository root with the Rust toolchain specified by the repository and lockfile.
