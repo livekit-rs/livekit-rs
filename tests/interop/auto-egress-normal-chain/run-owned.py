@@ -1446,6 +1446,21 @@ def webhook_files_shape(files):
                                  if v not in (None, "", 0, "0")})}
 
 
+def recording_files_match(payload, artifacts):
+    """Check raw protobuf file results against this recording before comparing engines."""
+    files = (payload or {}).get("fileResults") or (payload or {}).get("file_results") or []
+    if not artifacts or len(files) != len(artifacts):
+        return False
+    # The worker clocks Opus at 48 kHz. Its sample count and size are independently
+    # checked against the final Ogg granule and the file read from disk in record_shape.
+    expected = sorted((a["filename"], str(a["opus_samples"] * 1_000_000_000 // 48_000),
+                       str(a["size"])) for a in artifacts)
+    if not all(isinstance(f, dict) and isinstance(f.get("filename"), str) for f in files):
+        return False
+    return sorted((f["filename"], str(f.get("duration")), str(f.get("size")))
+                  for f in files) == expected
+
+
 def file_results_shape(payload, artifacts):
     """What the public single-egress read says about the files this recording wrote, keys and positivity.
 
@@ -1694,6 +1709,7 @@ class Engine:
         self.name = name
         self.binary = binary
         self.worker = worker
+        self.sdk_video_sources = {}
         self.redis_binary = redis_binary
         self.shared = shared
         self.owns_redis = shared is None
@@ -2306,6 +2322,13 @@ class Engine:
             status, payload = self.twirp("Egress", "ListEgress", {"egressId": egress_id})
             items = payload.get("items") if isinstance(payload, dict) else None
             items = items if isinstance(items, list) else []
+            own = [a for a in artifacts if a["egress_id"] == egress_id]
+            if len(items) != 1 or not recording_files_match(items[0], own):
+                failures.add("record_store_file_mismatch")
+            ended = [(e.get("body") or {}).get("egressInfo") for e in events
+                     if e.get("egress_id") == egress_id and e.get("event") == "egress_ended"]
+            if not ended or not all(recording_files_match(info, own) for info in ended):
+                failures.add("record_webhook_file_mismatch")
             shape = file_results_shape(items[0] if len(items) == 1 else None, artifacts)
             shape["status"] = status
             shape["rows"] = len(items)
@@ -2598,6 +2621,11 @@ class Engine:
              "io_create": [r for r in self.rows("io_create") if r["egress_id"] in set(ids)],
              "io_update": [r for r in self.rows("io_update") if r["egress_id"] in set(ids)]},
             indent=1, sort_keys=True, default=str))
+        for event in seen:
+            if event.get("event") in ("track_published", "track_unpublished"):
+                track = (event.get("body") or {}).get("track") or {}
+                if track.get("sid") in self.sdk_video_sources:
+                    check_webhook_layers(track, self.sdk_video_sources[track["sid"]])
         # What the server actually holds for each publisher: the track kinds it received
         # RTP for. A launch count can only be judged against this, never against what the
         # client asked to publish.
@@ -2875,12 +2903,15 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 out["api"].append(["CreateRoom-refused", *T("RoomService", "CreateRoom",
                                                             {"name": "ae-refused",
                                                              "egress": {"room": RECORDING["room"]}})])
-                pub = leg_publish(engine, "ae-failw", join="sdk",
+                pub = leg_publish(engine, "ae-failw", join="sdk", verify_tracks=True,
                                   room_config={"egress": {
                                       "participant": RECORDING["participant"],
                                       "tracks": RECORDING["tracks"]}})
                 out["api"] = pub.get("api", []) + out["api"]
-                engine.settle({"participant": 1, "track": 1}, seconds=20)
+                # The SDK publishes audio and video. Require one refusal per
+                # published SID, even when neither track creates a stored row.
+                out["sdk_tracks"] = pub["sdk_tracks"]
+                engine.settle({"participant": 1, "track": 2}, seconds=20)
                 # Both replies are collections a client has no way to order, so their arrays enter
                 # `api` sorted by normalised content and the sequence stops being an unowned figure;
                 # `listings`/`list_by_id` already grade the same rows as multisets, and the figures
@@ -2913,7 +2944,7 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
             modes = refusal_leg_modes(engine.refusals(), engine.refusal_codes())
             if "auto-egress-launch-failure" in modes:
                 engine.leg("auto-egress-launch-failure",
-                           {"room_composite": 1, "participant": 1, "track": 1}, fail_launch)
+                           {"room_composite": 1, "participant": 1, "track": 2}, fail_launch)
             else:
                 engine.report.setdefault("legs_not_run", []).append({
                     "leg": "auto-egress-launch-failure",
@@ -3363,7 +3394,9 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                 dwell = round(time.monotonic() - dwb, 2)
                 # A browser join, two publications, and the page closing -- the same call the egress legs
                 # publish through, with no recording policy on the room, so nothing here launches a recorder.
+                joined_after = time.time_ns() // 1_000_000
                 pub = leg_publish(engine, WEB_ROOM, join="sdk")
+                joined_before = time.time_ns() // 1_000_000
                 out["api"] = out["api"] + pub.get("api", [])
                 # The leg's own witnesses that the sequence ran, all three read off the server's answers
                 # rather than off the deliveries they are here to explain.
@@ -3428,6 +3461,22 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
                     # does not. Not compared -- two engines' clocks are not a parity cell -- filed so that a reader of
                     # the DIFF can see the interleaving the DIFF came out of.
                     "clock": [[r.get("event"), round((r.get("t") or 0) - create_t, 2)] for r in rows]}
+                # Check raw identities before normalization. A cold browser can
+                # miss emptyTimeout and end up joining a newly created room.
+                stamps = []
+                for row in rows:
+                    body = row.get("body") or {}
+                    if not sid or (body.get("room") or {}).get("sid") != sid:
+                        raise RuntimeError("webhook did not belong to the created room")
+                    if row.get("event") in ("participant_joined", "participant_left"):
+                        stamp = ((body.get("participant") or {}).get("attributes") or {}).get(
+                            "lk.rtc.joinRequestTime")
+                        if not (isinstance(stamp, str) and stamp.isascii() and stamp.isdigit()
+                                and len(stamp) == 13 and joined_after <= int(stamp) <= joined_before):
+                            raise RuntimeError("webhook join timestamp outside publisher session")
+                        stamps.append(stamp)
+                if len(stamps) != 2 or stamps[0] != stamps[1] or stamps[0] != pub["join_stamp"]:
+                    raise RuntimeError("webhook join timestamp changed or missing")
                 out["webhook_bodies"] = [[r.get("event"), r.get("path"), r.get("ctype"),
                                           r.get("agent"), header_names(r.get("headers")),
                                           r.get("jwt"), event_id_shape(r.get("body")), view(r)]
@@ -3508,6 +3557,48 @@ def run_engine(name, binary, args, out, with_worker=True, shared=None):
     return engine.report
 
 
+def check_webhook_layers(track, sources):
+    """Publication can precede RTP. Check every observed binding against this SDK session."""
+    layers = track.get("layers") or []
+    codecs = track.get("codecs") or []
+    if not layers or not codecs or layers != codecs[0].get("layers"):
+        raise ValueError("webhook video and primary codec layers disagree")
+    if len(layers) != len(sources) or {l.get("rid") for l in layers} != set(sources):
+        raise ValueError("webhook layer RIDs differ from live SDK publication")
+    for layer in layers:
+        source = sources[layer.get("rid")]
+        primary, repair = layer.get("ssrc"), layer.get("repairSsrc")
+        if primary and primary != source["ssrc"]:
+            raise ValueError("webhook primary SSRC differs from SDK stream")
+        if repair and (not primary or repair != source.get("repairSsrc")):
+            raise ValueError("webhook repair SSRC differs from SDK stream")
+
+
+def check_sdk_layers(tracks, reports):
+    """Verify each live binding against this publisher before comparing engines."""
+    sent = {r["ssrc"]: r for r in reports if r.get("kind") == "video" and r.get("ssrc")}
+    for track in tracks:
+        if track.get("type") != "VIDEO":
+            continue
+        layers = track.get("layers") or []
+        codecs = track.get("codecs") or []
+        if not layers or not codecs or layers != codecs[0].get("layers"):
+            raise ValueError("live video and primary codec layers disagree")
+        seen = set()
+        for layer in layers:
+            primary, repair = layer.get("ssrc"), layer.get("repair_ssrc")
+            source = sent.get(primary)
+            if not source or primary in seen or not source.get("packetsSent"):
+                raise ValueError("live layer has no unique sending SDK stream")
+            seen.add(primary)
+            if layer.get("rid") and layer["rid"] != source.get("rid"):
+                raise ValueError("live layer RID differs from SDK stream")
+            # Chrome reserves an RTX SSRC before any repair packet is sent.
+            # A nonzero binding must refer to this exact primary stream.
+            if repair and repair != source.get("repairSsrc"):
+                raise ValueError("live repair SSRC differs from SDK stream")
+
+
 def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precreate=None,
                 sessions=1, recorder=False, publish_seconds=None, verify_tracks=False):
     api = []
@@ -3517,6 +3608,7 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
     tok = token("pub-" + room, room, preset=preset, room_config=room_config, recorder=recorder)
     publishes, live, live_settled = [], [], []
     sdk_tracks = []
+    join_stamp = None
 
     def peers(reply):
         status, payload = reply
@@ -3573,21 +3665,20 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
                 return tracks
 
             def settled():
-                # Both SDK and WHIP publish audio. An absent publisher or a
-                # video-only intermediate listing cannot prove unmuted audio.
+                # An audio-only snapshot of a two-track publication is an
+                # intermediate state. Require both tracks in the same reply.
                 tracks = observe()
-                if verify_tracks:
-                    expected = ["AUDIO"] if room.startswith(RECORD_PREFIX) else ["AUDIO", "VIDEO"]
-                    return (sorted(t.get("type", "") for t in tracks) == expected
-                            and all(t.get("muted") is False for t in tracks))
-                audio = [t for t in tracks if t.get("type") == "AUDIO"]
-                return bool(audio) and all(t.get("muted") is False for t in audio)
+                expected = ["AUDIO"] if env.get("PUBLISH_MEDIA") == "audio" else ["AUDIO", "VIDEO"]
+                return (sorted(t.get("type", "") for t in tracks) == expected
+                        and all(t.get("muted") is False for t in tracks)
+                        and all(t.get("layers") and all(l.get("ssrc") for l in t["layers"])
+                                for t in tracks if join == "sdk" and t.get("type") == "VIDEO"))
 
             try:
                 engine.wait(observe, "publisher track present in the room", 60)
                 live_settled.append(engine.poll_until(settled, 10))
-                if snapshot is None:
-                    raise RuntimeError("publisher disappeared before live read")
+                if snapshot is None or not live_settled[-1]:
+                    raise RuntimeError("complete unmuted publication not observed before deadline")
                 # Grade the very response that witnessed this live session.
                 live.append(engine.listing("RoomService", "ListParticipants", {"room": room},
                                            "participants", deep=participants_read(LIVE_SESSION_TRANSIENT),
@@ -3599,7 +3690,7 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
                 raise RuntimeError(f"{exc} ({script}, exit={rc}, log={name}, "
                                    f"stage={stages[-1] if stages else 'unknown'})") from exc
             rc, rows, name = publisher.result()
-        if verify_tracks:
+        if join == "sdk":
             # Compare before norm() replaces all generated track SIDs.
             events = [event for row in rows if row.get("phase") == "published"
                       for event in row.get("log", []) if event.get("e") == "published"]
@@ -3608,7 +3699,19 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
                             if p.get("state") == "ACTIVE" for t in p.get("tracks", []))
             if rc or not live_settled[-1] or not actual or actual != listed:
                 raise RuntimeError(f"SDK publication and live tracks did not match ({name})")
-            sdk_tracks.extend(sid for _, sid in actual)
+            active = [p for p in peers(snapshot) if p.get("state") == "ACTIVE"]
+            if len(active) != 1:
+                raise RuntimeError("expected one live SDK publisher")
+            reports = [s for r in rows if r.get("phase") == "published" for s in r.get("reports", [])]
+            check_sdk_layers(active[0]["tracks"], reports)
+            sent = {r["ssrc"]: r for r in reports if r.get("kind") == "video" and r.get("ssrc")}
+            for track in active[0]["tracks"]:
+                if track.get("type") == "VIDEO":
+                    engine.sdk_video_sources[track["sid"]] = {
+                        layer.get("rid"): sent[layer["ssrc"]] for layer in track["layers"]}
+            join_stamp = (active[0].get("attributes") or {}).get("lk.rtc.joinRequestTime")
+            if verify_tracks:
+                sdk_tracks.extend(sid for _, sid in actual)
         kept = [norm(r, keep) for r in rows if accepted(r)]
         # `whip-publisher.mjs` ends with one {"legs": [...]} report while `publisher.mjs` prints its
         # figures directly, so the wrapper is unwrapped here: both scripts then contribute one row
@@ -3620,7 +3723,7 @@ def leg_publish(engine, room, join="sdk", preset=None, room_config=None, precrea
     return {"api": api, "publish": publishes, "stats": browser_stats(publishes),
             "wire": wire_codecs(publishes), "neg": sdp_negotiation(publishes),
             "answer_order": answer_orders(publishes), "tracks_live": live,
-            "live_settled": live_settled, "sdk_tracks": sdk_tracks}
+            "live_settled": live_settled, "sdk_tracks": sdk_tracks, "join_stamp": join_stamp}
 
 
 def leg_stop(engine):
@@ -5300,6 +5403,43 @@ def selftest():
     compare(receipt)
     results["clean_twin_passes"] = receipt["status"] == "PASS"
 
+    def valid_binding(layers, codec_layers=None):
+        reports = [{"kind": "video", "ssrc": 11, "repairSsrc": 12, "rid": "q", "packetsSent": 9},
+                   {"kind": "video", "ssrc": 21, "repairSsrc": 22, "rid": "h", "packetsSent": 8}]
+        track = {"type": "VIDEO", "layers": layers,
+                 "codecs": [{"layers": layers if codec_layers is None else codec_layers}]}
+        try:
+            check_sdk_layers([track], reports)
+            return True
+        except ValueError:
+            return False
+
+    low = {"rid": "q", "ssrc": 11, "repair_ssrc": 12}
+    high = {"rid": "h", "ssrc": 21, "repair_ssrc": 22}
+    results["sdk_bindings_match_both_layers"] = valid_binding([low, high])
+    results["sdk_binding_rejects_unknown_primary"] = not valid_binding([dict(low, ssrc=77)])
+    results["sdk_binding_rejects_crossed_rtx"] = not valid_binding([dict(low, repair_ssrc=22)])
+    results["sdk_binding_rejects_crossed_rid"] = not valid_binding([dict(low, rid="h")])
+    results["sdk_binding_rejects_duplicate_primary"] = not valid_binding([low, low])
+    results["sdk_binding_rejects_codec_mismatch"] = not valid_binding([low], [high])
+
+    def valid_hook(layers):
+        try:
+            check_webhook_layers({"layers": layers, "codecs": [{"layers": layers}]},
+                                 {"q": {"ssrc": 11, "repairSsrc": 12},
+                                  "h": {"ssrc": 21, "repairSsrc": 22}})
+            return True
+        except ValueError:
+            return False
+
+    q = {"rid": "q", "ssrc": 11, "repairSsrc": 12}
+    h = {"rid": "h"}
+    results["webhook_pending_layer_valid"] = valid_hook([q, h])
+    results["webhook_rejects_crossed_rtx"] = not valid_hook([dict(q, repairSsrc=22), h])
+    results["webhook_rejects_orphan_rtx"] = not valid_hook([q, dict(h, repairSsrc=22)])
+    results["webhook_rejects_crossed_primary"] = not valid_hook([dict(q, ssrc=21), h])
+    results["webhook_rejects_missing_layer"] = not valid_hook([q])
+
     # Engine.listing() is what makes row order irrelevant, so grade it on a reordered payload
     # rather than on the already-canonical multiset stored in a leg row.
     rows = [{"egress_id": "EG_1", "status": "EGRESS_ACTIVE"},
@@ -5861,6 +6001,18 @@ def selftest():
     # The two shape reducers are the only thing standing between a payload and a graded figure, so
     # both spellings the engines emit are fed through them: the public Twirp JSON is snake_case with
     # int64s as strings, and a field that arrived as the numeric zero must not count as present.
+    artifact = {"filename": "preset/part.ogg", "opus_samples": 324480, "size": 32938}
+    result = {"filename": artifact["filename"], "duration": "6760000000", "size": "32938"}
+    results["record_exact_store_and_webhook"] = all(
+        recording_files_match({key: [result]}, [artifact]) for key in ("file_results", "fileResults"))
+    results["record_rejects_wrong_duration_or_size"] = all(
+        not recording_files_match({"fileResults": [bad]}, [artifact])
+        for bad in (dict(result, duration="6760000001"), dict(result, size="32939"),
+                    dict(result, filename="other.ogg"), {}))
+    results["record_rejects_missing_and_duplicate_files"] = all(
+        not recording_files_match({"file_results": files}, [artifact])
+        for files in ([], [result, result]))
+
     snake = file_results_shape({"file_results": [{"filename": "preset/part.ogg", "size": "4096",
                                                  "duration": "12000000", "started_at": "1",
                                                  "ended_at": "2", "location": "file:///x"}]},

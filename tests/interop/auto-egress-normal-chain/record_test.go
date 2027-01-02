@@ -109,3 +109,18 @@ func TestOpusFrameCode2FallsBackToTheClock(t *testing.T) {
 		}
 	}
 }
+
+func TestStopAfterFailedJoin(t *testing.T) {
+	rec := &recording{done: make(chan struct{}), errs: []string{"join: timeout"}}
+	rec.abortJoin()
+	select {
+	case <-rec.done:
+	default:
+		t.Fatal("failed join did not release waiters")
+	}
+	for i := 0; i < 2; i++ {
+		if len(rec.stop()) != 0 || len(rec.errs) != 1 || rec.errs[0] != "join: timeout" {
+			t.Fatal("failed join must retain its error and produce no artifacts")
+		}
+	}
+}

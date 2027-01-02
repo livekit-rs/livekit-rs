@@ -1,7 +1,7 @@
 // Readers for the two congestion records crates/rtc-media/src/feedback.rs emits.
 //
 // The server log line is `<rfc3339> <LEVEL> <target> <message> {json}`, and the record's own fields
-// are the trailing JSON object, so these readers locate the payload by its first declared key and
+// are the trailing JSON object, so these readers locate the payload after the message and
 // JSON.parse it. Parsing the payload (rather than grepping the raw line) is what makes the tuple
 // regexes work: JSON-unescaping turns `(\"0\", 111, ...)` into the plain-quoted Debug text the
 // patterns expect.
@@ -29,14 +29,25 @@ function streamsOf(text) {
   }));
 }
 
-function payloadOf(line, firstKey) {
-  const at = line.indexOf(`{"${firstKey}"`);
+function payloadOf(line, key) {
+  const at = line.indexOf('{');
   if (at < 0) return undefined;
   try {
-    return JSON.parse(line.slice(at));
+    const payload = JSON.parse(line.slice(at));
+    return Object.hasOwn(payload, key) ? payload : undefined;
   } catch {
     return undefined;
   }
+}
+
+// A shared log spans several rooms. A previous run can even reuse the same SSRC.
+export function receiverSample(line, startedMs) {
+  if (!/\sremote feedback sample\s+\{/.test(line)) return undefined;
+  const atMs = Date.parse(line.split(/\s/, 1)[0]);
+  if (!Number.isFinite(atMs) || !(atMs >= startedMs)) return undefined;
+  const record = payloadOf(line, 'mode');
+  if (record?.mode !== 'ReceiverEstimate') return undefined;
+  return { atMs, record };
 }
 
 const ownerOf = value => /^Some\("(\d+)"\)$/.exec(String(value ?? ''))?.[1] ?? null;
@@ -47,7 +58,7 @@ const ownerOf = value => /^Some\("(\d+)"\)$/.exec(String(value ?? ''))?.[1] ?? n
 // `reported` = an accepted REMB named the stream, which is a disclosed proxy for str0m's
 // has_receiver_report() gate (Chrome lists only some of its streams in a REMB message, so `reported`
 // is recorded but never required for admission).
-export function preWallInventory(logPath) {
+export function preWallInventory(logPath, startedMs) {
   if (!logPath) return { error: 'no server log', qualifying: 0, markedOwners: 0, groups: [] };
   let text;
   try {
@@ -58,6 +69,7 @@ export function preWallInventory(logPath) {
   const groups = new Map();
   for (const line of text.split('\n')) {
     if (!line.includes('remote feedback sample')) continue;
+    if (startedMs !== undefined && !(Date.parse(line.split(/\s/, 1)[0]) >= startedMs)) continue;
     const record = payloadOf(line, 'mode');
     if (!record) continue;
     const streams = streamsOf(record.streams);
@@ -77,7 +89,7 @@ export function preWallInventory(logPath) {
 // The binding record states which owner m-line the request asked str0m to bind to; the execution
 // record states which m-line the padding actually rode (PaddingObservation.mid). `probe_id` is
 // per transport (Feedback::next_id), so probes are keyed by id plus the sender-SSRC signature.
-export function probeSelection(logPath) {
+export function probeSelection(logPath, startedMs) {
   if (!logPath) return { error: 'no server log', ...emptySelection() };
   let text;
   try {
@@ -85,7 +97,7 @@ export function probeSelection(logPath) {
   } catch (error) {
     return { error: String(error), ...emptySelection() };
   }
-  return selectFromText(text);
+  return selectFromText(text, startedMs);
 }
 
 function emptySelection() {
@@ -93,12 +105,13 @@ function emptySelection() {
     matches: 0, misbound: 0, audio: 0, unlisted: 0, unknown: 0, markedTransports: 0 };
 }
 
-export function selectFromText(text) {
+export function selectFromText(text, startedMs) {
   const probes = new Map();
   for (const line of text.split('\n')) {
     const kind = line.includes('remote probe padding binding') ? 'binding'
       : line.includes('remote probe padding execution') ? 'execution' : null;
     if (!kind) continue;
+    if (startedMs !== undefined && !(Date.parse(line.split(/\s/, 1)[0]) >= startedMs)) continue;
     const record = payloadOf(line, 'probe_id');
     if (!record) continue;
     const inventory = streamsOf(record.inventory);

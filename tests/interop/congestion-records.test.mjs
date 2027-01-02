@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { preWallInventory, probeSelection, selectFromText, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
+import { receiverSample, preWallInventory, probeSelection, selectFromText, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
 
 // (mid, ssrc, rtx_ssrc, generation, packets_rtx, packets_padding, packets_primary, reported, output)
 const stream = (mid, ssrc, rtx, rtxPackets, padPackets, primary, reported, output) =>
@@ -160,4 +160,25 @@ test('the reader tolerates the record shapes a real leg mixes into one file', ()
   const selection = probeSelection(path);
   assert.deepEqual([selection.requests, selection.executions, selection.matches, selection.discriminating, selection.probes[0].maxSentPackets], [1, 2, 2, 1, 12]);
   assert.equal(readFileSync(path, 'utf8').split('\n').length, 8);
+});
+
+test('receiver samples accept transport context and exclude previous rooms', () => {
+  const atMs = Date.parse('2026-11-29T11:32:10.599+0800');
+  const record = { transport: '2', mode: 'ReceiverEstimate', receiver_estimate_bps: 1712680 };
+  const current = line('remote feedback sample', record);
+  assert.deepEqual(receiverSample(current, atMs), { atMs, record });
+  assert.equal(receiverSample(current, atMs + 1), undefined);
+  assert.equal(receiverSample(current.slice(0, -1), atMs), undefined);
+  assert.equal(receiverSample(current.replace('ReceiverEstimate', 'Other'), atMs), undefined);
+  assert.equal(receiverSample(sample('3', '[]'), atMs).record.receiver_estimate_bps, 1712680);
+});
+
+test('previous transport inventory and probe bindings cannot qualify a new room', () => {
+  const atMs = Date.parse('2026-11-29T11:32:10.599+0800');
+  const path = log([sample('3', BOTH), binding(7, '3', BOTH), execution(7, '3', '3', BOTH)]
+    .map(row => row.replace('{', '{"transport":"2",')).join('\n'));
+  assert.equal(preWallInventory(path, atMs).qualifying, 1);
+  assert.equal(probeSelection(path, atMs).matches, 1);
+  assert.equal(preWallInventory(path, atMs + 1).qualifying, 0);
+  assert.equal(probeSelection(path, atMs + 1).matches, 0);
 });

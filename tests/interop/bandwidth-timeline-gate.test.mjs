@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accuracyVerdict, evaluateBudgetTimeline, evaluateRecoveryProgress, evaluateSeedResponse, SEED_CAPACITY_BPS } from './bandwidth-timeline-gate.mjs';
+import { accuracyVerdict, evaluateBudgetTimeline, evaluateRecoveryProgress, incomingVideoEstimates, evaluateSeedResponse, SEED_CAPACITY_BPS } from './bandwidth-timeline-gate.mjs';
 const rateChanges = [{ atUs: 0, settledByUs: 0, bpsPerClient: 4000000 }, { atUs: 20000000, settledByUs: 20000010, bpsPerClient: 120000 }, { atUs: 40000000, settledByUs: 40000010, bpsPerClient: 4000000 }];
 const sample = (at, bps, budget) => ({ metricsReadStartedUs: at, metricsReadCompletedUs: at + 1000, metrics: { livekit_estimated_capacity_bps: budget }, proxy: { clients: 2, bpsPerClient: bps } });
 const valid = [sample(6000000, 4000000, 8072000), sample(26000010, 120000, 312000), sample(46000010, 4000000, 8072000)];
@@ -199,4 +199,18 @@ test('a cold allocator is neither a measured budget nor a receiver response', ()
   const result = evaluateBudgetTimeline({ samples: [sample(6000000, 4000000, 0), ...valid.slice(1)],
     rateChanges, expectedClients: 2 });
   assert.equal(result.samples[0].status, 'PRIOR');
+});
+
+test('receiver diagnostics follow the current video transport and retain missing window samples', () => {
+  const video = { stats: [
+    { type: 'inbound-rtp', kind: 'video', transportId: 't' },
+    { type: 'transport', id: 't', selectedCandidatePairId: 'current' },
+    { type: 'candidate-pair', id: 'old', nominated: true, availableIncomingBitrate: 120000 },
+    { type: 'candidate-pair', id: 'current', availableIncomingBitrate: 1550602 },
+  ] };
+  const audio = { stats: [{ type: 'inbound-rtp', kind: 'audio', transportId: 't' }, ...video.stats.slice(1)] };
+  const row = (...peers) => ({ phase: 'constrained', run: 3, clients: [{}, { peers }] });
+  const timeline = [{ ...row(video), run: 2 }, { ...row(video), phase: 'recovering' },
+    row(audio, video), row(audio), row(video, video), row(video)];
+  assert.deepEqual(incomingVideoEstimates(timeline, 3, 1), [1550602, null, null, 1550602]);
 });

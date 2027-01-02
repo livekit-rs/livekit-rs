@@ -315,8 +315,8 @@ impl Registry {
             r.close();
         }
     }
-    /// Same headroom consumed by the fixed multi-node endpoint-affinity layer.
-    /// Exposed real state; distributed affinity activation remains a separate gap.
+    /// Remaining local capacity for this deployment. Go's endpoint pickWorker
+    /// compares in-flight counts, independently of this headroom.
     pub fn spare_streams(&self, key: &str, agent: &str, deployment: &str) -> usize {
         self.scope(key, agent, deployment)
             .iter()

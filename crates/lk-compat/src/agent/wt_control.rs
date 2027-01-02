@@ -147,7 +147,12 @@ impl SessionGuard {
 }
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.disconnect();
+        if self.registered {
+            self.disconnect();
+        } else {
+            // A failed write or cancelled handshake may already own a local route.
+            self.registry.endpoints.disconnect(&self.id);
+        }
     }
 }
 
@@ -242,6 +247,15 @@ pub async fn session_with_endpoints<R, W>(
                     let endpoint_settings = endpoints
                         .as_ref()
                         .map(|_| pb::agent_http::AgentEndpointSettings { protocol: 1 });
+                    // The peer can issue HTTP as soon as it reads the response.
+                    // Publish the local route before acknowledging it, independently
+                    // of Redis topic reconciliation. Keep job dispatch behind the ACK.
+                    if let (Some(manifest), Some(opener)) = (endpoints, endpoint_opener.clone()) {
+                        state
+                            .registry
+                            .endpoints
+                            .register(&registration, manifest, opener);
+                    }
                     send_message(
                         &outgoing,
                         pb::ServerMessage {
@@ -257,14 +271,8 @@ pub async fn session_with_endpoints<R, W>(
                     .await?;
                     state
                         .registry
-                        .register_ready(registration.clone(), outgoing.clone())
+                        .register_ready(registration, outgoing.clone())
                         .await?;
-                    if let (Some(manifest), Some(opener)) = (endpoints, endpoint_opener.clone()) {
-                        state
-                            .registry
-                            .endpoints
-                            .register(&registration, manifest, opener);
-                    }
                     guard.registered = true;
                     state
                         .events
@@ -466,11 +474,16 @@ mod tests {
         peer
     }
 
-    #[tokio::test]
-    async fn real_endpoint_opener_is_required_for_negotiation_and_disconnect_fences_it() {
+    async fn start_endpoint_registration(
+        capacity: usize,
+    ) -> (
+        Registry,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
         let state = fixture();
         let registry = state.registry.clone();
-        let (node, mut peer) = duplex(1 << 16);
+        let (node, mut peer) = duplex(capacity);
         let (read, write) = split(node);
         let opener: super::super::endpoint::StreamOpener = Arc::new(|| {
             Box::pin(async { Err(std::io::Error::other("scripted endpoint open failure")) })
@@ -503,6 +516,30 @@ mod tests {
             },
         )
         .await;
+        (registry, peer, task)
+    }
+
+    #[tokio::test]
+    async fn aborted_registration_reply_revokes_the_pending_route() {
+        // A one-byte pipe blocks the writer before it can finish the ACK.
+        let (registry, mut peer, task) = start_endpoint_registration(1).await;
+        tokio::io::AsyncReadExt::read_exact(&mut peer, &mut [0u8; 1])
+            .await
+            .unwrap();
+        let capacity = || {
+            registry
+                .endpoints
+                .spare_streams("wt-test", "endpoint-agent", "")
+        };
+        assert_eq!(capacity(), 256);
+        drop(peer);
+        task.await.unwrap();
+        assert_eq!(capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn real_endpoint_opener_is_required_for_negotiation_and_disconnect_fences_it() {
+        let (registry, mut peer, task) = start_endpoint_registration(1 << 16).await;
         let response = recv_server(&mut peer).await.unwrap();
         let id = match response.message.unwrap() {
             pb::server_message::Message::Register(reply) => {
@@ -511,8 +548,13 @@ mod tests {
             }
             _ => panic!("expected register"),
         };
-        // Force another control round trip to establish that register bookkeeping
-        // completed after the response writer acknowledged its frame.
+        assert_eq!(
+            registry
+                .endpoints
+                .spare_streams("wt-test", "endpoint-agent", ""),
+            256,
+            "the registration reply must not race endpoint readiness"
+        );
         send_worker(
             &mut peer,
             pb::WorkerMessage {

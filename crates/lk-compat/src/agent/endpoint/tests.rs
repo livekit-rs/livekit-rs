@@ -543,6 +543,9 @@ async fn pick_routes_to_least_inflight_and_filters_draining_closed_and_attempted
     s.registry.endpoints.configure(false, 8);
     let mut rx_a = install(&s, "AW_a", &request(true, "/"));
     let a = s.registry.endpoints.scope("key", "worker", "")[0].clone();
+    // A new session after a limit change can have more headroom even while busier.
+    // Go pickWorker still compares absolute InflightStreams.
+    s.registry.endpoints.configure(false, 16);
     let mut rx_b = install(&s, "AW_b", &request(true, "/"));
     let b = s
         .registry
@@ -575,6 +578,8 @@ async fn pick_routes_to_least_inflight_and_filters_draining_closed_and_attempted
     // least-inflight worker. This is the W05 local selection consumer.
     let held_b = load(&b, &mut rx_b, 3).await;
     assert_eq!(a.inflight(), 0);
+    assert_eq!(a.spare_streams(), 8);
+    assert_eq!(b.spare_streams(), 13);
     assert_eq!(b.inflight(), 3);
     for _ in 0..64 {
         let chosen = pick(vec![cand(a.clone()), cand(b.clone())]).unwrap();

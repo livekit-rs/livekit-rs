@@ -12,8 +12,8 @@ import { SignalRequest, SignalResponse, WrappedJoinRequest, JoinRequest } from '
 import { gunzipSync } from 'node:zlib';
 import { normalizer } from './normalize.mjs';
 import { TurnUdpProxy } from './network-proxy.mjs';
-import { ACCURACY_SETTLE_US, accuracyVerdict, evaluateRecoveryProgress, evaluateSeedResponse } from './bandwidth-timeline-gate.mjs';
-import { preWallInventory, probeSelection, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
+import { ACCURACY_SETTLE_US, accuracyVerdict, evaluateRecoveryProgress, incomingVideoEstimates, evaluateSeedResponse } from './bandwidth-timeline-gate.mjs';
+import { receiverSample, preWallInventory, probeSelection, probeGateFailures, competitorGateFailures } from './congestion-records.mjs';
 import { deadlinesForWindow, RecoveryChainTracker, alignSampleClock, activeVideoDelivery, chainGateFailures,
   chainSettled, engineFromLabel } from './recovery-chain.mjs';
 
@@ -262,7 +262,7 @@ function allocatorLogRecords(logPath) {
 // The pinned Go emits no `remote feedback sample` line at all (measured on the filed C108 go legs: 0
 // rows), so this arm is Rust-side: on a Go leg it yields no records and reports INSUFFICIENT instead
 // of borrowing the aggregate gauge.
-function receiverFeedbackRecords(logPath, timelineRows) {
+function receiverFeedbackRecords(logPath, timelineRows, startedMs) {
   if (!logPath) return { records: [], ssrcBindings: 0, error: 'no server log' };
   let text;
   try {
@@ -282,17 +282,9 @@ function receiverFeedbackRecords(logPath, timelineRows) {
   }
   const groups = new Map();
   for (const line of text.split('\n')) {
-    if (!line.includes('remote feedback sample')) continue;
-    const payload = line.slice(line.indexOf('{"mode"'));
-    if (!payload.startsWith('{"mode"')) continue;
-    let record;
-    try {
-      record = JSON.parse(payload);
-    } catch {
-      continue;
-    }
-    const atMs = Date.parse(/^(\S+)/.exec(line)?.[1] ?? '');
-    if (!Number.isFinite(atMs)) continue;
+    const sample = receiverSample(line, startedMs);
+    if (!sample) continue;
+    const { atMs, record } = sample;
     const ssrcs = [...String(record.streams ?? '').matchAll(/\("(\d+)", (\d+)/g)].map(match => Number(match[2]));
     const signature = [...ssrcs].sort((a, b) => a - b).join(',');
     if (!groups.has(signature)) {
@@ -415,7 +407,8 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       const atUs = Math.floor(performance.now() * 1000);
       bandwidthRateTrace.push({ run, atUs, settledByUs: atUs, bpsPerClient: networkProxy.bps });
     }
-    currentRoom = `interop-${Date.now()}-${run}`;
+    const startedMs = Date.now();
+    currentRoom = `interop-${startedMs}-${run}`;
     await api.createRoom({ name: currentRoom, emptyTimeout: 10, departureTimeout: 2 });
     const contexts = await Promise.all([browser.newContext(), browser.newContext()]);
     const pages = await Promise.all(contexts.map(c => c.newPage()));
@@ -641,7 +634,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         // already carried at least two RTX-negotiated, actively-outputting video senders. Scoring
         // legs on a decoy that appeared as a run outcome is what made the previous round
         // leg-conditioned, so the requirement is checked here instead of derived afterwards.
-        const inventory = preWallInventory(process.env.INTEROP_SERVER_LOG);
+        const inventory = preWallInventory(process.env.INTEROP_SERVER_LOG, startedMs);
         const mainFrames = before.map(report => framesOf(report));
         const competitorFrames = before.map(report => competitorOf(report));
         const gate = { phase: 'competitor-gate', status: 'PRE-ASSERT', competitor, serverMarks, mainFrames, competitorFrames,
@@ -759,6 +752,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         capacityBaseline: initialMetrics.livekit_estimated_capacity_bps,
         capacityMin: capacityQualified.length ? Math.min(...capacityQualified) : null,
         capacityWindowSeries: capacityWindow, capacityQualifiedSeries: capacityQualified,
+        incomingVideoBpsByClient: pages.map((_, i) => incomingVideoEstimates(networkTimeline, run, i)),
         capacityQualifiedSamples: capacityQualified.length,
         capacityPositiveSamples: capacityQualified.filter(value => value > 0).length,
         capacityAtOrBelowUnimpairedSamples: capacityQualified.filter(value => value <= capacityUnimpairedBps).length,
@@ -1034,7 +1028,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
       // that is red, and a leg whose failure was recovery still has to archive what the padding rode.
       // The Go binary emits neither record, so its row is reference data; the polarity question -
       // asked-bound followed vs ignored - is answered across arms, never inside one leg.
-      const selection = probeSelection(process.env.INTEROP_SERVER_LOG);
+      const selection = probeSelection(process.env.INTEROP_SERVER_LOG, startedMs);
       const selectionRow = { phase: 'probe-selection', status: 'RECORDED', serverLog: process.env.INTEROP_SERVER_LOG ?? null,
         gate: serverMarks, failures: serverMarks ? probeGateFailures(selection) : [], ...selection };
       networkResults.push(selectionRow);
@@ -1151,7 +1145,7 @@ browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrom
         // path holding its 100,000,000 seed the sum is >= 100,000,000 forever and every aggregate
         // sample is PRIOR (measured 2026-11-28: constrained gauge 100,031,685 = 100,000,000 + 31,685).
         const receiver = evaluateSeedResponse({
-          records: receiverFeedbackRecords(process.env.INTEROP_SERVER_LOG, runSamples).records,
+          records: receiverFeedbackRecords(process.env.INTEROP_SERVER_LOG, runSamples, startedMs).records,
           wallAtMs: constraintWallMs, restoreAtMs });
         const runStatus = result.status === 'PASS' ? 'PASS'
           : result.status === 'INSUFFICIENT' && receiver.status === 'PASS' ? 'PASS_PER_PATH' : result.status;

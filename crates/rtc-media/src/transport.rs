@@ -221,6 +221,9 @@ pub(crate) struct Transport {
     /// Repairs this transport sent to its subscribers, i.e. the arguments of
     /// `prometheus.RecordFECDownstream` (`pkg/rtc/subscribedtrack.go:173`).
     pub fec_send_stats: crate::fec_send_flow::FecSendStats,
+    /// Virtual pacer timestamp for deterministic packet-loop fixtures.
+    #[cfg(test)]
+    pub(crate) fec_pacer_time_ns: Option<i64>,
     /// Repair streams this server offered per sending video m-line, as `(media, repair, pt)`.
     /// Go has pion allocate the FEC SSRC when the flexfec-03 codec is registered
     /// (`pkg/rtc/mediaengine.go:139-147`) and reports it back through the transceiver; str0m has no
@@ -548,6 +551,8 @@ impl Transport {
             fec_flows: Default::default(),
             fec_stats: Default::default(),
             fec_send_stats: Default::default(),
+            #[cfg(test)]
+            fec_pacer_time_ns: None,
             fec_send_offers: Default::default(),
             fec_send_answered: Default::default(),
             fec_send: Default::default(),
@@ -994,7 +999,10 @@ impl Transport {
             let Some(flow) = self.fec_send.get_mut(&sample.ssrc) else {
                 continue;
             };
-            repairs.extend(flow.encode(std::slice::from_ref(sample), crate::flexfec_tx::now_ns()));
+            let sent_at = crate::flexfec_tx::now_ns();
+            #[cfg(test)]
+            let sent_at = self.fec_pacer_time_ns.unwrap_or(sent_at);
+            repairs.extend(flow.encode(std::slice::from_ref(sample), sent_at));
         }
         if repairs.is_empty() {
             return false;

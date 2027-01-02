@@ -65,6 +65,8 @@ pub struct Media {
     ///
     /// RTP level.
     rids_rx: Rids,
+    // At most one authenticated, unpaired RTX source per negotiated RID.
+    pub(crate) early_rtx: HashMap<Rid, (Pt, crate::rtp_::Ssrc)>,
 
     /// Rid that we can send using the [`Writer`].
     ///
@@ -368,6 +370,7 @@ impl Media {
     }
 
     pub(crate) fn mark_stopped(&mut self) {
+        self.early_rtx.clear();
         self.stopped = true;
     }
 
@@ -605,6 +608,9 @@ impl Media {
     pub(crate) fn set_direction(&mut self, new_dir: Direction) {
         self.need_changed_event = self.dir != new_dir;
         self.dir = new_dir;
+        if !new_dir.is_receiving() {
+            self.early_rtx.clear();
+        }
 
         if !new_dir.is_sending() {
             self.to_payload.clear();
@@ -880,7 +886,10 @@ impl Media {
                     rid.is_some_and(|rid| old.contains(&rid))
                 });
             }
-            (Rids::Specific(_), _) | (_, Rids::Specific(_)) => self.depayloaders.clear(),
+            (Rids::Specific(_), _) | (_, Rids::Specific(_)) => {
+                self.early_rtx.clear();
+                self.depayloaders.clear();
+            }
             _ => self.depayloaders.retain(|(_, rid), _| rid.is_none()),
         }
         self.rids_rx = rids;
@@ -916,6 +925,7 @@ impl Default for Media {
             dir: Direction::SendRecv,
             simulcast: None,
             rids_rx: Rids::Any,
+            early_rtx: HashMap::new(),
             rids_tx: Rids::None,
             payloaders: HashMap::new(),
             depayloaders: HashMap::new(),

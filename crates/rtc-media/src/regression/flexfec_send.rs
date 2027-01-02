@@ -563,7 +563,15 @@ fn loopback_opts(o: &LoopbackOpts) -> Loopback {
     let mut pub_seq = 0u64;
     let mut pub_sent: Vec<u16> = Vec::new();
 
+    // Short loopbacks advance the pacer in virtual milliseconds. Host scheduling
+    // must not age a five-packet frame past Go's 200 ms group lifetime.
+    // Adaptive full runs keep their real rate and receiver-report clocks.
+    let pacer_start = crate::flexfec_tx::now_ns();
     for tick in 0..o.ticks {
+        if !o.full_run {
+            engine.transports.get_mut(&sub_tid).unwrap().fec_pacer_time_ns =
+                Some(pacer_start + tick as i64 * 1_000_000);
+        }
         let now = negotiated + Duration::from_millis(tick);
         publisher.handle_input(Input::Timeout(now)).unwrap();
         subscriber.handle_input(Input::Timeout(now)).unwrap();

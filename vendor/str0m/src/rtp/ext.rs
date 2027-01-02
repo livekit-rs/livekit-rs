@@ -1118,7 +1118,9 @@ pub struct FramePacketization {
 /// Space for storing user extension values via [`ExtensionSerializer`].
 #[derive(Clone, Default)]
 pub struct UserExtensionValues {
-    map: Option<AnyMap>,
+    // Packet and frame snapshots normally only read these values. Keep
+    // empty packets allocation-free and detach the map on the first write.
+    map: Option<Arc<AnyMap>>,
 }
 
 // The "AnyMap" idea is borrowed from the http crate but replacing Box for Any.
@@ -1172,7 +1174,7 @@ impl Eq for UserExtensionValues {}
 impl UserExtensionValues {
     /// Whether any custom extension values are present.
     pub fn is_empty(&self) -> bool {
-        self.map.as_ref().is_none_or(HashMap::is_empty)
+        self.map.as_deref().is_none_or(HashMap::is_empty)
     }
 
     /// Set a user extension value.
@@ -1191,10 +1193,7 @@ impl UserExtensionValues {
     /// exts.user_values.set(MySpecialType(42));
     /// ```
     pub fn set<T: Send + Sync + 'static>(&mut self, val: T) {
-        // TODO: Consider simplifying to "self.set_arc(Arc::new(val))";
-        self.map
-            .get_or_insert_with(HashMap::default)
-            .insert(TypeId::of::<T>(), Arc::new(val));
+        self.set_arc(Arc::new(val));
     }
 
     /// Get a user extension value (by type).
@@ -1222,9 +1221,7 @@ impl UserExtensionValues {
     /// Like .set(), but takes an Arc, which can be nice to avoid cloning
     /// large extension values.
     pub fn set_arc<T: Send + Sync + 'static>(&mut self, val: Arc<T>) {
-        self.map
-            .get_or_insert_with(HashMap::default)
-            .insert(TypeId::of::<T>(), val);
+        Arc::make_mut(self.map.get_or_insert_with(Arc::default)).insert(TypeId::of::<T>(), val);
     }
 
     /// Like .get(), but clones and returns the Arc, which can be nice to
@@ -1240,8 +1237,11 @@ impl UserExtensionValues {
 
     /// Remove a user extension value (by type).
     pub fn remove<T: Send + Sync + 'static>(&mut self) {
-        if let Some(map) = &mut self.map {
-            map.remove(&TypeId::of::<T>());
+        let key = TypeId::of::<T>();
+        if let Some(map) = &mut self.map
+            && map.contains_key(&key)
+        {
+            Arc::make_mut(map).remove(&key);
         }
     }
 }
@@ -1445,6 +1445,30 @@ impl Eq for Extension {}
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn user_extension_snapshots_isolate_rewrites_and_removals() {
+        let mut original = UserExtensionValues::default();
+        original.set(7_u32);
+        let shared = Arc::new(String::from("source"));
+        original.set_arc(shared.clone());
+
+        let mut forwarded = original.clone();
+        forwarded.remove::<u8>();
+        assert!(Arc::ptr_eq(original.map.as_ref().unwrap(), forwarded.map.as_ref().unwrap()));
+        forwarded.set(8_u32);
+        assert_eq!(original.get::<u32>(), Some(&7));
+        assert_eq!(forwarded.get::<u32>(), Some(&8));
+        assert!(Arc::ptr_eq(&shared, &forwarded.get_arc::<String>().unwrap()));
+
+        let mut stripped = original.clone();
+        stripped.remove::<String>();
+        assert!(stripped.get::<String>().is_none());
+        assert!(Arc::ptr_eq(&shared, &original.get_arc::<String>().unwrap()));
+        stripped.remove::<u32>();
+        assert!(stripped.is_empty());
+        assert!(!original.is_empty());
+    }
 
     #[test]
     fn explicit_per_kind_policy_does_not_remap_video_ids_from_disallowed_audio() {

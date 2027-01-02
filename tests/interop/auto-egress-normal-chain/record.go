@@ -276,6 +276,17 @@ type recording struct {
 	out      []trackFacts
 }
 
+// A failed join has no recording to finalize. Publish that terminal state
+// before update calls stop, just as a completed recording would.
+func (rec *recording) abortJoin() {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if !rec.stopped {
+		rec.stopped = true
+		close(rec.done)
+	}
+}
+
 // record joins `roomName` as an EGRESS-kind participant over the ordinary /rtc signaling and
 // records every track the server forwards into files under `WORKER_OUTPUT_DIR`. The join is
 // synchronous so `stop` can never race a connection that has not landed yet, and the session is
@@ -286,7 +297,7 @@ func (w *worker) record(roomName, egressID, template string) *recording {
 	if err := os.MkdirAll(w.recDir, 0o755); err != nil {
 		w.event(map[string]any{"phase": "record_dir_failed", "egress_id": egressID,
 			"room": roomName, "error": err.Error()})
-		close(rec.done)
+		rec.abortJoin()
 		return rec
 	}
 	cb := &sdk.RoomCallback{}
@@ -303,6 +314,10 @@ func (w *worker) record(roomName, egressID, template string) *recording {
 			f.Channels = 1
 		}
 		rec.mu.Lock()
+		if rec.stopped {
+			rec.mu.Unlock()
+			return
+		}
 		var err error
 		f.Path, f.Filename, err = rec.fileName(template, f.SID)
 		if err == nil {
@@ -323,13 +338,19 @@ func (w *worker) record(roomName, egressID, template string) *recording {
 		room *sdk.Room
 		err  error
 	}
-	ch := make(chan joinResult, 1)
+	ch := make(chan joinResult)
 	go func() {
 		room, err := sdk.ConnectToRoom(w.recURL, sdk.ConnectInfo{
 			APIKey: w.recKey, APISecret: w.recSecret, RoomName: roomName,
 			ParticipantIdentity: "EA_" + egressID, ParticipantKind: sdk.ParticipantEgress,
 		}, cb, sdk.WithSinglePeerConnection())
-		ch <- joinResult{room, err}
+		select {
+		case ch <- joinResult{room, err}:
+		case <-rec.done:
+			if room != nil {
+				room.Disconnect()
+			}
+		}
 	}()
 	select {
 	case res := <-ch:
@@ -339,7 +360,7 @@ func (w *worker) record(roomName, egressID, template string) *recording {
 			rec.mu.Unlock()
 			w.event(map[string]any{"phase": "record_join_failed", "egress_id": egressID,
 				"room": roomName, "error": res.err.Error()})
-			close(rec.done)
+			rec.abortJoin()
 			return rec
 		}
 		rec.room = res.room
@@ -354,7 +375,7 @@ func (w *worker) record(roomName, egressID, template string) *recording {
 		rec.mu.Unlock()
 		w.event(map[string]any{"phase": "record_join_timeout", "egress_id": egressID,
 			"room": roomName, "bound_seconds": int(joinBound / time.Second)})
-		close(rec.done)
+		rec.abortJoin()
 		return rec
 	}
 	return rec

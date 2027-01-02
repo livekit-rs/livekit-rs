@@ -2407,6 +2407,20 @@ mod test {
     }
 
     #[test]
+    fn vp9_scalability_structure_without_frame_payload_is_rejected() {
+        // With Y and G set, two resolutions and the group count consume
+        // all nine bytes after the SS header. Go BufferBase rejects this.
+        let raw = [170, 221, 53, 16, 27, 56, 20, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut out = Vec::new();
+        let mut extra = CodecExtra::None;
+        assert!(matches!(
+            Vp9Depacketizer::default().depacketize(&raw, &mut out, &mut extra),
+            Err(PacketError::ErrShortPacket)
+        ));
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn rtp_out_of_order() {
         let construct_input =
             |(time, seq, marker, cc, data): (u32, u16, bool, u16, Vec<u8>)| -> (RtpMeta, Vec<u8>) {
@@ -2468,10 +2482,13 @@ mod test {
                 8687,      // SeqN
                 false,     // Marker
                 60,        // Transport CC
-                // VP9 header--------+
-                //                   |
-                //        +------------------------+
-                Vec::from([170, 221, 53, 16, 27, 56, 20, 0, 0, 0, 0, 0, 0, 0, 0]), // Data
+                // SS 0x38 declares two resolutions and a group count.
+                // Preserve the nine payload bytes after that structure.
+                Vec::from([
+                    170, 221, 53, 16, 27, 56,
+                    1, 64, 0, 180, 2, 128, 1, 104, 0,
+                    20, 0, 0, 0, 0, 0, 0, 0, 0,
+                ]),
             ),
             // PID: 23861
             (

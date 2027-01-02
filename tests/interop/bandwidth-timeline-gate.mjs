@@ -298,3 +298,21 @@ export function evaluateBudgetTimeline({ samples, rateChanges, expectedClients, 
     expectedClients, rateChanges, epochs, samples: results,
     scope: 'One-second allocation-horizon policy invariant on original aggregate budget snapshots after stable rate qualification, capped by the highest rate the nominated paths have already delivered. Budgets still inside the unobserved per-path capacity prior are filed as PRIOR and only accepted in an epoch whose paths demonstrably lost no packets. NOT an observed sustained throughput/TWCC window, full capacity discovery, continuous overshoot coverage or reaction-time test.' };
 }
+
+// Diagnostics only. Follow the inbound video's selected ICE pair, since
+// nominated pairs can outlive an ICE restart and a publisher has its own BWE.
+export function incomingVideoEstimates(timeline, run, client) {
+  return timeline.filter(row => row.run === run && row.phase === 'constrained').map(row => {
+    const estimates = [];
+    for (const peer of row.clients?.[client]?.peers ?? []) {
+      const stats = peer.stats ?? [];
+      const video = stats.filter(s => s.type === 'inbound-rtp' && s.kind === 'video');
+      for (const transport of stats.filter(s => s.type === 'transport' && s.selectedCandidatePairId)) {
+        if (!video.some(s => s.transportId === transport.id)) continue;
+        const pair = stats.find(s => s.type === 'candidate-pair' && s.id === transport.selectedCandidatePairId);
+        estimates.push(pair?.availableIncomingBitrate);
+      }
+    }
+    return estimates.length === 1 && Number.isFinite(estimates[0]) ? estimates[0] : null;
+  });
+}

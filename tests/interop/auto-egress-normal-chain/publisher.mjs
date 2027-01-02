@@ -129,7 +129,7 @@ try {
             const c = codecs.get(s.codecId) || {};
             if (s.kind === 'audio') audio = true;
             reports.push({ kind: s.kind, bytesSent: s.bytesSent,
-              ...(a.media === 'video' ? { ssrc: s.ssrc, repairSsrc: s.rtxSsrc } : {}),
+              ...(s.kind === 'video' ? { ssrc: s.ssrc, repairSsrc: s.rtxSsrc } : {}),
               framesSent: s.framesSent, packetsSent: s.packetsSent, rid: s.rid || '',
               frameWidth: s.frameWidth, frameHeight: s.frameHeight,
               codec: c.mime || '', codec_pt: c.pt === undefined ? -1 : c.pt });

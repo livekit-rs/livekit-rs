@@ -510,6 +510,24 @@ mod tests {
     }
 
     #[test]
+    fn high_protection_expires_a_partial_group_only_after_two_hundred_ms() {
+        // Go encoder.go tests age > maxEncoderGroupAge, not >=. At the
+        // boundary all five packets contribute. One ns later only three do.
+        for (age, expected) in [(200_000_000, 2), (200_000_001, 1)] {
+            let mut flow = FecSendFlow::new(
+                cfg(), None, LossAggregator::default(),
+                Protection { mode: ProtectionMode::Fixed, factor: 89 }, 0, 0,
+            );
+            for seq in 1..=5 {
+                let packet = media(seq, 3000, seq == 5, &[1; 400]);
+                let sent_at = if seq <= 2 { 0 } else { age };
+                let repairs = flow.encode(&[packet], sent_at);
+                assert_eq!(repairs.len(), if seq == 5 { expected } else { 0 });
+            }
+        }
+    }
+
+    #[test]
     fn disabled_frames_do_not_mark_reused_timestamps_as_keyframes() {
         let mut flow = FecSendFlow::new(cfg(), None, LossAggregator::default(), Protection::default(), 0, 0);
         fixed(&mut flow);

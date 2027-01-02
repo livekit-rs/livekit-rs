@@ -3535,6 +3535,16 @@ impl MediaEngine {
             (use_current && !recommit(video[index]) && grant == down.last_grant).then_some(down.allocation_deficient)
         };
         if catch_up && let Some(budget) = t.recovery_capacity() {
+            // The resolved ladder can still contain prices for inactive layers.
+            // Preserve the actual inputs to AllocateNextHigher for Go comparisons.
+            tracing::debug!(
+                transport = %tid,
+                budget,
+                before = ?fixed_grants.iter().map(|g| (g.spatial, g.temporal)).collect::<Vec<_>>(),
+                measured = ?tracks.iter().map(AllocTrack::recovery_rates).collect::<Vec<_>>(),
+                limits = ?tracks.iter().map(|t| (t.max_spatial, t.max_temporal)).collect::<Vec<_>>(),
+                "recovery allocation inputs"
+            );
             allocator::catch_up_with_state(&tracks, &mut fixed_grants, budget, committed_deficit);
         }
         if let AllocationPass::Cooperative(changes, requests) = pass

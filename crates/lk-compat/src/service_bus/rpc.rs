@@ -609,8 +609,8 @@ impl RpcClient {
         if deadline <= now && !self.bus.is_local() {
             return Err(RpcError::timed_out());
         }
-        // Capture once before subscription/claim awaits. An inherited wire
-        // expiry is never reconstructed from a monotonic duration.
+        // The setup and unanswered-retry budgets include subscription time.
+        // The wire timeout starts separately, once the inbox is ready.
         let sent_at_ns = unix_ns();
         let expiry_ns = call_expiry_ns(
             now,
@@ -708,7 +708,7 @@ impl RpcClient {
             mut local_call,
             mut published,
         } = state;
-        let CallTiming { expiry_ns, sent_at_ns } = timing;
+        let CallTiming { mut expiry_ns, mut sent_at_ns } = timing;
         // Redis preserves its original per-call registrations and codec path.
         // Local maps were installed into the already-ready persistent client.
         if local_call.is_none() {
@@ -732,6 +732,21 @@ impl RpcClient {
             } else {
                 None
             };
+            // Go registers its response channels on an already subscribed client.
+            // Charging Redis SUBSCRIBE round trips to the remote handler makes
+            // its context expire before our retry timer, leaking an Unknown error.
+            let ready = Instant::now();
+            let timeout = ready
+                .checked_add(options.timeout)
+                .ok_or_else(|| RpcError::new("invalid_argument", "request timeout overflow"))?;
+            sent_at_ns = unix_ns();
+            expiry_ns = call_expiry_ns(
+                ready,
+                sent_at_ns,
+                timeout,
+                options.deadline,
+                options.expiry_ns,
+            );
         }
         // Source stamps SentAt and Expiry from the one time.Now() it takes before
         // publishing (pkg/client/rpc.go:98-107), so a handler is given the requested

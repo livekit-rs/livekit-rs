@@ -514,7 +514,13 @@ impl Feedback {
         if crate::allocator::pacer_idle(last, now, self.allocator.paused_min_wait) {
             self.reset_allocator(rtc, now);
             self.counters.paused_resets += 1;
-            tracing::info!(at=?now, last_output_at=?last, "remote stream allocator resetting receiver policy to enable probing");
+            tracing::info!(
+                transport = self.transport.as_deref(),
+                at = ?now,
+                last_output_at = ?last,
+                committed_capacity_bps = self.committed,
+                "remote stream allocator resetting receiver policy to enable probing"
+            );
         }
     }
     pub(crate) fn update_ice_rtt(&mut self, rtt: Duration) {
@@ -1607,6 +1613,47 @@ mod counter_tests {
         let active = f.active.as_ref().unwrap();
         assert_eq!(active.bytes_until_check, bytes as u64);
         assert!(!active.done);
+    }
+
+    #[test]
+    fn inconclusive_probe_after_idle_reset_matches_go_allocator() {
+        // Replayed through Go StreamAllocator.handleSignalPeriodicPing. The
+        // allocator retains its old budget until settlement, even though the
+        // estimator has already reset. An inconclusive result is not success.
+        for (prior, first, end, second, settle) in [
+            (17_773, 198_141, 207_147, Some(414_295), 600_428),
+            (17_909, 177_969, 213_962, None, 787_863),
+        ] {
+            let start = Instant::now();
+            let mut r = super::tests::rtc(start);
+            let mut f = Feedback::new(&CongestionControl::default(), start);
+            let mid = Mid::new();
+            f.update_tracks(vec![mid], 0);
+            f.committed = prior;
+            let reset = start + Duration::from_secs(5);
+            f.reset_allocator(&mut r, reset);
+            assert_eq!(f.capacity(), prior as u64);
+            assert_eq!(f.policy.capacity(), 100_000_000);
+            let probe = reset + Duration::from_millis(100);
+            let at = |us| probe + Duration::from_micros(us);
+            assert!(f.maybe_start(Some(100_000), true, false, &mut r, probe));
+            assert_eq!(f.active_probe_rate(), Some(200_000));
+            assert!(!f.estimate(prior as u64, &[], &mut r, at(first)));
+            let mut pad = sample(mid, 0, 0, 0);
+            pad.packets_padding = 21;
+            pad.bytes_padding = 5_775;
+            pad.last_padding_at = Some(at(end));
+            let counts = f.counts(&[pad]);
+            f.check_completion(&mut r, &[pad], counts, at(end));
+            assert!(f.active.as_ref().unwrap().result.is_completed);
+            if let Some(us) = second {
+                assert!(!f.estimate(prior as u64, &[pad], &mut r, at(us)));
+            }
+            assert_eq!(f.capacity(), prior as u64);
+            assert!(f.allocator_ping(&mut r, at(settle)));
+            assert_eq!(f.capacity(), 100_000_000);
+            assert_eq!((f.counters.successes, f.counters.failures), (0, 1));
+        }
     }
 
     #[test]

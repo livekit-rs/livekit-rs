@@ -1,0 +1,292 @@
+--- a/src/media/mod.rs
++++ b/src/media/mod.rs
+@@ -65,6 +65,8 @@ pub struct Media {
+     ///
+     /// RTP level.
+     rids_rx: Rids,
++    // At most one authenticated, unpaired RTX source per negotiated RID.
++    pub(crate) early_rtx: HashMap<Rid, (Pt, crate::rtp_::Ssrc)>,
+ 
+     /// Rid that we can send using the [`Writer`].
+     ///
+@@ -368,6 +370,7 @@ impl Media {
+     }
+ 
+     pub(crate) fn mark_stopped(&mut self) {
++        self.early_rtx.clear();
+         self.stopped = true;
+     }
+ 
+@@ -605,6 +608,9 @@ impl Media {
+     pub(crate) fn set_direction(&mut self, new_dir: Direction) {
+         self.need_changed_event = self.dir != new_dir;
+         self.dir = new_dir;
++        if !new_dir.is_receiving() {
++            self.early_rtx.clear();
++        }
+ 
+         if !new_dir.is_sending() {
+             self.to_payload.clear();
+@@ -880,7 +886,10 @@ impl Media {
+                     rid.is_some_and(|rid| old.contains(&rid))
+                 });
+             }
+-            (Rids::Specific(_), _) | (_, Rids::Specific(_)) => self.depayloaders.clear(),
++            (Rids::Specific(_), _) | (_, Rids::Specific(_)) => {
++                self.early_rtx.clear();
++                self.depayloaders.clear();
++            }
+             _ => self.depayloaders.retain(|(_, rid), _| rid.is_none()),
+         }
+         self.rids_rx = rids;
+@@ -916,6 +925,7 @@ impl Default for Media {
+             dir: Direction::SendRecv,
+             simulcast: None,
+             rids_rx: Rids::Any,
++            early_rtx: HashMap::new(),
+             rids_tx: Rids::None,
+             payloaders: HashMap::new(),
+             depayloaders: HashMap::new(),
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -1520,6 +1520,75 @@ impl Session {
+         }
+     }
+ 
++    // A repair RID can arrive before its primary, on either a padding probe
++    // or a retransmission. Like Pion receiveForRtx and LiveKit Buffer.Write,
++    // remember the binding and report transport feedback without forwarding
++    // the payload as primary media.
++    fn observe_early_rtx(&mut self, now: Instant, header: &RtpHeader, buf: &[u8]) {
++        if self.livekit_publisher_twcc.is_none()
++            || header.ext_vals.rid.is_some()
++            || header.ssrc.is_probe()
++        {
++            return;
++        }
++        let (Some(mid), Some(rid)) = (header.ext_vals.mid, header.ext_vals.rid_repair) else {
++            return;
++        };
++        let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) else {
++            return;
++        };
++        if !media.kind().is_video()
++            || media.disabled()
++            || !media.direction().is_receiving()
++            || !media.rids_rx().is_specific()
++            || !media.rids_rx().contains(rid)
++            || self.streams.streams_rx_by_mid(mid).any(|s| s.rid() == Some(rid))
++        {
++            return;
++        }
++        let Some(codec) = self.codec_config.iter().find(|p| {
++            p.spec().codec.is_video()
++                && p.resend() == Some(header.payload_type)
++                && media.remote_pts().contains(&p.pt())
++                && media.remote_rtx.contains(&p.pt())
++        }) else {
++            return;
++        };
++
++        let Some(srtp) = self.srtp_rx.as_mut() else {
++            return;
++        };
++        let seq = header.sequence_number(self.max_rx_seq_lookup.get(&header.ssrc).copied());
++        let Some(data) = srtp.unprotect_rtp(buf, header, *seq) else {
++            return;
++        };
++        if header.has_padding && RtpHeader::unpad_payload(data).is_none() {
++            return;
++        }
++        // receiveForRtx keeps the first repair SSRC even when no TWCC
++        // extension was negotiated. Never create a synthetic media source.
++        media.early_rtx.entry(rid).or_insert((codec.pt(), header.ssrc));
++        if !self.enable_twcc_feedback {
++            return;
++        }
++        let Some(sequence) = Self::publisher_transport_sequence(
++            &self.medias, mid, None, true, &self.exts, header, buf,
++        ) else {
++            return;
++        };
++        let max_bytes = self.mtu().saturating_sub(100);
++        if let Some(profile) = &mut self.livekit_publisher_twcc {
++            profile.record(
++                &mut self.twcc_rx_register,
++                header,
++                sequence,
++                now,
++                max_bytes,
++                &mut self.feedback_tx,
++            );
++        }
++    }
++
+     pub(crate) fn handle_rtp(&mut self, now: Instant, mut header: RtpHeader, buf: &[u8]) {
+         // Rewrite absolute-send-time (if present) to be relative to now.
+         header.ext_vals.update_absolute_send_time(now);
+@@ -1528,6 +1597,7 @@ impl Session {
+ 
+         // The ssrc is the _main_ ssrc (no the rtx, that might be in the header).
+         let Some((mid, ssrc)) = self.mid_and_ssrc_for_header(now, &header) else {
++            self.observe_early_rtx(now, &header, buf);
+             debug!("No mid/SSRC for header: {:?}", header);
+             return;
+         };
+@@ -1694,6 +1764,26 @@ impl Session {
+                     result
+                 };
+         }
++        // Bind only on an authenticated primary. A later explicit pairing,
++        // receiver replacement or reassignment of the SSRC takes precedence.
++        let stream = if !is_repair && !ssrc.is_probe()
++            && !matches!(media_admission, crate::receive_traffic::Admission::Rejected)
++            && let Some(rid) = stream.rid()
++            && let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid)
++            && let Some((source_pt, repair)) = media.early_rtx.remove(&rid)
++        {
++            let allowed = source_pt == pt && media.remote_rtx.contains(&pt)
++                && media.accepts_receive_source(*ssrc, Some(rid))
++                && stream.rtx().is_none() && !stream.retired_repair(repair);
++            let free = allowed && self.streams.mid_ssrc_rx_by_ssrc_or_rtx(now, repair).is_none();
++            let primary = self.streams.stream_rx(&ssrc).unwrap();
++            if free {
++                primary.maybe_reset_rtx(repair);
++            }
++            primary
++        } else {
++            stream
++        };
+         let source_restarted = media_admission.restarted();
+         let admitted_flow = media_admission.flow();
+         if let Some(raw_packets) = &mut self.raw_packets {
+@@ -4400,6 +4490,129 @@ mod tests {
+         assert_eq!(wire[1], 205);
+     }
+ 
++    #[test]
++    fn livekit_publisher_twcc_acknowledges_early_simulcast_rtx_padding() {
++        check_early_rtx_binding(false, false, true);
++    }
++
++    #[test]
++    fn early_simulcast_rtx_padding_does_not_survive_receiver_replacement() {
++        check_early_rtx_binding(true, false, true);
++    }
++
++    #[test]
++    fn early_simulcast_rtx_payload_binds_with_and_without_padding() {
++        check_early_rtx_binding(false, true, false);
++        check_early_rtx_binding(false, true, true);
++    }
++
++    fn check_early_rtx_binding(replace_receiver: bool, has_payload: bool, padding: bool) {
++        let now = Instant::now();
++        let crypto = crate::crypto::test_default_provider();
++        let profile = SrtpProfile::AES128_CM_SHA1_80;
++        let key = KeyingMaterial::new(&vec![0x61; profile.keying_material_len()]);
++        let mut publisher = SrtpContext::new(crypto, profile, &key, true);
++        let mut session = Session::new(&RtcConfig::default());
++        session.srtp_rx = Some(SrtpContext::new(crypto, profile, &key, true));
++        session.srtp_tx = Some(SrtpContext::new(crypto, profile, &key, false));
++        session.enable_twcc_feedback();
++        session.enable_livekit_publisher_twcc();
++
++        let mut extensions = ExtensionMap::empty();
++        extensions.set(1, Extension::RtpMid);
++        extensions.set(2, Extension::RepairedRtpStreamId);
++        extensions.set(3, Extension::TransportSequenceNumber);
++        extensions.set(4, Extension::RtpStreamId);
++        session.exts = extensions.clone();
++        let vp8 = session
++            .codec_config
++            .iter()
++            .find(|p| p.spec().codec == crate::format::Codec::Vp8)
++            .unwrap();
++        assert!(vp8.fb_transport_cc());
++        let pt = vp8.pt();
++        let rtx = vp8.resend().unwrap();
++        let mut media = Media::from_direct_api(
++            Mid::from("v"),
++            0,
++            crate::media::MediaKind::Video,
++            ExtensionMap::empty(),
++        );
++        media.set_remote_pts(vec![pt]);
++        media.remote_rtx.push(pt);
++        session.add_media(media);
++
++        let mut protect = |sequence: u16| {
++            let flags = if padding { 0xb0 } else { 0x90 };
++            let mut packet = vec![flags, *rtx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42];
++            let [hi, lo] = sequence.to_be_bytes();
++            packet[2..4].copy_from_slice(&[hi, lo]);
++            packet.extend_from_slice(&[0xbe, 0xde, 0, 2, 0x10, b'v', 0x20, b'f', 0x31, hi, lo, 0]);
++            if has_payload {
++                packet.extend_from_slice(&[0, 1, 0x10, 0, 1]);
++            }
++            if padding {
++                packet.extend_from_slice(&[0, 0, 0, 4]);
++            }
++            let header = RtpHeader::parse(&packet, &extensions).unwrap();
++            publisher.protect_rtp(&packet, &header, u64::from(sequence))
++        };
++
++        session.medias[0].set_remote_extmap(extensions.clone());
++        session.medias[0].set_rid_rx(crate::media::Rids::Specific(vec!["q".into()]));
++        session.handle_rtp_receive(now, &protect(1));
++        assert_eq!(session.twcc_rx_register.max_seq(), None);
++        session.medias[0].set_rid_rx(crate::media::Rids::Specific(vec!["f".into()]));
++        session.medias[0].remote_rtx.clear();
++
++        session.handle_rtp_receive(now, &protect(0));
++        assert_eq!(session.twcc_rx_register.max_seq(), None);
++        session.medias[0].remote_rtx.push(pt);
++        let mut corrupt = protect(2);
++        *corrupt.last_mut().unwrap() ^= 1;
++        session.handle_rtp_receive(now, &corrupt);
++        assert_eq!(session.twcc_rx_register.max_seq(), None);
++
++        assert!(session.medias[0].early_rtx.is_empty());
++        let traffic_before = session.node_traffic;
++        for sequence in 3..=23 {
++            session.handle_rtp_receive(now, &protect(sequence));
++        }
++        assert_eq!(session.node_traffic, traffic_before);
++        assert!(session.pending_packet.is_none());
++        let Some(Rtcp::Twcc(report)) = session.feedback_tx.front() else {
++            panic!("authenticated video probe should trigger TWCC");
++        };
++        assert_eq!(report.ssrc, 42.into());
++        assert_eq!(report.base_seq, 3);
++        assert_eq!(report.status_count, 21);
++        assert_eq!(report.delta.len(), 21);
++        assert!(!session.streams.has_stream_rx(42.into()));
++        let wire = session.poll_feedback(now).unwrap();
++        assert_eq!(wire[0] & 0x1f, 15);
++        assert_eq!(wire[1], 205);
++        assert_eq!(session.medias[0].early_rtx.len(), 1);
++        if replace_receiver {
++            session.medias[0].set_rid_rx(crate::media::Rids::Specific(vec!["q".into()]));
++            session.medias[0].set_rid_rx(crate::media::Rids::Specific(vec!["f".into()]));
++            assert!(session.medias[0].early_rtx.is_empty());
++        }
++        // Pion receiveForRtx associates the authenticated repair RID with
++        // its receiver before receiveForRid assigns the primary SSRC.
++        let mut packet = vec![0x90, *pt, 0, 1, 0, 0, 0, 1, 0, 0, 0, 77];
++        packet.extend_from_slice(&[0xbe, 0xde, 0, 1, 0x10, b'v', 0x40, b'f', 0x10, 0, 1]);
++        let header = RtpHeader::parse(&packet, &extensions).unwrap();
++        let primary = publisher.protect_rtp(&packet, &header, 1);
++        session.handle_rtp_receive(now, &primary);
++        let stream = session.streams.stream_rx(&77.into()).unwrap();
++        if replace_receiver {
++            assert_eq!(stream.rtx(), None);
++        } else {
++            assert_eq!(stream.rtx(), Some(42.into()));
++        }
++        assert!(session.medias[0].early_rtx.is_empty());
++    }
++
+     #[test]
+     fn fec_repair_with_media_pt_cannot_claim_dynamic_mid() {
+         let now = Instant::now();
