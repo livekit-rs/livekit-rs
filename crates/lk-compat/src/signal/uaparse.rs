@@ -9,7 +9,15 @@ struct Group {
     rules: Vec<(Vec<String>, OnceLock<Regex>)>,
 }
 
-fn compile(rows: Vec<Vec<String>>) -> Vec<Group> {
+fn compile(mut rows: Vec<Vec<String>>) -> Vec<Group> {
+    // Go regexp uses ASCII digits and word characters. Expanding Unicode
+    // classes across the entire UA table also inflates the startup filters.
+    // Normalize before building both the filter and the capture regex.
+    for row in &mut rows {
+        row[0] = row[0]
+            .replace(r"\d", "[0-9]")
+            .replace(r"\w", "[0-9A-Za-z_]");
+    }
     rows.chunks(48)
         .map(|chunk| Group {
             filter: RegexSet::new(chunk.iter().map(|r| r[0].as_str())).expect("UA rules"),
@@ -143,4 +151,25 @@ fn repeated_joins_share_a_slot_and_refresh_its_eviction_order() {
     assert_eq!(cache.entries.len(), 1024);
     assert!(!cache.entries.contains_key("0"));
     assert!(Arc::ptr_eq(&first, &cache.slot("first")));
+}
+
+#[test]
+fn ua_classes_match_go_ascii_ranges() {
+    let rows = vec![vec![r"^(\w+)/(\d+)[\d.]$".into(), "$1".into(), "$2".into()]];
+    let groups = compile(rows);
+    assert_eq!(
+        parse(&groups, "Web_1/12.", false),
+        ("Web_1".into(), "12".into())
+    );
+    for ua in ["Web/١2.", "Web/12٣", "Wéb/12."] {
+        assert!(!groups[0].filter.is_match(ua));
+    }
+}
+
+#[test]
+fn bundled_rules_have_no_escaped_class_literals() {
+    let data: [Vec<Vec<String>>; 3] = serde_json::from_str(include_str!("ua_rules.json")).unwrap();
+    for row in data.iter().flatten() {
+        assert!(!row[0].contains(r"\\d") && !row[0].contains(r"\\w"));
+    }
 }
