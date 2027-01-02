@@ -8,6 +8,8 @@
 
 ## 快速开始
 
+[下载 livekit-rs 1.0.0 alpha1](https://github.com/livekit-rs/livekit-rs/releases/tag/v1.0.0-alpha.1)，支持 Linux（amd64、arm64）、macOS（Apple Silicon）和 Windows（amd64）。解压后运行 `./livekit-server --dev --bind 127.0.0.1`，Windows PowerShell 下运行 `.\livekit-server.exe --dev --bind 127.0.0.1`。请先阅读 [Alpha 版限制](.github/alpha.md)。
+
 在仓库根目录使用锁定的 Rust 工具链和依赖构建。
 
 ```sh
@@ -26,7 +28,7 @@ curl --fail http://127.0.0.1:7880/
 
 ## 启动内存对比
 
-| 进程常驻内存（RSS 中位数） | livekit-rs | 官方 Go LiveKit Server v1.14.1 |
+| 进程常驻内存（RSS 中位数） | livekit-rs 1.0.0 alpha1 | 官方 Go LiveKit Server v1.14.1 |
 | --- | ---: | ---: |
 | 首次 HTTP 200 | 24.5 MiB | 45.7 MiB |
 | 就绪后空载 5 秒 | **24.5 MiB** | 45.9 MiB |

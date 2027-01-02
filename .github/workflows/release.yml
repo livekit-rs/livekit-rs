@@ -1,0 +1,80 @@
+name: Server prerelease
+on:
+  push:
+    tags: ['v*.*.*-alpha.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and smoke-test ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: windows-amd64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Install musl linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --target ${{ matrix.target }}
+      - name: Build locked release
+        run: cargo build --release --locked -p livecloud --bin livekit-server --target ${{ matrix.target }}
+      - name: Verify startup and package standalone server
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package-server.py ${{ matrix.target }} ${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server-${{ matrix.platform }}
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Clean build products
+        if: always()
+        run: cargo clean
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: server-*
+          merge-multiple: true
+          path: packages
+      - name: Publish verified alpha archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          cd packages
+          files=(livekit-rs-"$tag"-{linux-amd64,linux-arm64,macos-arm64}.tar.gz "livekit-rs-$tag-windows-amd64.zip")
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$tag" --verify-tag --draft --prerelease --title "livekit-rs $tag" \
+            --notes-file ../.github/alpha.md "${files[@]}" SHA256SUMS
+          gh release edit "$tag" --draft=false --prerelease

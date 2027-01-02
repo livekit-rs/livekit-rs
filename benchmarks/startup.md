@@ -8,7 +8,7 @@ ten runs per implementation. The host was an Apple M1 Max running macOS 27.2.1
 
 | Server | Source | Compiler | Build |
 | --- | --- | --- | --- |
-| livekit-rs | R1 candidate in this revision (binary hash in startup-r1.json) | rustc 1.99.0 | `cargo build --locked --release -p livecloud --bin livekit-server` |
+| livekit-rs | 1.0.0 alpha1 baseline [f11d6b24](https://github.com/livekit-rs/livekit-rs/commit/f11d6b24) (local macOS build, not the CI archive) | rustc 1.99.0 | `cargo build --locked --release -p livecloud --bin livekit-server` |
 | LiveKit Server v1.14.1 | [8a74bad9](https://github.com/livekit/livekit/commit/8a74bad9688b94282ffb8f511a1f6645738886d1) | Go 1.27.4 | `go build -trimpath -o /path/to/go-server ./cmd/server` |
 
 Build each binary in its source checkout. From the Rust repository, with

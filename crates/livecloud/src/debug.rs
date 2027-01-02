@@ -6,28 +6,31 @@
 #[path = "debug_media.rs"]
 mod media;
 
+#[cfg(unix)]
 use crate::profiling::{Capture, HeapSampling};
 use axum::Router;
-use axum::body::{Body, HttpBody, to_bytes};
+use axum::body::Body;
+#[cfg(unix)]
+use axum::body::{HttpBody, to_bytes};
+#[cfg(unix)]
 use axum::extract::rejection::PathRejection;
-use axum::extract::{FromRequest, Path, RawQuery, Request, State};
+#[cfg(unix)]
+use axum::extract::{FromRequest, Path, RawQuery};
+use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use rtc_runtime::RoomManager;
-use std::{
-    collections::HashMap,
-    convert::Infallible,
-    future::poll_fn,
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, UNIX_EPOCH},
-};
+#[cfg(unix)]
+use std::{collections::HashMap, convert::Infallible, time::Duration};
+#[cfg(unix)]
+use std::{future::poll_fn, pin::Pin, sync::Arc, time::UNIX_EPOCH};
 
 #[derive(Clone)]
 struct DebugState {
     manager: RoomManager,
+    #[cfg(unix)]
     _heap: Arc<HeapSampling>,
 }
 
@@ -96,6 +99,7 @@ pub fn api_routes(manager: RoomManager) -> Router {
         .route("/debug/rooms", any(rooms))
         .with_state(DebugState {
             manager,
+            #[cfg(unix)]
             _heap: Arc::new(HeapSampling::start()),
         })
 }
@@ -114,6 +118,7 @@ fn debug_routes(manager: RoomManager) -> Router {
         .route("/debug/rooms", any(rooms))
         .with_state(DebugState {
             manager,
+            #[cfg(unix)]
             _heap: Arc::new(HeapSampling::start()),
         })
 }
@@ -342,8 +347,10 @@ fn cmdline_body(args: &[String]) -> String {
     args.join("\0")
 }
 
+#[cfg(unix)]
 struct PprofForm(HashMap<String, String>);
 
+#[cfg(unix)]
 impl<S: Send + Sync> FromRequest<S> for PprofForm {
     type Rejection = Infallible;
 
@@ -376,6 +383,7 @@ impl<S: Send + Sync> FromRequest<S> for PprofForm {
     }
 }
 
+#[cfg(unix)]
 fn extend_pprof_form(fields: &mut HashMap<String, String>, form: &[u8]) {
     for pair in form.split(|&byte| byte == b'&') {
         if pair.is_empty() || pair.contains(&b';') {
@@ -390,6 +398,7 @@ fn extend_pprof_form(fields: &mut HashMap<String, String>, form: &[u8]) {
     }
 }
 
+#[cfg(unix)]
 fn decode_form_value(bytes: &[u8]) -> Option<String> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut bytes = bytes.iter().copied();
@@ -407,6 +416,7 @@ fn decode_form_value(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
+#[cfg(unix)]
 fn profile_seconds(query: &HashMap<String, String>) -> Duration {
     let seconds = query
         .get("seconds")
@@ -415,6 +425,7 @@ fn profile_seconds(query: &HashMap<String, String>) -> Duration {
         .unwrap_or(30);
     Duration::from_secs(seconds as u64)
 }
+#[cfg(unix)]
 fn trace_seconds(query: &HashMap<String, String>) -> Duration {
     let seconds = query
         .get("seconds")
@@ -423,10 +434,12 @@ fn trace_seconds(query: &HashMap<String, String>) -> Duration {
         .unwrap_or(1.0);
     Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_secs(1))
 }
+#[cfg(unix)]
 fn collector_error(error: impl std::fmt::Display) -> Response {
     pprof_error(StatusCode::INTERNAL_SERVER_ERROR, error)
 }
 
+#[cfg(unix)]
 fn pprof_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (
         status,
@@ -439,6 +452,7 @@ fn pprof_error(status: StatusCode, message: impl std::fmt::Display) -> Response 
     )
         .into_response()
 }
+#[cfg(unix)]
 fn pprof_response(profile: rpprof::protos::Profile, filename: &str) -> Response {
     match crate::profiling::gzip_profile(profile) {
         Ok(bytes) => {
@@ -464,6 +478,7 @@ fn pprof_response(profile: rpprof::protos::Profile, filename: &str) -> Response 
         Err(error) => collector_error(error),
     }
 }
+#[cfg(unix)]
 async fn sampled(
     clock: rpprof::ClockType,
     duration: Duration,
@@ -472,6 +487,7 @@ async fn sampled(
     tokio::time::sleep(duration).await;
     capture.report()
 }
+#[cfg(unix)]
 async fn profile(PprofForm(query): PprofForm) -> Response {
     match sampled(rpprof::ClockType::Cpu, profile_seconds(&query)).await {
         Ok(report) => match rpprof::alloc::without_tracking(|| report.pprof()) {
@@ -481,12 +497,14 @@ async fn profile(PprofForm(query): PprofForm) -> Response {
         Err(error) => collector_error(format!("Could not enable CPU profiling: {error}")),
     }
 }
+#[cfg(unix)]
 async fn symbol(RawQuery(query): RawQuery) -> Response {
     let mut words = SymbolWords::default();
     words.push(query.as_deref().unwrap_or_default().as_bytes());
     words.response()
 }
 
+#[cfg(unix)]
 async fn symbol_post(mut body: Body) -> Response {
     let mut words = SymbolWords::default();
     while words.read_error.is_none() {
@@ -504,8 +522,10 @@ async fn symbol_post(mut body: Body) -> Response {
     words.response()
 }
 
+#[cfg(unix)]
 const SYMBOL_WORD_CAPACITY: usize = 4096;
 
+#[cfg(unix)]
 #[derive(Default)]
 struct SymbolWords {
     word: Vec<u8>,
@@ -514,6 +534,7 @@ struct SymbolWords {
     read_error: Option<&'static str>,
 }
 
+#[cfg(unix)]
 impl SymbolWords {
     // Match Go bufio.ReadSlice('+'): a delimiter in the last byte is
     // accepted, but a full buffer without one ends the request scan.
@@ -559,6 +580,7 @@ impl SymbolWords {
     }
 }
 
+#[cfg(unix)]
 fn symbol_address(word: &[u8]) -> Option<u64> {
     let (radix, digits, explicit_prefix) = match word {
         [b'0', b'x' | b'X', digits @ ..] => (16, digits, true),
@@ -586,6 +608,7 @@ fn symbol_address(word: &[u8]) -> Option<u64> {
     (previous_digit && !digits.is_empty()).then_some(value)
 }
 
+#[cfg(unix)]
 fn symbol_response(symbols: &str, read_error: Option<&str>) -> Response {
     use std::fmt::Write;
     let mut body = symbol_body().to_owned();
@@ -607,10 +630,12 @@ fn symbol_response(symbols: &str, read_error: Option<&str>) -> Response {
         .into_response()
 }
 
+#[cfg(unix)]
 fn symbol_body() -> &'static str {
     // pprof uses the count as a capability bit even before collecting a sample.
     "num_symbols: 1\n"
 }
+#[cfg(unix)]
 async fn trace(PprofForm(query): PprofForm) -> Response {
     match sampled(rpprof::ClockType::Wall, trace_seconds(&query)).await {
         Ok(report) => {
@@ -639,6 +664,7 @@ async fn trace(PprofForm(query): PprofForm) -> Response {
         Err(error) => collector_error(error),
     }
 }
+#[cfg(unix)]
 async fn goroutines() -> Response {
     match sampled(rpprof::ClockType::Wall, Duration::from_millis(100)).await {
         Ok(report) => {
@@ -681,6 +707,7 @@ async fn goroutines() -> Response {
         Err(error) => collector_error(error),
     }
 }
+#[cfg(unix)]
 async fn named_profile(path: Result<Path<String>, PathRejection>, request: Request) -> Response {
     // Go treats a valid percent escape of an invalid UTF-8 byte as part of
     // the requested profile name. It is unknown, not a malformed URL.
@@ -774,6 +801,7 @@ async fn named_profile(path: Result<Path<String>, PathRejection>, request: Reque
         _ => pprof_error(StatusCode::NOT_FOUND, "Unknown profile"),
     }
 }
+#[cfg(unix)]
 fn native_profile_text(profile: &rpprof::protos::Profile) -> Response {
     use std::fmt::Write;
     let mut body = String::from("Rust native allocation samples\n");
@@ -803,6 +831,7 @@ fn native_profile_text(profile: &rpprof::protos::Profile) -> Response {
     )
         .into_response()
 }
+#[cfg(unix)]
 fn profile_stacks(profile: &rpprof::protos::Profile) -> Vec<Vec<String>> {
     // Location/function IDs are snapshot-local. Resolve actual symbols once
     // per location rather than scanning both tables for every sample/frame.
@@ -844,6 +873,7 @@ fn profile_stacks(profile: &rpprof::protos::Profile) -> Vec<Vec<String>> {
         })
         .collect()
 }
+#[cfg(unix)]
 fn profile_delta(
     before: &rpprof::protos::Profile,
     mut after: rpprof::protos::Profile,
@@ -887,6 +917,19 @@ fn profile_delta(
     after.default_sample_type = 0;
     after
 }
+
+// The native sampler uses Unix signals. Keep room inspection available
+// on Windows and explicitly decline sampling instead of returning empty data.
+#[cfg(not(unix))]
+async fn unavailable() -> StatusCode {
+    StatusCode::NOT_IMPLEMENTED
+}
+
+#[cfg(not(unix))]
+use self::{
+    unavailable as goroutines, unavailable as named_profile, unavailable as profile,
+    unavailable as symbol, unavailable as symbol_post, unavailable as trace,
+};
 
 async fn rooms(State(state): State<DebugState>) -> Response {
     match rooms_json(&state.manager).await {

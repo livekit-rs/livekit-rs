@@ -92,6 +92,12 @@ fn authority_has_port(authority: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn host_name() -> Option<String> {
+    env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty())
+}
+
+#[cfg(unix)]
 fn host_name() -> Option<String> {
     let mut buf = [0 as libc::c_char; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into a live buffer.

@@ -16,6 +16,7 @@ mod metrics;
 mod node;
 mod node_stats;
 mod node_tc;
+#[cfg(unix)]
 mod profiling;
 mod redis_tls;
 mod server;
@@ -30,6 +31,7 @@ use std::process::ExitCode;
 use lk_config::{EntryAction, Env, ProgramInfo};
 
 // Delegates to System; disabled sampler unless the real --memprofile owner starts.
+#[cfg(unix)]
 #[global_allocator]
 static PROFILE_ALLOCATOR: rpprof::alloc::AllocProfiler = rpprof::alloc::AllocProfiler::system();
 

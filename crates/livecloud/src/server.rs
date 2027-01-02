@@ -22,7 +22,11 @@ use crate::{https::HttpsListener, interfaces, logging, metrics, turn};
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
     #[error("{0}")]
+    #[cfg(unix)]
     Profile(#[from] crate::profiling::ProfileError),
+    #[cfg(not(unix))]
+    #[error("CPU and heap profiling require a Unix server")]
+    ProfilingUnavailable,
     #[error("{0}")]
     Webhook(String),
     #[error("could not connect SIP configuration catalog: {0}")]
@@ -312,6 +316,11 @@ pub(crate) fn http_app(
 pub async fn run(loaded: LoadedConfig) -> Result<(), ServerError> {
     // getConfig/ValidateKeys/LoadTURNSecrets already succeeded in lk-config.
     // Keep a real owner across every later service/startup error and shutdown.
+    #[cfg(not(unix))]
+    if loaded.cpu_profile.is_some() || loaded.mem_profile.is_some() {
+        return Err(ServerError::ProfilingUnavailable);
+    }
+    #[cfg(unix)]
     let _profiles = crate::profiling::Profiles::start(
         loaded.cpu_profile.as_deref(),
         loaded.mem_profile.as_deref(),

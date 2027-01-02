@@ -8,6 +8,8 @@
 
 ## Quick start
 
+[Download livekit-rs 1.0.0 alpha1](https://github.com/livekit-rs/livekit-rs/releases/tag/v1.0.0-alpha.1) for Linux (amd64, arm64), macOS (Apple Silicon) or Windows (amd64). Extract the archive and run `./livekit-server --dev --bind 127.0.0.1` or `.\livekit-server.exe --dev --bind 127.0.0.1` in PowerShell. See the [alpha limitations](.github/alpha.md).
+
 Build from the repository root with the Rust toolchain specified by the repository and lockfile.
 
 ```sh
@@ -26,7 +28,7 @@ Connect a LiveKit client to `ws://127.0.0.1:7880` with the returned token. Use d
 
 ## Startup memory
 
-| Median process RSS | livekit-rs | Go LiveKit Server v1.14.1 |
+| Median process RSS | livekit-rs 1.0.0 alpha1 | Go LiveKit Server v1.14.1 |
 | --- | ---: | ---: |
 | First HTTP 200 | 24.5 MiB | 45.7 MiB |
 | Idle 5 seconds later | **24.5 MiB** | 45.9 MiB |
