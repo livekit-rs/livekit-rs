@@ -275,7 +275,8 @@ fn sendmmsg_once(fd: std::os::fd::RawFd, msgs: &[Datagram]) -> usize {
             fd,
             headers.as_mut_ptr(),
             count as c_uint,
-            libc::MSG_DONTWAIT,
+            // libc declares flags unsigned on musl and signed on glibc.
+            libc::MSG_DONTWAIT as _,
         )
     };
     if r < 0 { 0 } else { r as usize }

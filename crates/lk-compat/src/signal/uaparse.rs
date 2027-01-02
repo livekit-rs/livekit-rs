@@ -1,11 +1,16 @@
 //! Browser, OS and device rules from the Go server's uap-go dependency.
 //! Keep source order within each axis. A match with an empty family falls through.
-use regex::{Regex, RegexSet};
+#[path = "ua_keys.rs"]
+mod ua_keys;
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use regex_automata::nfa::thompson::pikevm::PikeVM as Regex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 struct Group {
-    filter: RegexSet,
+    filter: AhoCorasick,
+    owners: Vec<usize>,
+    always: Vec<usize>,
     rules: Vec<(Vec<String>, OnceLock<Regex>)>,
 }
 
@@ -18,27 +23,53 @@ fn compile(mut rows: Vec<Vec<String>>) -> Vec<Group> {
             .replace(r"\d", "[0-9]")
             .replace(r"\w", "[0-9A-Za-z_]");
     }
-    rows.chunks(48)
-        .map(|chunk| Group {
-            filter: RegexSet::new(chunk.iter().map(|r| r[0].as_str())).expect("UA rules"),
-            rules: chunk.iter().map(|r| (r.clone(), OnceLock::new())).collect(),
-        })
-        .collect()
+    let mut keys = Vec::new();
+    let mut owners = Vec::new();
+    let mut always = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let required = ua_keys::required(&row[0]);
+        if required.is_empty() {
+            always.push(index);
+        }
+        for key in required {
+            keys.push(key);
+            owners.push(index);
+        }
+    }
+    let filter = AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .kind(Some(AhoCorasickKind::ContiguousNFA))
+        .build(keys)
+        .expect("UA filter");
+    vec![Group {
+        filter,
+        owners,
+        always,
+        rules: rows.into_iter().map(|row| (row, OnceLock::new())).collect(),
+    }]
 }
 
 fn parse(groups: &[Group], ua: &str, device: bool) -> (String, String) {
     for group in groups {
-        for index in group.filter.matches(ua).iter() {
+        let mut candidates = vec![false; group.rules.len()];
+        for &index in &group.always {
+            candidates[index] = true;
+        }
+        for hit in group.filter.find_overlapping_iter(ua) {
+            candidates[group.owners[hit.pattern().as_usize()]] = true;
+        }
+        for (index, matched) in candidates.into_iter().enumerate() {
+            if !matched {
+                continue;
+            }
             let (row, pattern) = &group.rules[index];
             let re = pattern.get_or_init(|| Regex::new(&row[0]).expect("UA pattern"));
-            let Some(captures) = re.captures(ua) else {
+            let mut captures = re.create_captures();
+            re.captures(&mut re.create_cache(), ua, &mut captures);
+            if !captures.is_match() {
                 continue;
-            };
-            let expand = |replacement: &str| {
-                let mut value = String::new();
-                captures.expand(replacement, &mut value);
-                value
-            };
+            }
+            let expand = |replacement: &str| captures.interpolate_string(ua, replacement);
             let family = expand(&row[1]);
             if family.trim().is_empty() {
                 continue;
@@ -124,8 +155,20 @@ fn tables() -> &'static [Vec<Group>; 3] {
 /// Compile the shared filters before admission. The SDK uses connection setup
 /// time to seed video bitrate, so first-join compilation can suppress simulcast.
 pub fn prepare_user_agent_parser() {
-    tables();
+    // Warm exact captures for common signaling clients before admission.
+    for ua in WARM_CLIENTS {
+        parse_labels(ua);
+    }
 }
+
+const WARM_CLIENTS: &[&str] = &[
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1",
+    "Go-http-client/1.1",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 7 Build/ABC) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+];
 
 fn parse_labels(ua: &str) -> Labels {
     let [browsers, systems, devices] = tables();
@@ -162,7 +205,7 @@ fn ua_classes_match_go_ascii_ranges() {
         ("Web_1".into(), "12".into())
     );
     for ua in ["Web/١2.", "Web/12٣", "Wéb/12."] {
-        assert!(!groups[0].filter.is_match(ua));
+        assert_eq!(parse(&groups, ua, false).0, "Other");
     }
 }
 
@@ -171,5 +214,57 @@ fn bundled_rules_have_no_escaped_class_literals() {
     let data: [Vec<Vec<String>>; 3] = serde_json::from_str(include_str!("ua_rules.json")).unwrap();
     for row in data.iter().flatten() {
         assert!(!row[0].contains(r"\\d") && !row[0].contains(r"\\w"));
+    }
+}
+
+#[test]
+fn overlap_alternation_and_fallback_preserve_rule_priority() {
+    let rows = [
+        (r"(?i)(bot|web)", ""),
+        (r"(?i)(bot|web)", "$1"),
+        ("robot", "late"),
+        (r"^([0-9]+)$", "$1"),
+        ("(?:ab)?(é)", "$1"),
+        ("(?:XY|[0-9])", "otherwise"),
+    ];
+    let groups = compile(
+        rows.into_iter()
+            .map(|(p, label)| vec![p.to_owned(), label.to_owned(), String::new()])
+            .collect(),
+    );
+    for (input, family) in [
+        ("robot", "bot"),
+        ("WEB", "WEB"),
+        ("123", "123"),
+        ("é", "é"),
+        ("a9", "otherwise"),
+    ] {
+        assert_eq!(parse(&groups, input, false).0, family);
+    }
+}
+
+#[test]
+fn common_clients_reuse_prepared_captures() {
+    let rules: [Vec<Vec<String>>; 3] = serde_json::from_str(include_str!("ua_rules.json")).unwrap();
+    for (axis, rows) in rules.into_iter().enumerate() {
+        let groups = compile(rows);
+        let run = || {
+            WARM_CLIENTS
+                .iter()
+                .map(|ua| parse(&groups, ua, axis == 2))
+                .collect::<Vec<_>>()
+        };
+        let count = || {
+            groups
+                .iter()
+                .flat_map(|g| &g.rules)
+                .filter(|(_, p)| p.get().is_some())
+                .count()
+        };
+        let expected = run();
+        let warmed = count();
+        assert!(warmed > 0);
+        assert_eq!(run(), expected);
+        assert_eq!(warmed, count());
     }
 }

@@ -26,12 +26,12 @@ Connect a LiveKit client to `ws://127.0.0.1:7880` with the returned token. Use d
 
 | Median process RSS | livekit-rs | Go LiveKit Server v1.14.1 |
 | --- | ---: | ---: |
-| First HTTP 200 | 143.3 MiB | 46.5 MiB |
-| Idle 5 seconds later | 143.3 MiB | 46.7 MiB |
+| First HTTP 200 | 24.5 MiB | 45.7 MiB |
+| Idle 5 seconds later | **24.5 MiB** | 45.9 MiB |
 
-Matching Go’s ASCII digit and word classes in User-Agent filters reduced Rust’s idle median from 165.6 to 143.3 MiB (13.4%). Rust still used 3.07× the Go process RSS in this test.
+Rust used **46.6% less idle RSS** in this comparison. Replacing the large User-Agent regex sets with a shared literal index and prewarming common clients reduced the Rust median from 143.3 MiB to 24.5 MiB.
 
-Six alternating starts per server on one Apple M1 Max with macOS 27.2.1, optimized builds, local development mode, no clients or Redis. This measures idle memory only. [Method and raw samples](benchmarks/startup.md).
+Ten alternating starts per server on one Apple M1 Max with macOS 27.2.1, optimized builds, local development mode, no clients or Redis. This measures idle memory only. [Method and raw samples](benchmarks/startup.md).
 
 ## Features
 
@@ -48,7 +48,13 @@ Six alternating starts per server on one Apple M1 Max with macOS 27.2.1, optimiz
 
 We follow upstream changes to the CLI, configuration, SDK signaling, server APIs, media forwarding, and cluster protocols. Each comparison pins a Go release and a Rust build so the results can be reproduced. Verify your deployment against the versions and scenarios covered by the report.
 
-### Verified scenarios
+### Performance regression checks
+
+The build in the [startup benchmark](benchmarks/startup.md) passed 4,897 workspace tests with zero failures. Of 299 ignored tests, seven were run separately with isolated Redis and passed. The eight mixed SDK cases, four cross-node RoomService cases, three-node rolling replacement and active-call drain passed.
+
+**Known recovery limit.** In the [room-owner fault test](tests/interop/cluster-owner-fault), both implementations passed graceful drain and dual-PC hard stop. With single PC, both missed reliable messages immediately after automatic reconnection following a hard stop. Fresh calls succeeded. The strict recovery test remains failed.
+
+### Earlier verified scenarios
 
 The comparison used Go LiveKit Server v1.14.1, Rust [04fbadb7](https://github.com/livekit-rs/livekit-rs/commit/04fbadb7) and LiveKit JS SDK 2.23.0 for browser tests.
 

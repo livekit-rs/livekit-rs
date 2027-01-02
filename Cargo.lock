@@ -1930,6 +1930,7 @@ dependencies = [
 name = "lk-compat"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -1951,6 +1952,8 @@ dependencies = [
  "prost-reflect",
  "redis",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "reqwest",
  "rtc-core",
  "rtc-crypto",

@@ -1,0 +1,124 @@
+{
+  "Rust": {
+    "sha256": "e6531fb60c0df9758fa9f15a920845d4143f48786d4ec2b2904f74344d490ea6",
+    "bytes": 45929584,
+    "runs": [
+      {
+        "ready_ms": 770.6,
+        "ready_KiB": 25696,
+        "idle_5s_KiB": 25760
+      },
+      {
+        "ready_ms": 64.3,
+        "ready_KiB": 24304,
+        "idle_5s_KiB": 24368
+      },
+      {
+        "ready_ms": 74.2,
+        "ready_KiB": 25152,
+        "idle_5s_KiB": 25216
+      },
+      {
+        "ready_ms": 69.4,
+        "ready_KiB": 25568,
+        "idle_5s_KiB": 25632
+      },
+      {
+        "ready_ms": 60.1,
+        "ready_KiB": 25008,
+        "idle_5s_KiB": 25072
+      },
+      {
+        "ready_ms": 92.5,
+        "ready_KiB": 24592,
+        "idle_5s_KiB": 24656
+      },
+      {
+        "ready_ms": 56.2,
+        "ready_KiB": 25328,
+        "idle_5s_KiB": 25392
+      },
+      {
+        "ready_ms": 59.8,
+        "ready_KiB": 25088,
+        "idle_5s_KiB": 25152
+      },
+      {
+        "ready_ms": 42.7,
+        "ready_KiB": 24256,
+        "idle_5s_KiB": 24320
+      },
+      {
+        "ready_ms": 86.7,
+        "ready_KiB": 24112,
+        "idle_5s_KiB": 24336
+      }
+    ],
+    "median": {
+      "ready_ms": 66.85,
+      "ready_KiB": 25048.0,
+      "idle_5s_KiB": 25112.0
+    }
+  },
+  "Go": {
+    "sha256": "f86a4752ca94c99be55a09e7a50f7ec931ebdb744501ea040f4f99c71c913ac7",
+    "bytes": 86485234,
+    "runs": [
+      {
+        "ready_ms": 84.5,
+        "ready_KiB": 47424,
+        "idle_5s_KiB": 47712
+      },
+      {
+        "ready_ms": 43.7,
+        "ready_KiB": 46336,
+        "idle_5s_KiB": 46512
+      },
+      {
+        "ready_ms": 80.9,
+        "ready_KiB": 46304,
+        "idle_5s_KiB": 46448
+      },
+      {
+        "ready_ms": 79.4,
+        "ready_KiB": 46160,
+        "idle_5s_KiB": 46432
+      },
+      {
+        "ready_ms": 85.9,
+        "ready_KiB": 47632,
+        "idle_5s_KiB": 48000
+      },
+      {
+        "ready_ms": 74.6,
+        "ready_KiB": 46912,
+        "idle_5s_KiB": 47200
+      },
+      {
+        "ready_ms": 79.6,
+        "ready_KiB": 46112,
+        "idle_5s_KiB": 46480
+      },
+      {
+        "ready_ms": 56.9,
+        "ready_KiB": 48176,
+        "idle_5s_KiB": 48320
+      },
+      {
+        "ready_ms": 85.0,
+        "ready_KiB": 46608,
+        "idle_5s_KiB": 46816
+      },
+      {
+        "ready_ms": 64.5,
+        "ready_KiB": 47840,
+        "idle_5s_KiB": 47952
+      }
+    ],
+    "median": {
+      "ready_ms": 79.5,
+      "ready_KiB": 46760.0,
+      "idle_5s_KiB": 47008.0
+    }
+  }
+}

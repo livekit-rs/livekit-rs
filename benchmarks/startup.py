@@ -60,7 +60,7 @@ def compare(rust, go):
     for name, path in [("Rust", rust), ("Go", go)]:
         results[name] = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                          "bytes": path.stat().st_size, "runs": []}
-    for i in range(6):
+    for i in range(10):
         pair = [("Rust", rust), ("Go", go)]
         for name, path in reversed(pair) if i % 2 else pair:
             run = sample(path)

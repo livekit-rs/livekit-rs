@@ -86,14 +86,7 @@ pub(super) async fn mux_reader(
             Ok((n, remote)) => {
                 let data = &buf[..n];
                 if let Some(route) = router.route(NetProto::Udp, bound, remote, data) {
-                    router.deliver(
-                        &route,
-                        NetProto::Udp,
-                        advertised,
-                        bound,
-                        remote,
-                        data.to_vec(),
-                    );
+                    router.deliver(&route, NetProto::Udp, advertised, bound, remote, data);
                 }
             }
             Err(e) => {
@@ -124,14 +117,7 @@ pub(super) async fn dedicated_reader(
                 if route.sink.is_closed() {
                     return;
                 }
-                router.deliver(
-                    &route,
-                    NetProto::Udp,
-                    advertised,
-                    bound,
-                    remote,
-                    buf[..n].to_vec(),
-                );
+                router.deliver(&route, NetProto::Udp, advertised, bound, remote, &buf[..n]);
             }
             Err(e) => tracing::trace!(error = %e, %advertised, "udp recv error"),
         }

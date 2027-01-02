@@ -11,10 +11,12 @@
 
 mod batch_tx;
 pub(crate) mod mdns;
+mod packet_pool;
 mod srflx;
 mod stun_peek;
 mod tcp;
 mod udp;
+pub(crate) use packet_pool::recycle;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -1130,15 +1132,25 @@ impl NetRouter {
         Some(route)
     }
 
-    fn deliver(
+    fn deliver<'a>(
         &self,
         route: &Route,
         proto: NetProto,
         local: SocketAddr,
         bound: SocketAddr,
         remote: SocketAddr,
-        data: Vec<u8>,
+        data: impl Into<std::borrow::Cow<'a, [u8]>>,
     ) {
+        // Reserve before copying a borrowed UDP datagram. The final owner
+        // check and send remain serialized with transport retirement.
+        let Ok(permit) = route.sink.try_reserve() else {
+            tracing::trace!(transport = %route.transport, "room packet queue full or closed, dropping");
+            return;
+        };
+        let data = match data.into() {
+            std::borrow::Cow::Borrowed(bytes) => packet_pool::copy_packet(bytes),
+            std::borrow::Cow::Owned(bytes) => bytes,
+        };
         // Linearize delivery with retirement. A captured TCP/dedicated route
         // cannot continue feeding a shared room sink after its owner is gone.
         let owners = lock(&self.inner.transports);
@@ -1163,10 +1175,7 @@ impl NetRouter {
             // used by RoomTask/native timeout handling (unpaused: ordinary std).
             received_at: tokio::time::Instant::now().into_std(),
         };
-        // Media is loss tolerant; a full room queue drops instead of blocking I/O.
-        if route.sink.try_send(pkt).is_err() {
-            tracing::trace!(transport = %route.transport, "room packet queue full, dropping");
-        }
+        permit.send(pkt);
     }
 
     fn tcp_advertised(&self, base: SocketAddr) -> Option<SocketAddr> {

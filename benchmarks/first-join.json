@@ -1,0 +1,212 @@
+{
+  "Rust": {
+    "sha256": "e6531fb60c0df9758fa9f15a920845d4143f48786d4ec2b2904f74344d490ea6",
+    "runs": [
+      {
+        "first": {
+          "audioPublishedMs": 886.066,
+          "firstFrameMs": 1120.086
+        },
+        "second": {
+          "audioPublishedMs": 412.634,
+          "firstFrameMs": 583.528
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 498.915,
+          "firstFrameMs": 658.437
+        },
+        "second": {
+          "audioPublishedMs": 250.627,
+          "firstFrameMs": 412.251
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 279.204,
+          "firstFrameMs": 449.174
+        },
+        "second": {
+          "audioPublishedMs": 353.734,
+          "firstFrameMs": 516.931
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 282.625,
+          "firstFrameMs": 438.525
+        },
+        "second": {
+          "audioPublishedMs": 256.545,
+          "firstFrameMs": 420.373
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 258.778,
+          "firstFrameMs": 424.143
+        },
+        "second": {
+          "audioPublishedMs": 238.443,
+          "firstFrameMs": 401.899
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 309.519,
+          "firstFrameMs": 560.789
+        },
+        "second": {
+          "audioPublishedMs": 300.807,
+          "firstFrameMs": 464.34
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 335.676,
+          "firstFrameMs": 508.342
+        },
+        "second": {
+          "audioPublishedMs": 312.734,
+          "firstFrameMs": 549.206
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 374.125,
+          "firstFrameMs": 544.67
+        },
+        "second": {
+          "audioPublishedMs": 260.528,
+          "firstFrameMs": 453.447
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 244.042,
+          "firstFrameMs": 470.659
+        },
+        "second": {
+          "audioPublishedMs": 266.917,
+          "firstFrameMs": 422.269
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 369.607,
+          "firstFrameMs": 532.645
+        },
+        "second": {
+          "audioPublishedMs": 283.418,
+          "firstFrameMs": 506.302
+        }
+      }
+    ]
+  },
+  "Go": {
+    "sha256": "f86a4752ca94c99be55a09e7a50f7ec931ebdb744501ea040f4f99c71c913ac7",
+    "runs": [
+      {
+        "first": {
+          "audioPublishedMs": 857.639,
+          "firstFrameMs": 1220.516
+        },
+        "second": {
+          "audioPublishedMs": 345.225,
+          "firstFrameMs": 724.943
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 484.019,
+          "firstFrameMs": 834.509
+        },
+        "second": {
+          "audioPublishedMs": 357.847,
+          "firstFrameMs": 712.17
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 432.529,
+          "firstFrameMs": 664.813
+        },
+        "second": {
+          "audioPublishedMs": 342.893,
+          "firstFrameMs": 711.29
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 395.809,
+          "firstFrameMs": 763.271
+        },
+        "second": {
+          "audioPublishedMs": 384.426,
+          "firstFrameMs": 743.314
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 421.965,
+          "firstFrameMs": 788.318
+        },
+        "second": {
+          "audioPublishedMs": 344.682,
+          "firstFrameMs": 703.34
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 348.274,
+          "firstFrameMs": 710.453
+        },
+        "second": {
+          "audioPublishedMs": 419.894,
+          "firstFrameMs": 789.3
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 405.031,
+          "firstFrameMs": 759.316
+        },
+        "second": {
+          "audioPublishedMs": 288.603,
+          "firstFrameMs": 646.852
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 393.674,
+          "firstFrameMs": 753.531
+        },
+        "second": {
+          "audioPublishedMs": 251.591,
+          "firstFrameMs": 616.789
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 535.73,
+          "firstFrameMs": 890.639
+        },
+        "second": {
+          "audioPublishedMs": 406.323,
+          "firstFrameMs": 764.942
+        }
+      },
+      {
+        "first": {
+          "audioPublishedMs": 251.523,
+          "firstFrameMs": 602.212
+        },
+        "second": {
+          "audioPublishedMs": 220.709,
+          "firstFrameMs": 582.063
+        }
+      }
+    ]
+  }
+}

@@ -736,9 +736,12 @@ impl RoomTask {
                     // Go runs Prober.run independently. A busy packet queue can
                     // span several probe ticks before the next room timeout.
                     let mut probe_at = self.engine.next_probe_wakeup();
-                    for _ in 0..PACKET_BATCH {
+                    for _ in 1..PACKET_BATCH {
+                        let now = tokio::time::Instant::now().into_std();
+                        if now >= deadline || started.elapsed() >= Duration::from_micros(500) {
+                            break;
+                        }
                         if let Some(at) = probe_at {
-                            let now = tokio::time::Instant::now().into_std();
                             if now >= at {
                                 if self.engine.allocator_ping_due(now) {
                                     break;
@@ -860,6 +863,9 @@ impl RoomTask {
             data: &pkt.data,
             received_at: pkt.received_at,
         });
+        if pkt.proto == NetProto::Udp {
+            crate::net::recycle(pkt.data);
+        }
     }
 
     fn on_input(&mut self, input: RoomInput) {

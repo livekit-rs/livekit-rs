@@ -26,12 +26,12 @@ curl --fail http://127.0.0.1:7880/
 
 | 进程常驻内存（RSS 中位数） | livekit-rs | 官方 Go LiveKit Server v1.14.1 |
 | --- | ---: | ---: |
-| 首次 HTTP 200 | 143.3 MiB | 46.5 MiB |
-| 就绪后空载 5 秒 | 143.3 MiB | 46.7 MiB |
+| 首次 HTTP 200 | 24.5 MiB | 45.7 MiB |
+| 就绪后空载 5 秒 | **24.5 MiB** | 45.9 MiB |
 
-User-Agent 过滤规则采用 Go 的 ASCII 数字和单词字符范围后，Rust 空载中位数从 165.6 降至 143.3 MiB，下降 13.4%。本轮 Rust 仍占用 Go 的 3.07 倍内存。
+本次实测 Rust 空载常驻内存比 Go **低 46.6%**。用共享字符串索引替换大型 User-Agent 正则集合，并在启动时预热常用客户端规则后，Rust 空载中位数从 143.3 MiB 降至 24.5 MiB。
 
-同一台 Apple M1 Max，macOS 27.2.1，优化构建，本地开发模式，两端交替各启动 6 次，无客户端和 Redis。数据仅反映空载表现。[复测方法与原始数据](benchmarks/startup.md)。
+同一台 Apple M1 Max，macOS 27.2.1，优化构建，本地开发模式，两端交替各启动 10 次，无客户端和 Redis。数据仅反映空载表现。[复测方法与原始数据](benchmarks/startup.md)。
 
 ## 功能
 
@@ -48,7 +48,13 @@ User-Agent 过滤规则采用 Go 的 ASCII 数字和单词字符范围后，Rust
 
 我们持续跟进上游的命令行、配置、SDK 信令、服务端 API、媒体转发和集群协议变化。每轮对照都固定 Go 版本和 Rust 构建，便于复现。迁移前请核对报告覆盖的版本和场景。
 
-### 已验证场景
+### 性能优化回归验证
+
+[启动基准](benchmarks/startup.md)对应的构建在全工作区通过 4,897 项，失败 0 项。默认忽略 299 项，其中 7 项已用隔离 Redis 单独补跑通过。8 组混部 SDK、4 组跨节点 RoomService、三节点滚动替换和带通话排空均通过。
+
+**已知恢复限制**。在[房间归属节点故障测试](tests/interop/cluster-owner-fault)中，Go 和 Rust 都通过了优雅排空和双 PC 强制终止测试。单 PC 强制终止后，两端自动重连时均出现可靠消息缺失。重新入会成功，原严格恢复测试仍记为失败。
+
+### 历史验收场景
 
 本轮使用 Go LiveKit Server v1.14.1 和 Rust [04fbadb7](https://github.com/livekit-rs/livekit-rs/commit/04fbadb7) 对照，浏览器测试使用 LiveKit JS SDK 2.23.0。
 
